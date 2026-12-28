@@ -81,11 +81,15 @@ export function App() {
   const fileAnalysis = current.analysis.files[0];
   const fileMap = current.files[0];
 
-  const projectedRttMs = useMemo(() => {
+  const causalWaves = useMemo(() => {
+    if (typeof current.analysis.serial_waves === 'number' && current.analysis.serial_waves > 0) {
+      return current.analysis.serial_waves;
+    }
     const conc = Math.max(1, fileAnalysis?.max_concurrency ?? 1);
-    const waves = Math.ceil(current.analysis.http_request_count / conc);
-    return waves * simRttMs;
-  }, [current, fileAnalysis, simRttMs]);
+    return Math.ceil(current.analysis.http_request_count / conc);
+  }, [current, fileAnalysis]);
+
+  const projectedRttMs = useMemo(() => causalWaves * simRttMs, [causalWaves, simRttMs]);
 
   const selectedChunk = useMemo(() => {
     if (!fileMap) return undefined;
@@ -327,7 +331,9 @@ export function App() {
         <div className="kpi-card">
           <div className="kpi-label">Projected S3 RTT ({simRttMs} ms)</div>
           <div className="kpi-value text-warn">~{projectedRttMs} ms</div>
-          <div className="kpi-sub">Local wall: {current.engine.wall_time_ms} ms</div>
+          <div className="kpi-sub">
+            {causalWaves} causal wave(s) · local {current.engine.wall_time_ms} ms
+          </div>
         </div>
       </div>
 
