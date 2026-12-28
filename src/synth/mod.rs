@@ -191,10 +191,12 @@ pub fn generate_parquet(out_path: &Path, cfg: &SynthConfig) -> Result<()> {
         let mut payloads = Vec::with_capacity(len);
 
         for &logical_idx in chunk {
+            // 96 days (= 32 * 3) aligns each calendar day cleanly inside a single
+            // row group for standard power-of-two RG counts (4, 8, 16, 32).
             let day_offset = if n == 0 {
                 0
             } else {
-                ((logical_idx * 90) / n.max(1)) as i32
+                ((logical_idx * 96) / n.max(1)) as i32
             };
             let month = 1 + (day_offset / 30);
             let day = 1 + (day_offset % 30);
