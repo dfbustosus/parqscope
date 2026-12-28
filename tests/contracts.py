@@ -109,6 +109,44 @@ def main() -> int:
         s_bytes = sorted_doc["analysis"]["total_bytes_downloaded"]
         u_bytes = shuffled_doc["analysis"]["total_bytes_downloaded"]
         assert s_bytes < u_bytes, f"expected sorted ({s_bytes}) < shuffled ({u_bytes})"
+        assert sorted_doc["analysis"]["serial_waves"] >= 1
+        assert sorted_doc["analysis"]["overlap_bytes"] == 0
+        assert "coalescing_gap_bytes" in sorted_doc["analysis"]
+
+        # Verify multi-engine + --repeat + --fail-on-overlap CLI workflow
+        multi_json = tmp_path / "multi.json"
+        subprocess.run(
+            [
+                binary,
+                "run",
+                str(sorted_pq),
+                "--query",
+                query,
+                "--engine",
+                "probe",
+                "--engine",
+                "probe",
+                "--repeat",
+                "2",
+                "--fail-on-overlap",
+                "--json",
+                str(multi_json),
+            ],
+            check=True,
+        )
+        multi_doc = json.loads(multi_json.read_text(encoding="utf-8"))
+        assert isinstance(multi_doc, list) and len(multi_doc) == 2
+
+        # Verify static inspect --json surfaces ColumnIndex boundary_order
+        insp = subprocess.run(
+            [binary, "inspect", str(sorted_pq), "--json"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        insp_doc = json.loads(insp.stdout)
+        event_date_col = next(c for c in insp_doc["columns"] if c["name"] == "event_date")
+        assert event_date_col.get("boundary_order") == "ASCENDING"
 
         # Verify SVG, JUnit, SARIF, PR comment artifacts exist and are well-formed
         assert "<svg" in card_svg.read_text(encoding="utf-8")
