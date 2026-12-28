@@ -6,6 +6,7 @@
   "architecture": {
     "64bit": {
       "url": "https://github.com/dfbustosus/parqscope/releases/download/v0.1.0/parqscope-v0.1.0-x86_64-pc-windows-msvc.zip",
+      "hash": "2d34a3c12303ed05241e6cdfd2e18894fb2a02543b3dc547f19c23560d7addf5",
       "bin": "parqscope.exe"
     }
   },
