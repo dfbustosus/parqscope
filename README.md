@@ -1,235 +1,375 @@
 <div align="center">
 
-# parqscope
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg">
+  <img alt="parqscope — See every byte SQL and dataframe engines download from Parquet over HTTP" src="docs/assets/banner-dark.svg" width="100%">
+</picture>
 
-**Visualize, compare, and CI-gate what SQL and dataframe engines actually download from Parquet files over HTTP.**
+<br/><br/>
 
-[![CI](https://github.com/dfbustosus/parqscope/actions/workflows/ci.yml/badge.svg)](https://github.com/dfbustosus/parqscope/actions/workflows/ci.yml)
-[![Crates.io](https://img.shields.io/crates/v/parqscope.svg)](https://crates.io/crates/parqscope)
-[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![MSRV: 1.88](https://img.shields.io/badge/MSRV-1.88-orange.svg)](Cargo.toml)
-[![Safe Rust](https://img.shields.io/badge/unsafe-forbidden-brightgreen.svg)](src/lib.rs)
+[![CI](https://img.shields.io/github/actions/workflow/status/dfbustosus/parqscope/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/dfbustosus/parqscope/actions/workflows/ci.yml)
+[![Crates.io](https://img.shields.io/crates/v/parqscope?style=flat-square&logo=rust&color=orange)](https://crates.io/crates/parqscope)
+[![Crates.io Downloads](https://img.shields.io/crates/d/parqscope?style=flat-square&label=crates%20downloads)](https://crates.io/crates/parqscope)
+[![PyPI](https://img.shields.io/pypi/v/parqscope?style=flat-square&logo=pypi&logoColor=white&color=blue)](https://pypi.org/project/parqscope/)
+[![Codecov](https://img.shields.io/codecov/c/github/dfbustosus/parqscope?style=flat-square&logo=codecov)](https://codecov.io/gh/dfbustosus/parqscope)
+[![MSRV](https://img.shields.io/badge/MSRV-1.88+-informational?style=flat-square&logo=rust)](Cargo.toml)
+[![Safe Rust](https://img.shields.io/badge/unsafe-forbidden-brightgreen?style=flat-square&logo=rust)](src/lib.rs)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)](LICENSE)
 
-[Live Playground (No Install)](https://dfbustosus.github.io/parqscope/studio/) · [Open Engine I/O Leaderboard](https://dfbustosus.github.io/parqscope/leaderboard/) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md)
+[![Install MCP in Cursor](https://img.shields.io/badge/Cursor-Install_MCP-0f172a?style=flat-square&logo=cursor&logoColor=white)](https://cursor.com/en/install-mcp?name=parqscope&config=eyJjb21tYW5kIjoicGFycXNjb3BlIiwiYXJncyI6WyItLW1jcCJdfQ%3D%3D)
+[![Install MCP in VS Code](https://img.shields.io/badge/VS_Code-Install_MCP-007ACC?style=flat-square&logo=visualstudiocode&logoColor=white)](vscode:mcp/install?%7B%22name%22%3A%22parqscope%22%2C%22command%22%3A%22parqscope%22%2C%22args%22%3A%5B%22--mcp%22%5D%7D)
+
+<p>
+  <a href="https://dfbustosus.github.io/parqscope/studio/"><strong>Live Playground (No Install)</strong></a>
+  &nbsp;&middot;&nbsp;
+  <a href="https://dfbustosus.github.io/parqscope/leaderboard/"><strong>Open Leaderboard</strong></a>
+  &nbsp;&middot;&nbsp;
+  <a href="#install"><strong>Install</strong></a>
+  &nbsp;&middot;&nbsp;
+  <a href="#quick-start"><strong>Quick Start</strong></a>
+  &nbsp;&middot;&nbsp;
+  <a href="#12-automated-io-diagnostics"><strong>12 Diagnostics</strong></a>
+  &nbsp;&middot;&nbsp;
+  <a href="#ci-egress-regression-gate"><strong>CI Gate</strong></a>
+  &nbsp;&middot;&nbsp;
+  <a href="#mcp-python-sdk--rust-library"><strong>MCP &amp; SDKs</strong></a>
+</p>
 
 </div>
 
 ---
 
-![parqscope sorted vs shuffled Parquet HTTP Range trace](docs/sample-card.svg)
+**`parqscope`** is `strace` + an interactive Parquet X-Ray Studio + a CI egress regression gate for **DuckDB, Polars, Apache DataFusion, PyArrow, ClickHouse, or any custom reader**.
 
-`parqscope` puts a transparent, streaming HTTP Range server (or live HTTPS/S3 reverse proxy) in front of your Parquet files, decodes every byte of the Parquet layout (RowGroups, ColumnChunks, Dictionary/Data pages via `OffsetIndex`, `ColumnIndex` min/max stats, Bloom filters, and Footer), and shows **exactly which bytes your query engine downloaded** — in the terminal, in an interactive Ratatui TUI, in an offline zero-CDN Web Studio, or as a deterministic CI regression gate.
+Point any engine at a local Parquet file (or live S3/R2/GCS bucket via `parqscope proxy`) and `parqscope` intercepts every HTTP `HEAD` and RFC 9110 `Range` request, maps every delivered byte back to exact **Row Groups, Column Chunks, Dictionary Pages, Data Pages (`OffsetIndex`), Page Indexes (`ColumnIndex`), Bloom Filters, and Thrift Footers**, computes exact overlap & causal S3 RTT waves, runs 12 I/O diagnostics, and fails CI if a PR regresses cloud egress.
 
-## Why `parqscope`?
+<div align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/sample-card-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/sample-card-light.svg">
+  <img alt="parqscope 1M-row sorted vs shuffled Parquet HTTP Range comparison card" src="docs/assets/sample-card-dark.svg" width="96%">
+</picture>
+</div>
 
-When querying Parquet over S3, R2, GCS, or HTTP:
-- **Layout mistakes quietly multiply your egress bill by 28x–32x** (sorting vs. shuffling a 1M-row table turns `0.5 MiB` into `16 MiB` for the exact same SQL result).
-- **Engine upgrades silently regress HTTP I/O** (e.g., an upstream reader regression turning 33 range requests into 1,697 round-trips).
-- **Standard profilers only tell you wall time**, not whether your query suffered from tail over-reads, duplicate overlapping ranges, missing Page Indexes, wide coalescing gaps, or missing HTTP keep-alive reuse.
-
-`parqscope` ships as a **single static, 100% safe-Rust binary** (`#![forbid(unsafe_code)]`, zero telemetry) with external adapters for **DuckDB**, **Polars**, **DataFusion**, **PyArrow**, **ClickHouse**, or any custom command (`--cmd`).
-
----
-
-## 10-Second Tryout
-
-Run the built-in sorted-vs-shuffled demo right away — even with zero query engines installed:
-
-```bash
-# 1. Generate 1M-row sorted + shuffled Parquet files, trace HTTP Range reads, and export an SVG card
-parqscope demo --card demo.svg
-
-# 2. Launch the zero-CDN local Web Studio (2D X-Ray heatmap, byte map, waterfall, S3 RTT simulator)
-parqscope demo --ui
-
-# 3. Inspect a trace interactively inside your terminal (Ratatui TUI)
-parqscope demo --tui
-```
-
-Example terminal output:
+<details open>
+<summary><strong>Real terminal output from <code>parqscope demo --rows 1048576 --row-group-rows 32768</code></strong></summary>
 
 ```text
-Column `event_date` across 32 row groups (sorted vs shuffled):
-  probe-sorted      0.563 MiB  (4 reqs,  96.9% RG pruned)  ...█............................
-  probe-shuffled   15.814 MiB  (35 reqs,  3.1% RG pruned)  ███████████████████████.████████
+parqscope comparison
+========================================================================
+  Run                         Downloaded    Reqs   Overlap    Pruned   Wall ms
+  ----------------------------------------------------------------------------
+  builtin-probe (sorted)      253.32 KiB       4      0.0%     93.8%         2
+  builtin-probe (shuffled)     6.860 MiB      66      0.0%      0.0%        20
+
+Requested portions of column `event_date`:
+  builtin-probe (sorted)    ....█...........................   253.32 KiB  (4 reqs)
+  builtin-probe (shuffled)  ████████████████████████████████    6.860 MiB  (66 reqs)
+
+Spread: `builtin-probe (sorted)` downloaded 27.7x less data than `builtin-probe (shuffled)` (253.32 KiB vs 6.860 MiB).
+```
+
+</details>
+
+---
+
+## Install
+
+<table>
+<tr>
+<th>Channel</th>
+<th>Command</th>
+</tr>
+<tr>
+<td><strong>Homebrew</strong> (macOS / Linux)</td>
+<td><code>brew install dfbustosus/tap/parqscope</code></td>
+</tr>
+<tr>
+<td><strong>uvx / PyPI</strong> (zero-install CLI + Python SDK)</td>
+<td><code>uvx parqscope demo</code> &nbsp;or&nbsp; <code>pip install parqscope</code></td>
+</tr>
+<tr>
+<td><strong>Cargo / Binstall</strong> (Rust 1.88+)</td>
+<td><code>cargo binstall parqscope</code> &nbsp;or&nbsp; <code>cargo install parqscope</code></td>
+</tr>
+<tr>
+<td><strong>Prebuilt Shell / PowerShell</strong></td>
+<td><code>curl -fsSL https://raw.githubusercontent.com/dfbustosus/parqscope/main/install.sh | sh</code></td>
+</tr>
+<tr>
+<td><strong>Docker (GHCR)</strong></td>
+<td><code>docker run --rm ghcr.io/dfbustosus/parqscope:latest demo</code></td>
+</tr>
+<tr>
+<td><strong>Nix Flake</strong></td>
+<td><code>nix run github:dfbustosus/parqscope -- demo</code></td>
+</tr>
+</table>
+
+Check which SQL/dataframe engines are available on your machine:
+
+```bash
+parqscope doctor
 ```
 
 ---
 
-## Installation
+## Quick Start
 
-| Channel | Command |
-| :--- | :--- |
-| **uvx (Python / zero-install)** | `uvx parqscope demo --ui` |
-| **Homebrew (macOS / Linux)** | `brew install dfbustosus/tap/parqscope` |
-| **Cargo / crates.io** | `cargo install parqscope` |
-| **cargo-binstall** | `cargo binstall parqscope` |
-| **Shell installer (macOS / Linux)** | `curl -fsSL https://raw.githubusercontent.com/dfbustosus/parqscope/main/install.sh \| sh` |
-| **PowerShell (Windows)** | `irm https://raw.githubusercontent.com/dfbustosus/parqscope/main/install.ps1 \| iex` |
-| **Docker (distroless / scratch)** | `docker run --rm ghcr.io/dfbustosus/parqscope:latest demo` |
-| **Nix** | `nix run github:dfbustosus/parqscope -- demo` |
-
----
-
-## Core Workflows
-
-### 1. Trace any SQL query across engines
-
-Use `FROM data` (or `{{url}}`) once and run identically across DuckDB, Polars, DataFusion, PyArrow, ClickHouse, or any custom command:
+### 1. Reproduce the 27.7× sorted-vs-shuffled experiment in 2 seconds
 
 ```bash
-# Auto-detect installed engines
-parqscope doctor
+# Works with zero external engines installed (auto-uses DuckDB/Polars/DataFusion if present)
+parqscope demo --rows 1048576 --row-group-rows 32768 --card comparison.svg
+```
 
-# Trace DuckDB and Polars on the same Parquet file and verify identical results
-parqscope run events.parquet \
+### 2. Trace and compare multiple engines side by side
+
+```bash
+# Compare DuckDB and Polars on the same Parquet file (or Hive-partitioned directory)
+parqscope run sales.parquet \
   --query "SELECT COUNT(*), SUM(amount) FROM data WHERE event_date = 20250115" \
   --engine duckdb --engine polars \
+  --repeat 3 \
   --verify-results \
-  --net-profile s3-same-region \
-  --json trace.json \
-  --card trace.svg
-
-# Bring your own binary or notebook via $PARQSCOPE_URL
-parqscope run events.parquet --cmd 'python my_reader.py "$PARQSCOPE_URL"'
-```
-
-### 2. Inspect static Parquet layout & Page Index coverage
-
-```bash
-parqscope inspect events.parquet
-```
-
-Prints row-group count, compression codecs, `ColumnIndex` / `OffsetIndex` presence, Bloom filters, footer byte size, and per-column byte distribution.
-
-### 3. Compare layouts, engines, or engine versions
-
-```bash
-parqscope compare sorted.json shuffled.json --card diff.svg --pr-comment pr-diff.md
-```
-
-### 4. CI Regression Gate (GitHub Actions, JUnit, SARIF, PR Comments)
-
-Fail a pull request automatically (exit code `2`) if downloaded bytes or HTTP requests regress beyond threshold, or if declarative SLOs are violated:
-
-```bash
-# Scaffold a ready-to-run GitHub Actions workflow
-parqscope init-ci --output .github/workflows/parqscope-gate.yml
-
-# Enforce baseline + SLO gate directly
-parqscope run dataset.parquet \
-  --query "SELECT COUNT(*) FROM data WHERE event_date = 20250115" \
-  --engine duckdb \
-  --baseline .parqscope/baseline.json \
-  --max-bytes-regression 10 \
-  --max-requests-regression 15 \
   --fail-on-overlap \
-  --slo "max_bytes_mib=1.5,max_http_requests=8,min_pruning_pct=90" \
-  --junit report.xml \
-  --sarif report.sarif \
-  --pr-comment pr-comment.md
+  --net-profile s3-same-region \
+  --card diff.svg \
+  --ui
 ```
 
-Or use the reusable composite GitHub Action directly:
+- `--engine` is repeatable (or comma-separated: `--engine duckdb,polars,datafusion,pyarrow`).
+- `--repeat N` executes `N` cold iterations per engine (disabling object & HTTP metadata caches) and reports min / median / max stability.
+- `--verify-results` hashes normalized query output rows (`result_sha256`) and fails if two engines disagree.
+- `--cmd "..."` traces **any** custom reader (Spark, Trino, ClickHouse, custom Rust/C++ binary) via `$PARQSCOPE_URL` or `{{url}}`.
+
+### 3. Inspect static Parquet byte layout & physical sort order
+
+```bash
+parqscope inspect sales.parquet
+```
+
+```text
+Parquet Layout Inspection: sales.parquet
+========================================================================
+  Size          : 34.518 MiB (36194392 bytes)
+  Rows / Groups : 1048576 rows across 32 row groups (6 leaf columns)
+  Footer        : offset 36169693 (24.11 KiB)
+  Indexes       : PageIndex=yes | BloomFilters=no | Format v1
+
+Columns:
+  [ 0] order_id    INT64      comp  5.841 MiB  uncomp  9.787 MiB (1.68x)  order=ASC   page_idx=y bloom=n
+  [ 1] event_date  INT32      comp   4.22 KiB  uncomp   3.91 KiB (0.93x)  order=ASC   page_idx=y bloom=n
+  [ 4] amount      DOUBLE     comp  5.904 MiB  uncomp  8.609 MiB (1.46x)  order=UNORD page_idx=y bloom=n
+  [ 5] payload     BYTE_ARRAY comp 22.308 MiB  uncomp 41.336 MiB (1.85x)  order=UNORD page_idx=y bloom=n
+```
+
+### 4. Interactive Local Web Studio (`--ui`) & Terminal TUI (`--tui`)
+
+```bash
+# Embedded single-binary React Studio on 127.0.0.1 (zero telemetry, zero external CDNs)
+parqscope view trace-a.json trace-b.json --ui
+
+# Keyboard-driven Ratatui terminal inspector (Heatmap, Waterfall, Diagnostics, Summary)
+parqscope view trace-a.json --tui
+```
+
+Every trace also generates a zero-backend compressed `#share=v1.` URL (`--share`) that opens directly in the [Live Playground](https://dfbustosus.github.io/parqscope/studio/) with 2× retina PNG/SVG export.
+
+### 5. Trace live S3, Cloudflare R2, GCS, or HTTPS buckets (`parqscope proxy`)
+
+```bash
+# Constant O(1)-memory streaming reverse proxy with SigV4 header passthrough
+parqscope proxy https://s3.us-east-1.amazonaws.com --port 9000 --json s3-trace.json
+
+# Point any S3 client at the proxy with zero query rewrites
+AWS_ENDPOINT_URL=http://127.0.0.1:9000 duckdb -c \
+  "SELECT COUNT(*) FROM read_parquet('s3://my-bucket/events/*.parquet') WHERE event_date = 20250115"
+```
+
+### 6. Generate deterministic Parquet benchmark layouts (`parqscope synth`)
+
+```bash
+parqscope synth out.parquet --layout sorted --rows 1048576 --row-group-rows 32768 --compression snappy
+```
+
+Supported layout presets: `sorted` · `shuffled` · `clustered` · `no-page-index` · `with-bloom` · `wide` (64 columns).
+
+---
+
+## How `parqscope` Compares
+
+| Capability | `parqscope` | `EXPLAIN ANALYZE` | `parquet-tools` | S3 Logs / `tcpdump` |
+| :--- | :---: | :---: | :---: | :---: |
+| Exact delivered HTTP Range bytes (including mid-stream `LIMIT` aborts) | **Yes** | Engine-specific | No | Partial |
+| Maps byte offsets to Row Groups, Pages (`OffsetIndex`), Dict, Bloom & Footer | **Yes** | No | Static only | No |
+| Engine-agnostic side-by-side comparison + `result_sha256` parity check | **Yes** | Single engine | No | Manual |
+| Exact overlap, duplicate range & coalescing gap waste detection | **Yes** | No | No | Manual |
+| Causal sequential round-trip wave S3 RTT projection (`Dilworth` chain) | **Yes** | No | No | No |
+| Automated 12-rule I/O linter + CI gates (JUnit, SARIF 2.1.0, PR comments) | **Yes** | No | No | No |
+| Embedded interactive X-Ray Web Studio + TUI + shareable SVG/PNG cards | **Yes** | No | No | No |
+
+---
+
+## 12 Automated I/O Diagnostics
+
+`parqscope` runs 12 deterministic, evidence-backed Parquet-over-HTTP pathology checks on every trace and emits actionable fixes in terminal, Markdown, HTML, Web Studio, and GitHub Code Scanning (SARIF 2.1.0):
+
+| Rule Code | Severity | What It Catches |
+| :--- | :--- | :--- |
+| `FULL_FILE_SCAN` | **Critical** | Unranged `GET 200` downloading the entire Parquet object instead of byte ranges. |
+| `REQUEST_AMPLIFICATION` | **Warn / Crit** | High HTTP request counts (`>= 64`) with tiny median payloads (`< 64 KiB`), blowing up S3 RTT. |
+| `DUPLICATE_RANGE_FETCH` | **Warn / Crit** | Overlapping byte ranges (`>= 5%` overlap) or identical `(start, end)` intervals fetched repeatedly. |
+| `POOR_ROW_GROUP_PRUNING` | **Warning** | `>= 80%` of row groups scanned; reports `UNORDERED` `ColumnIndex` columns directly. |
+| `WIDE_COALESCING_GAP` | **Warning** | Coalesced `GET 206` spans sweeping `>= 10%` of I/O across padding, indexes, or unprojected bystander columns. |
+| `UNCOMPRESSED_LARGE_COLUMN` | **Warning** | Large (`>= 256 KiB`) downloaded column chunks stored `UNCOMPRESSED` (2×–6× avoidable egress). |
+| `TINY_ROW_GROUPS` | **Warning** | Fragmented files (`>= 16` RGs averaging `< 512 KiB` compressed each) causing footer bloat & tiny reads. |
+| `NO_KEEPALIVE_REUSE` | **Warning** | Excessive distinct TCP connections per HTTP request (missing HTTP/1.1 keep-alive / HTTP/2 pooling). |
+| `EXCESSIVE_FOOTER_RATIO` | **Info / Warn** | Thrift `FileMetaData` footer consuming `>= 10%` of file size (`>= 64 KiB`), inflating cold metadata RTT. |
+| `MISSING_PAGE_INDEX` | **Info** | Missing Parquet `ColumnIndex` / `OffsetIndex`, disabling sub-row-group page skipping. |
+| `TAIL_OVERREAD` | **Info** | Speculative footer tail read spilling into preceding column data pages. |
+| `EARLY_STREAM_ABORT` | **Info** | Client closed an HTTP Range stream before EOF (typical of `LIMIT` early-stop or cancelled prefetch). |
+
+---
+
+## CI Egress Regression Gate
+
+Catch silent Parquet layout regressions (like a Spark/dbt job dropping `ORDER BY` or shrinking row groups) **before they hit S3 egress bills**.
+
+Scaffold a ready-to-commit workflow in one command:
+
+```bash
+parqscope init-ci --file data/sales.parquet \
+  --query "SELECT COUNT(*), SUM(amount) FROM data WHERE event_date = 20250115"
+```
+
+Or drop the GitHub Action straight into `.github/workflows/parqscope-gate.yml`:
 
 ```yaml
-- uses: dfbustosus/parqscope-action@v1
+- uses: dfbustosus/parqscope@v0.1.0
   with:
-    file: fixtures/events.parquet
-    query: "SELECT COUNT(*) FROM data WHERE event_date = 20250115"
-    engine: duckdb
-    baseline: .parqscope/baseline.json
-    max-bytes-regression: "10"
-    slo: "max_http_requests=8,min_pruning_pct=90"
+    file: data/sales.parquet
+    query: "SELECT COUNT(*), SUM(amount) FROM data WHERE event_date = 20250115"
+    engine: auto
+    slo: "max_bytes_mib=1.0,max_http_requests=15,max_overlap_pct=0,min_pruning_pct=85,max_full_scans=0"
+    baseline: baseline/parqscope-trace.json
+    max-bytes-regression: "15"
+    max-requests-regression: "25"
     post-comment: "true"
 ```
 
-### 5. Live S3 / HTTPS Reverse Proxy (`parqscope proxy`)
-
-Trace real remote S3, R2, GCS, or HTTPS Parquet files (including SigV4 authorization passthrough) without rewriting your queries:
+Or invoke gates directly from any CI system (GitHub Actions, GitLab, Buildkite, Jenkins):
 
 ```bash
-parqscope proxy --upstream https://my-bucket.s3.amazonaws.com --port 9000
-# Point DuckDB / Polars / AWS SDK at http://127.0.0.1:9000 via AWS_ENDPOINT_URL
+parqscope run data/sales.parquet \
+  --query query.sql \
+  --baseline baseline/trace.json \
+  --slo "max_bytes_mib=2,max_overlap_pct=0,min_pruning_pct=80,max_full_scans=0" \
+  --max-bytes-regression 15 \
+  --fail-on-overlap \
+  --junit report.xml \
+  --sarif report.sarif \
+  --pr-comment comment.md
 ```
 
-### 6. Embedded Web Studio (`--ui`) & Terminal TUI (`--tui`)
+**Deterministic exit codes:** `0` = passed · `1` = runtime / config / engine error · `2` = SLO, baseline regression, overlap, or result-parity gate failed.
 
-- **Zero-CDN Web Studio (`parqscope --ui` / `parqscope view trace.json --ui`):** Serves strictly on `127.0.0.1` with a `'self'` CSP and CSRF token protection. Includes a 2D Column × RowGroup X-Ray heatmap, zoomable byte-offset ruler, HTTP request waterfall, interactive What-If S3 RTT latency slider, side-by-side trace diff, 2× Retina PNG/SVG card exporter, and zero-backend `#share=v1.` permalinks.
-- **Ratatui TUI (`parqscope view trace.json`):** 5 keyboard-driven tabs (`Heatmap`, `ByteMap`, `Waterfall`, `Diagnostics`, `Diff`) with live `+`/`-` S3 RTT projection.
+---
 
-### 7. Python SDK & MCP Server
+## Architecture & Mathematical Invariants
 
-**Python SDK** (`pip install parqscope`):
+```mermaid
+flowchart LR
+    A[Parquet File / Hive Dir] --> B[Byte-Map Decoder<br/>PAR1 · Dict · Pages · Indexes · Bloom · Footer]
+    A --> C[Streaming Loopback Range Server<br/>or Live S3/HTTPS Proxy · O 1 RAM]
+    E[DuckDB · Polars · DataFusion<br/>PyArrow · ClickHouse · --cmd] -->|HTTP HEAD & Range 206| C
+    C -->|Delivered-Byte Event Stream| D[Sweep-Line Analyzer<br/>Overlaps · Causal Waves · 12 Diagnostics]
+    B --> D
+    D --> F[Terminal · TUI · Embedded Web Studio<br/>SVG/PNG Card · JSON v1 · JUnit · SARIF · MCP]
+```
+
+Every trace enforces four strict invariants tested on every commit:
+
+1. **Exact Byte Conservation:** Every Parquet file is partitioned into a contiguous, non-overlapping set of typed regions covering `[0, file_size)`. For every trace:
+   $$\sum_{k \in \text{categories}} \text{bytes}(k) \equiv \text{total\_bytes\_downloaded} \quad \text{and} \quad \text{unique\_bytes} + \text{overlap\_bytes} \equiv \text{total\_bytes\_downloaded}$$
+2. **Delivered-Byte Truth (Abort-Safe):** Streaming responses wrap every 64 KiB chunk (including RFC 9110 `multipart/byteranges` and live `parqscope proxy` streams) in a drop-safe `InFlightTracker`, recording exact delivered bytes even when an engine closes a TCP socket mid-stream (`LIMIT`).
+3. **Exact Causal S3 RTT Wave Decomposition:** Instead of naive $\lceil N / C_{\max} \rceil$ (which miscounts serial metadata probes followed by a wide parallel wave), `parqscope` computes the exact minimum sequential round-trip wave count (`serial_waves`) via earliest-finish-time interval-graph chain decomposition in $O(N \log N)$ and projects cloud RTT as `serial_waves × 20 ms`.
+4. **Zero-False-Positive Coalescing Gap Attribution:** Inter-chunk padding/index regions swept inside a single `GET 206` range — plus interior column chunks proven unprojected in at least one other touched row group — are isolated as `coalescing_gap_bytes` without ever misclassifying contiguous projections or `SELECT *`.
+5. **Memory Safety & Pure Rust:** `#![forbid(unsafe_code)]`, constant $O(1)$ streaming server/proxy memory, zero telemetry, and strict `127.0.0.1` binding with per-session CSRF tokens in Local Web Studio.
+
+---
+
+## MCP, Python SDK & Rust Library
+
+### Model Context Protocol (`--mcp`)
+
+Click the **Cursor** or **VS Code** install badge at the top of this README, or add manually to `.cursor/mcp.json` / Claude Desktop:
+
+```json
+{
+  "mcpServers": {
+    "parqscope": {
+      "command": "parqscope",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+Exposes 4 cancel-safe JSON-RPC 2.0 stdio tools: `trace_parquet_query`, `compare_parquet_traces`, `inspect_parquet_layout`, and `doctor_engines`.
+
+### Python SDK (`pip install parqscope`)
 
 ```python
-import parqscope
+import parqscope as ps
 
-meta = parqscope.inspect("events.parquet")
-trace = parqscope.trace(
-    "events.parquet",
-    "SELECT COUNT(*) FROM data WHERE event_date = 20250115",
+meta = ps.inspect("sales.parquet")
+trace = ps.trace(
+    "sales.parquet",
+    "SELECT COUNT(*), SUM(amount) FROM data WHERE event_date = 20250115",
     engine="duckdb",
+    net_profile="s3-same-region",
 )
-print(trace.total_bytes_downloaded, trace.http_requests, trace.row_group_pruning_pct)
+print(f"{trace.total_bytes_downloaded:,} B in {trace.http_request_count} reqs ({trace.row_group_pruning_pct:.1f}% pruned)")
 ```
 
-**MCP Server** (`parqscope --mcp` over stdio JSON-RPC 2.0):
-
-Exposes `parqscope_inspect`, `parqscope_trace`, `parqscope_compare`, and `parqscope_doctor` for AI coding agents (see [`server.json`](server.json)).
-
----
-
-## Automated I/O Diagnostics
-
-`parqscope` runs a sweep-line interval analyzer over every HTTP Range response (`O((R + M) log(R + M))` with strict byte conservation) and automatically flags:
-
-| Diagnostic Code | What It Detects |
-| :--- | :--- |
-| `FULL_FILE_SCAN` | Engine issued a plain `GET` without a `Range` header, downloading the entire object. |
-| `REQUEST_AMPLIFICATION` | Excessive tiny HTTP round-trips (`> 64` requests or tiny average payload) amplifying S3/WAN RTT. |
-| `DUPLICATE_RANGE_FETCH` | Byte intervals downloaded more than once across overlapping or identical range requests. |
-| `POOR_ROW_GROUP_PRUNING` | Less than 20% of row groups pruned on a multi-row-group file (usually unsorted partition keys). |
-| `MISSING_PAGE_INDEX` | File lacks Parquet `ColumnIndex` / `OffsetIndex`, disabling page-level skipping. |
-| `TAIL_OVERREAD` | Speculative footer tail fetch downloaded far more bytes than needed before footer metadata. |
-| `NO_KEEPALIVE_REUSE` | Engine opened many separate TCP connections instead of reusing HTTP/1.1 keep-alive sockets. |
-| `EARLY_STREAM_ABORT` | Client closed the TCP stream before reading the full HTTP Range response (e.g., `LIMIT` cancel). |
-
----
-
-## Library Usage (Rust)
-
-Embed `parqscope` without CLI or UI dependencies:
+### Rust Library (`default-features = false` omits CLI/TUI crates)
 
 ```toml
 [dependencies]
 parqscope = { version = "0.1", default-features = false }
 ```
 
-- `parqscope::parquet_map::decode_parquet_file` — exact `[0, file_size)` structural byte partition.
-- `parqscope::server::RangeServer` — streaming RFC 9110 loopback Range server + recorder.
-- `parqscope::analyze::analyze_trace` — sweep-line attribution, overlap detection, and diagnostic linter.
-- `parqscope::gates::evaluate_gate` — baseline & declarative SLO evaluation.
+```rust
+use parqscope::parquet_map::decode_parquet_file;
+use parqscope::runner::{trace_query, TraceRunOptions};
+use parqscope::engines::EngineKind;
+use parqscope::trace::NetworkProfile;
+
+let map = decode_parquet_file("sales.parquet".as_ref())?;
+let report = trace_query(&TraceRunOptions {
+    path: "sales.parquet".into(),
+    query: "SELECT COUNT(*), SUM(amount) FROM data WHERE event_date = 20250115".into(),
+    engine: EngineKind::DuckDb,
+    custom_cmd: None,
+    label: Some("duckdb-cold".into()),
+    net_profile: NetworkProfile::from_preset("s3-same-region")?,
+    verify_results: true,
+}).await?;
+assert_eq!(report.analysis.category_breakdown.total(), report.analysis.total_bytes_downloaded);
+```
 
 ---
 
-## Stability & Versioning Policy
+## Community, Leaderboard & Stability
 
-- **Trace JSON Schema (`docs/schema.json`):** Versioned via `schema_version = "1"`. Additive fields are minor bumps; breaking field changes increment `schema_version`. Verified in CI on every PR via `parqscope --schema`.
-- **Rust API:** Checked automatically with `cargo-semver-checks` on every release.
-- **MSRV:** Rust `1.88` (verified in `.github/workflows/msrv.yml`).
-- **Safety:** `#![forbid(unsafe_code)]` crate-wide. Fuzz targets cover RFC 9110 Range parsing, Parquet metadata mapping, and `#share=v1.` token decoding.
+- **Open Benchmark Leaderboard:** Submit reproducible engine comparisons via PR to [`benchmarks/submissions/`](benchmarks/submissions/) (auto-verified by `scripts/verify_submission.py`) and browse live results at [dfbustosus.github.io/parqscope/leaderboard/](https://dfbustosus.github.io/parqscope/leaderboard/).
+- **Canonical JSON Schema:** Inspect [`docs/schema.json`](docs/schema.json) or run `parqscope --schema`. Additive fields inside `schema_version: "1"` preserve backward compatibility; breaking changes bump `schema_version`.
+- **Contributing:** Run `./scripts/check.sh` locally to execute formatting, clippy across feature matrices, full tests, rustdoc `-D warnings`, JSON Schema diff verification, Criterion bench compile check, and end-to-end CLI/MCP/Python contract tests. See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
 
 ---
 
-## Contributing & Community Leaderboard
-
-We welcome engine adapters, diagnostic rules, bug fixes, and verified engine benchmark submissions!
-
-- Read [CONTRIBUTING.md](CONTRIBUTING.md) and browse [Good First Issues](docs/contributing/good-first-issues.md).
-- Run `./scripts/check.sh` locally to execute the exact contributor CI suite.
-- Submit reproducible engine benchmark traces to the [Open Engine I/O Leaderboard](https://dfbustosus.github.io/parqscope/leaderboard/) using `./scripts/submit.sh`.
-
-## License
-
-Licensed under the [Apache License, Version 2.0](LICENSE).
+<div align="center">
+  Licensed under <a href="LICENSE">Apache-2.0</a> &middot; Built by <a href="https://github.com/dfbustosus">@dfbustosus</a>
+</div>
