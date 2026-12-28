@@ -13,9 +13,9 @@ use crate::engines::{detect_engines, EngineKind};
 use crate::error::Result;
 use crate::gates::{evaluate_gate, SloPolicy};
 use crate::mcp::schema::tool_definitions;
-use crate::parquet_map::decode_parquet_file;
-use crate::runner::{trace_query, TraceRunOptions};
-use crate::trace::{load_trace_json, NetworkProfile};
+use crate::parquet_map::{decode_parquet_file, ParquetFileMap};
+use crate::runner::{run_demo, trace_query, TraceRunOptions};
+use crate::trace::{load_trace_json, NetworkProfile, TraceReport};
 
 const PROTOCOL_VERSION: &str = "2025-03-26";
 
@@ -98,8 +98,15 @@ async fn dispatch_tool(name: &str, args: &Value) -> Value {
             let Some(path) = args.get("path").and_then(Value::as_str) else {
                 return tool_error("missing required argument `path`");
             };
+            let include_raw = args
+                .get("include_raw_regions")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             match decode_parquet_file(&PathBuf::from(path)) {
-                Ok(map) => tool_json(&serde_json::to_value(map).unwrap_or_else(|_| json!({}))),
+                Ok(map) if include_raw => {
+                    tool_json(&serde_json::to_value(map).unwrap_or_else(|_| json!({})))
+                }
+                Ok(map) => tool_json(&compact_file_map(&map)),
                 Err(e) => tool_error(&e.to_string()),
             }
         }
@@ -115,24 +122,22 @@ async fn dispatch_tool(name: &str, args: &Value) -> Value {
                 .get("net_profile")
                 .and_then(Value::as_str)
                 .unwrap_or("local");
+            let include_raw = args
+                .get("include_raw_regions")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
 
-            let engine = if engine_str.eq_ignore_ascii_case("auto") {
-                detect_engines()
-                    .into_iter()
-                    .find(|d| {
-                        d.available
-                            && matches!(
-                                d.kind,
-                                EngineKind::DuckDb | EngineKind::Polars | EngineKind::DataFusion
-                            )
-                    })
-                    .map(|d| d.kind)
-                    .unwrap_or(EngineKind::BuiltinProbe)
-            } else {
-                match EngineKind::parse(engine_str) {
-                    Ok(k) => k,
+            let policy = match args.get("slo").and_then(Value::as_str) {
+                Some(expr) if !expr.trim().is_empty() => match SloPolicy::parse(expr) {
+                    Ok(p) => Some(p),
                     Err(e) => return tool_error(&e.to_string()),
-                }
+                },
+                _ => None,
+            };
+
+            let engine = match resolve_mcp_engine(engine_str) {
+                Ok(k) => k,
+                Err(msg) => return tool_error(&msg),
             };
             let net_profile = match NetworkProfile::from_preset(net_str) {
                 Ok(p) => p,
@@ -151,7 +156,59 @@ async fn dispatch_tool(name: &str, args: &Value) -> Value {
             .await
             {
                 Ok(report) => {
-                    tool_json(&serde_json::to_value(report).unwrap_or_else(|_| json!({})))
+                    let verdict = policy.as_ref().map(|p| evaluate_gate(&report, None, p));
+                    let mut payload = if include_raw {
+                        serde_json::to_value(&report).unwrap_or_else(|_| json!({}))
+                    } else {
+                        compact_trace_report(&report)
+                    };
+                    if let (Some(v), Some(obj)) = (verdict, payload.as_object_mut()) {
+                        obj.insert(
+                            "verdict".into(),
+                            serde_json::to_value(v).unwrap_or_else(|_| json!({})),
+                        );
+                    }
+                    tool_json(&payload)
+                }
+                Err(e) => tool_error(&e.to_string()),
+            }
+        }
+        "parqscope_demo" => {
+            let rows = args
+                .get("rows")
+                .and_then(Value::as_u64)
+                .unwrap_or(131_072)
+                .clamp(1024, 1_048_576) as usize;
+            let rg_rows = args
+                .get("row_group_rows")
+                .and_then(Value::as_u64)
+                .unwrap_or(4_096)
+                .clamp(256, rows as u64) as usize;
+            let engine_str = args.get("engine").and_then(Value::as_str).unwrap_or("auto");
+            let requested = if engine_str.eq_ignore_ascii_case("auto") {
+                Vec::new()
+            } else {
+                match EngineKind::parse(engine_str) {
+                    Ok(k) => vec![k],
+                    Err(e) => return tool_error(&e.to_string()),
+                }
+            };
+            match run_demo(rows, rg_rows, &requested, NetworkProfile::local()).await {
+                Ok(reports) => {
+                    let summaries: Vec<Value> = reports.iter().map(compact_trace_report).collect();
+                    let diff = if reports.len() >= 2 {
+                        Some(diff_analyses(
+                            reports[0].display_label(),
+                            &reports[0].engine,
+                            &reports[0].analysis,
+                            reports[1].display_label(),
+                            &reports[1].engine,
+                            &reports[1].analysis,
+                        ))
+                    } else {
+                        None
+                    };
+                    tool_json(&json!({ "runs": summaries, "diff": diff }))
                 }
                 Err(e) => tool_error(&e.to_string()),
             }
@@ -191,6 +248,63 @@ async fn dispatch_tool(name: &str, args: &Value) -> Value {
         }
         other => tool_error(&format!("unknown tool `{other}`")),
     }
+}
+
+fn resolve_mcp_engine(engine_str: &str) -> std::result::Result<EngineKind, String> {
+    if engine_str.eq_ignore_ascii_case("auto") {
+        let detected = detect_engines();
+        for pref in [
+            EngineKind::DuckDb,
+            EngineKind::Polars,
+            EngineKind::DataFusion,
+            EngineKind::PyArrow,
+        ] {
+            if detected.iter().any(|d| d.kind == pref && d.available) {
+                return Ok(pref);
+            }
+        }
+        return Ok(EngineKind::BuiltinProbe);
+    }
+    EngineKind::parse(engine_str).map_err(|e| e.to_string())
+}
+
+fn compact_file_map(map: &ParquetFileMap) -> Value {
+    json!({
+        "file_name": map.file_name,
+        "file_size": map.file_size,
+        "sha256": map.sha256,
+        "num_rows": map.num_rows,
+        "num_row_groups": map.num_row_groups,
+        "num_columns": map.num_columns,
+        "created_by": map.created_by,
+        "format_version": map.format_version,
+        "footer_offset": map.footer_offset,
+        "footer_len": map.footer_len,
+        "has_page_index": map.has_page_index,
+        "has_bloom_filters": map.has_bloom_filters,
+        "columns": map.columns,
+        "total_chunks": map.chunks.len(),
+        "total_regions": map.regions.len()
+    })
+}
+
+fn compact_trace_report(report: &TraceReport) -> Value {
+    let files: Vec<Value> = report.files.iter().map(compact_file_map).collect();
+    let sample_requests: Vec<&crate::trace::HttpRequestEvent> =
+        report.requests.iter().take(50).collect();
+    json!({
+        "schema_version": report.schema_version,
+        "trace_id": report.trace_id,
+        "label": report.display_label(),
+        "query": report.query,
+        "network_profile": report.network_profile,
+        "engine": report.engine,
+        "files": files,
+        "analysis": report.analysis,
+        "total_requests": report.requests.len(),
+        "requests_sample": sample_requests,
+        "requests_truncated": report.requests.len() > 50
+    })
 }
 
 fn tool_json(val: &Value) -> Value {
@@ -234,7 +348,7 @@ mod tests {
         let list = handle_rpc_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
             .await
             .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 4);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 5);
 
         let doc = handle_rpc_line(
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"parqscope_doctor","arguments":{}}}"#,
@@ -242,5 +356,16 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(doc["result"]["isError"], false);
+
+        let demo = handle_rpc_line(
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"parqscope_demo","arguments":{"rows":2048,"row_group_rows":512,"engine":"probe"}}}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(demo["result"]["isError"], false);
+        let text = demo["result"]["content"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["runs"].as_array().unwrap().len(), 2);
+        assert!(parsed["diff"]["bytes_ratio"].as_f64().unwrap() > 1.0);
     }
 }
