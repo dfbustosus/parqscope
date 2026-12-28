@@ -209,7 +209,12 @@ pub fn trace_report_json_schema() -> Value {
                     "projected_s3_rtt_ms",
                     "files",
                     "diagnostics"
-                ]
+                ],
+                "properties": {
+                    "serial_waves": { "type": "integer", "minimum": 0 },
+                    "coalescing_gap_bytes": { "type": "integer", "minimum": 0 },
+                    "projected_s3_rtt_ms": { "type": "integer", "minimum": 0 }
+                }
             }
         }
     })
