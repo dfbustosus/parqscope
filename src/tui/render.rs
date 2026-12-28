@@ -41,13 +41,19 @@ pub fn draw(frame: &mut Frame<'_>, state: &TuiState) {
 fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let report = state.current();
     let a = &report.analysis;
-    let max_conc = a
-        .files
-        .first()
-        .map(|f| f.max_concurrency)
-        .unwrap_or(1)
-        .max(1);
-    let sim_waves = (a.http_request_count as f64 / max_conc as f64).ceil() as u64;
+    let sim_waves = if a.serial_waves > 0 {
+        a.serial_waves as u64
+    } else if a.http_request_count == 0 {
+        0
+    } else {
+        let max_conc = a
+            .files
+            .first()
+            .map(|f| f.max_concurrency)
+            .unwrap_or(1)
+            .max(1);
+        (a.http_request_count as f64 / max_conc as f64).ceil() as u64
+    };
     let sim_rtt_total = sim_waves.saturating_mul(state.sim_rtt_ms);
 
     let trace_badge = if state.reports.len() > 1 {
@@ -108,7 +114,7 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
             Style::default().fg(palette::MUTED),
         ),
         Span::styled(
-            format!("~{sim_rtt_total} ms"),
+            format!("~{sim_rtt_total} ms ({sim_waves}w)"),
             Style::default().fg(palette::WARN),
         ),
     ]);
@@ -235,13 +241,14 @@ fn draw_heatmap(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
                     chunk.page_count
                 )),
                 Line::from(format!(
-                    "Stats: min={} | max={} | nulls={} | dict={} | page_idx={} | bloom={}",
+                    "Stats: min={} | max={} | nulls={} | order={} | dict={} | page_idx={} | bloom={}",
                     chunk.min_value.as_deref().unwrap_or("-"),
                     chunk.max_value.as_deref().unwrap_or("-"),
                     chunk
                         .null_count
                         .map(|v| v.to_string())
                         .unwrap_or_else(|| "-".into()),
+                    chunk.boundary_order.as_deref().unwrap_or("-"),
                     chunk.has_dictionary,
                     chunk.has_page_index,
                     chunk.has_bloom_filter
@@ -269,13 +276,14 @@ fn draw_byte_map(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let b = &report.analysis.category_breakdown;
     let mut lines = vec![
         Line::from(format!(
-            "Structural Breakdown: Data={} | Dict={} | Footer={} | PageIdx={} | Bloom={} | Pad={}",
+            "Structural Breakdown: Data={} | Dict={} | Footer={} | PageIdx={} | Bloom={} | Pad={} | GapWaste={}",
             format_bytes(b.data_page_bytes),
             format_bytes(b.dictionary_bytes),
             format_bytes(b.footer_bytes),
             format_bytes(b.page_index_bytes),
             format_bytes(b.bloom_filter_bytes),
-            format_bytes(b.padding_bytes)
+            format_bytes(b.padding_bytes),
+            format_bytes(report.analysis.coalescing_gap_bytes)
         )),
         Line::from(""),
     ];
