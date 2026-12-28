@@ -1,0 +1,17 @@
+//! Sweep-line interval attribution, overlap analysis, diagnostics, and trace diffing.
+
+pub mod diagnostics;
+pub mod diff;
+pub mod intervals;
+pub mod metrics;
+
+pub use diagnostics::{evaluate_diagnostics, Diagnostic, DiagnosticSeverity};
+pub use diff::{diff_analyses, ColumnDiff, TraceDiff};
+pub use intervals::{
+    analyze_overlaps, attribute_to_regions, effective_delivered_ranges, max_concurrency,
+    union_bytes, OverlapSegment, OverlapSummary, RegionHit,
+};
+pub use metrics::{
+    analyze_trace, ColumnAccessSummary, FileTraceAnalysis, RegionCategoryBreakdown,
+    RequestSizeStats, RowGroupAccessSummary, TraceAnalysis,
+};
