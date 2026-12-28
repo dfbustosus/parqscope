@@ -305,6 +305,40 @@ pub fn max_concurrency(events: &[HttpRequestEvent]) -> usize {
     usize::try_from(max_c).unwrap_or(0)
 }
 
+/// Computes the exact number of causally sequential HTTP round-trip waves via
+/// earliest-finish-time interval-graph chain decomposition (`O(n log n)`).
+///
+/// By Dilworth/Mirsky's theorem on interval orders, the maximum set of mutually
+/// non-overlapping `[t_start_us, t_end_us)` intervals equals the exact minimum
+/// number of sequential round-trip waves on the query's critical path (unlike
+/// naive `ceil(N / max_concurrency)`, which under-counts serial metadata probes
+/// followed by a wide parallel data wave).
+pub fn causal_serial_waves(events: &[HttpRequestEvent]) -> usize {
+    if events.is_empty() {
+        return 0;
+    }
+    let mut intervals: Vec<(u64, u64)> = events
+        .iter()
+        .map(|e| {
+            let start = e.t_start_us;
+            let end = e.t_start_us.saturating_add(e.duration_us.max(1));
+            (start, end)
+        })
+        .collect();
+    // Sort by earliest finish time, then earliest start time.
+    intervals.sort_by_key(|&(start, end)| (end, start));
+
+    let mut waves = 0usize;
+    let mut last_end = 0_u64;
+    for (start, end) in intervals {
+        if waves == 0 || start >= last_end {
+            waves += 1;
+            last_end = end;
+        }
+    }
+    waves
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,7 +359,54 @@ mod tests {
             min_value: None,
             max_value: None,
             null_count: None,
+            is_null_page: None,
         }
+    }
+
+    fn mk_time_event(seq: u64, t_start_us: u64, duration_us: u64) -> HttpRequestEvent {
+        HttpRequestEvent {
+            seq,
+            connection_id: 1,
+            method: "GET".into(),
+            path: "a.parquet".into(),
+            status: 206,
+            range_header: None,
+            ranges: Vec::new(),
+            requested_bytes: 0,
+            delivered_bytes: 0,
+            aborted: false,
+            t_start_us,
+            ttfb_us: duration_us,
+            duration_us,
+            user_agent: None,
+        }
+    }
+
+    #[test]
+    fn causal_serial_waves_captures_serial_metadata_plus_parallel_data_wave() {
+        // 3 serial metadata probes (HEAD, footer, page index) + 16 concurrent data GETs
+        let mut evs = vec![
+            mk_time_event(1, 0, 100),
+            mk_time_event(2, 100, 100),
+            mk_time_event(3, 200, 100),
+        ];
+        for i in 0..16_u64 {
+            evs.push(mk_time_event(4 + i, 300 + i, 500));
+        }
+        assert_eq!(max_concurrency(&evs), 16);
+        // Naive ceil(19/16) would wrongly say 2; exact critical path is 4 waves!
+        assert_eq!(causal_serial_waves(&evs), 4);
+    }
+
+    #[test]
+    fn causal_serial_waves_handles_empty_and_strictly_serial_traces() {
+        assert_eq!(causal_serial_waves(&[]), 0);
+        let serial = vec![
+            mk_time_event(1, 0, 50),
+            mk_time_event(2, 50, 50),
+            mk_time_event(3, 120, 10),
+        ];
+        assert_eq!(causal_serial_waves(&serial), 3);
     }
 
     #[test]
