@@ -155,6 +155,7 @@ fn build_file_map(
                 total_uncompressed_bytes: 0,
                 has_bloom_filter: false,
                 has_page_index: false,
+                boundary_order: None,
             }
         })
         .collect();
@@ -211,6 +212,9 @@ fn build_file_map(
             if has_page_idx {
                 file_has_page_index = true;
             }
+            let chunk_col_index = rg_page_index.column_index(col_idx);
+            let boundary_order = extract_boundary_order(chunk_col_index);
+
             if let Some(col_info) = columns.get_mut(col_idx) {
                 col_info.total_compressed_bytes = col_info
                     .total_compressed_bytes
@@ -220,6 +224,13 @@ fn build_file_map(
                     .saturating_add(uncompressed_bytes);
                 col_info.has_bloom_filter |= has_bloom;
                 col_info.has_page_index |= has_page_idx;
+                if let Some(ref bo) = boundary_order {
+                    col_info.boundary_order = Some(match col_info.boundary_order.as_deref() {
+                        None => bo.clone(),
+                        Some(prev) if prev == bo => bo.clone(),
+                        Some(_) => "UNORDERED".to_string(),
+                    });
+                }
             }
 
             let (min_value, max_value, null_count) = extract_chunk_stats(chunk);
@@ -246,6 +257,7 @@ fn build_file_map(
                         min_value: None,
                         max_value: None,
                         null_count: None,
+                        is_null_page: None,
                     });
                 }
             }
@@ -263,7 +275,7 @@ fn build_file_map(
                 rg_rows,
                 uncompressed_bytes,
                 rg_page_index.offset_index(col_idx),
-                rg_page_index.column_index(col_idx),
+                chunk_col_index,
                 (&min_value, &max_value, null_count),
             );
 
@@ -327,6 +339,7 @@ fn build_file_map(
                 min_value,
                 max_value,
                 null_count,
+                boundary_order,
             });
         }
 
@@ -409,7 +422,7 @@ fn emit_data_page_regions(
                     .unwrap_or(rg_rows);
                 let this_first_row = u64::try_from(loc.first_row_index).unwrap_or(0);
                 let page_rows = next_first_row.saturating_sub(this_first_row);
-                let (p_min, p_max, p_nulls) = extract_page_stats(col_idx_meta, p_idx);
+                let (p_min, p_max, p_nulls, p_is_null) = extract_page_stats(col_idx_meta, p_idx);
 
                 out.push(ByteRegion {
                     start,
@@ -425,6 +438,7 @@ fn emit_data_page_regions(
                     min_value: p_min,
                     max_value: p_max,
                     null_count: p_nulls,
+                    is_null_page: p_is_null,
                 });
             }
             return locations.len();
@@ -446,6 +460,7 @@ fn emit_data_page_regions(
             min_value: chunk_stats.0.clone(),
             max_value: chunk_stats.1.clone(),
             null_count: chunk_stats.2,
+            is_null_page: None,
         });
     }
     1
@@ -489,6 +504,7 @@ fn push_aux_region(
         min_value: None,
         max_value: None,
         null_count: None,
+        is_null_page: None,
     });
 }
 
@@ -507,6 +523,7 @@ fn make_simple_region(start: u64, end: u64, kind: RegionKind) -> ByteRegion {
         min_value: None,
         max_value: None,
         null_count: None,
+        is_null_page: None,
     }
 }
 
@@ -578,12 +595,12 @@ fn extract_chunk_stats(
             s.max_opt().map(|v| format!("{v}")),
         ),
         Statistics::Float(s) => (
-            s.min_opt().map(|v| format!("{v:.4}")),
-            s.max_opt().map(|v| format!("{v:.4}")),
+            s.min_opt().map(ToString::to_string),
+            s.max_opt().map(ToString::to_string),
         ),
         Statistics::Double(s) => (
-            s.min_opt().map(|v| format!("{v:.4}")),
-            s.max_opt().map(|v| format!("{v:.4}")),
+            s.min_opt().map(ToString::to_string),
+            s.max_opt().map(ToString::to_string),
         ),
         Statistics::ByteArray(s) => (
             s.min_opt().map(|v| format_bytes_preview(v.data())),
@@ -597,53 +614,73 @@ fn extract_chunk_stats(
     (min_val, max_val, null_count)
 }
 
+fn extract_boundary_order(col_idx: Option<&ColumnIndexMetaData>) -> Option<String> {
+    let order = col_idx?.get_boundary_order()?;
+    let s = format!("{order:?}").to_ascii_uppercase();
+    Some(if s.contains("ASCENDING") {
+        "ASCENDING".to_string()
+    } else if s.contains("DESCENDING") {
+        "DESCENDING".to_string()
+    } else {
+        "UNORDERED".to_string()
+    })
+}
+
 fn extract_page_stats(
     col_idx: Option<&ColumnIndexMetaData>,
     page_idx: usize,
-) -> (Option<String>, Option<String>, Option<u64>) {
+) -> (Option<String>, Option<String>, Option<u64>, Option<bool>) {
     let Some(ci) = col_idx else {
-        return (None, None, None);
+        return (None, None, None, None);
     };
     match ci {
         ColumnIndexMetaData::BOOLEAN(idx) => (
             idx.min_value(page_idx).map(|v| v.to_string()),
             idx.max_value(page_idx).map(|v| v.to_string()),
             idx.null_count(page_idx).and_then(|v| u64::try_from(v).ok()),
+            Some(idx.is_null_page(page_idx)),
         ),
         ColumnIndexMetaData::INT32(idx) => (
             idx.min_value(page_idx).map(|v| v.to_string()),
             idx.max_value(page_idx).map(|v| v.to_string()),
             idx.null_count(page_idx).and_then(|v| u64::try_from(v).ok()),
+            Some(idx.is_null_page(page_idx)),
         ),
         ColumnIndexMetaData::INT64(idx) => (
             idx.min_value(page_idx).map(|v| v.to_string()),
             idx.max_value(page_idx).map(|v| v.to_string()),
             idx.null_count(page_idx).and_then(|v| u64::try_from(v).ok()),
+            Some(idx.is_null_page(page_idx)),
         ),
         ColumnIndexMetaData::INT96(idx) => (
             idx.min_value(page_idx).map(|v| format!("{v}")),
             idx.max_value(page_idx).map(|v| format!("{v}")),
             idx.null_count(page_idx).and_then(|v| u64::try_from(v).ok()),
+            Some(idx.is_null_page(page_idx)),
         ),
         ColumnIndexMetaData::FLOAT(idx) => (
-            idx.min_value(page_idx).map(|v| format!("{v:.4}")),
-            idx.max_value(page_idx).map(|v| format!("{v:.4}")),
+            idx.min_value(page_idx).map(ToString::to_string),
+            idx.max_value(page_idx).map(ToString::to_string),
             idx.null_count(page_idx).and_then(|v| u64::try_from(v).ok()),
+            Some(idx.is_null_page(page_idx)),
         ),
         ColumnIndexMetaData::DOUBLE(idx) => (
-            idx.min_value(page_idx).map(|v| format!("{v:.4}")),
-            idx.max_value(page_idx).map(|v| format!("{v:.4}")),
+            idx.min_value(page_idx).map(ToString::to_string),
+            idx.max_value(page_idx).map(ToString::to_string),
             idx.null_count(page_idx).and_then(|v| u64::try_from(v).ok()),
+            Some(idx.is_null_page(page_idx)),
         ),
         ColumnIndexMetaData::BYTE_ARRAY(idx) => (
             idx.min_value(page_idx).map(format_bytes_preview),
             idx.max_value(page_idx).map(format_bytes_preview),
             idx.null_count(page_idx).and_then(|v| u64::try_from(v).ok()),
+            Some(idx.is_null_page(page_idx)),
         ),
         ColumnIndexMetaData::FIXED_LEN_BYTE_ARRAY(idx) => (
             idx.min_value(page_idx).map(format_bytes_preview),
             idx.max_value(page_idx).map(format_bytes_preview),
             idx.null_count(page_idx).and_then(|v| u64::try_from(v).ok()),
+            Some(idx.is_null_page(page_idx)),
         ),
     }
 }
