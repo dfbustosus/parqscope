@@ -3,6 +3,8 @@
 
 use std::time::Instant;
 
+use parquet::file::metadata::ParquetMetaDataReader;
+use parquet::file::statistics::Statistics;
 use tokio::process::Command;
 
 use crate::engines::detect::{detect_engines, EngineKind, EngineTransport};
@@ -26,7 +28,8 @@ pub struct RunSpec {
     pub custom_cmd: Option<String>,
     /// Whether to capture normalized query output rows and compute `result_sha256`.
     pub verify_results: bool,
-    /// Optional pre-decoded file map used by [`EngineKind::BuiltinProbe`].
+    /// Optional pre-decoded file map (retained for API compatibility; `builtin-probe`
+    /// decodes Parquet Thrift metadata strictly from HTTP wire bytes).
     pub file_map: Option<ParquetFileMap>,
 }
 
@@ -103,6 +106,7 @@ async fn run_duckdb_cli(
     let query = resolve_sql_url(&spec.query, &spec.url);
     let script = format!(
         "SET enable_object_cache=false;\n\
+         SET enable_http_metadata_cache=false;\n\
          CREATE OR REPLACE VIEW data AS SELECT * FROM read_parquet('{}');\n\
          {query};",
         escape_sql_single(&spec.url)
@@ -135,8 +139,12 @@ async fn run_duckdb_python(
 import sys, duckdb
 url, query = sys.argv[1], sys.argv[2]
 con = duckdb.connect()
-con.execute("SET enable_object_cache=false")
-con.execute(f"CREATE VIEW data AS SELECT * FROM read_parquet('{url}')")
+for pragma in ("SET enable_object_cache=false", "SET enable_http_metadata_cache=false"):
+    try:
+        con.execute(pragma)
+    except Exception:
+        pass
+con.execute("CREATE VIEW data AS SELECT * FROM read_parquet(?)", [url])
 rows = con.execute(query).fetchall()
 for r in rows:
     print(",".join("" if v is None else str(v) for v in r))
@@ -264,38 +272,120 @@ async fn run_pyarrow_python(
     version: Option<String>,
     spec: &RunSpec,
 ) -> Result<EngineMetadata> {
+    // Persistent HTTP/1.1 keep-alive seekable reader + real column projection &
+    // row-group filter pushdown via `pyarrow.parquet.read_table`.
     let py_script = r#"
-import sys, urllib.request, pyarrow.parquet as pq
-url = sys.argv[1]
-class HttpRangeFile:
-    def __init__(self, u):
-        self.u = u
-        req = urllib.request.Request(u, method="HEAD")
-        with urllib.request.urlopen(req) as resp:
-            self.size = int(resp.headers["Content-Length"])
+import http.client, io, re, sys, urllib.parse
+import pyarrow.parquet as pq
+
+url, sql = sys.argv[1], sys.argv[2]
+parsed = urllib.parse.urlparse(url)
+path_q = parsed.path + (("?" + parsed.query) if parsed.query else "")
+
+class KeepAliveHttpRangeFile(io.RawIOBase):
+    def __init__(self, parsed_url, req_path):
+        self.parsed = parsed_url
+        self.req_path = req_path
+        self.conn = self._open_conn()
+        self.conn.request("HEAD", self.req_path, headers={"Connection": "keep-alive"})
+        resp = self.conn.getresponse()
+        resp.read()
+        self.size = int(resp.getheader("Content-Length", "0"))
         self.pos = 0
+
+    def _open_conn(self):
+        if self.parsed.scheme == "https":
+            return http.client.HTTPSConnection(self.parsed.hostname, self.parsed.port or 443)
+        return http.client.HTTPConnection(self.parsed.hostname, self.parsed.port or 80)
+
+    def readable(self): return True
+    def seekable(self): return True
+    def tell(self): return self.pos
+
     def seek(self, offset, whence=0):
         if whence == 0: self.pos = offset
         elif whence == 1: self.pos += offset
         elif whence == 2: self.pos = self.size + offset
+        self.pos = max(0, min(self.size, self.pos))
         return self.pos
-    def tell(self): return self.pos
-    def readable(self): return True
-    def seekable(self): return True
+
     def read(self, n=-1):
-        if self.pos >= self.size: return b""
-        end = self.size - 1 if n < 0 else min(self.size - 1, self.pos + n - 1)
-        req = urllib.request.Request(self.u, headers={"Range": f"bytes={self.pos}-{end}"})
-        with urllib.request.urlopen(req) as resp:
-            data = resp.read()
-        self.pos += len(data)
-        return data
-pf = pq.ParquetFile(HttpRangeFile(url))
-print(pf.metadata.num_rows)
+        if self.pos >= self.size:
+            return b""
+        end = self.size - 1 if (n is None or n < 0) else min(self.size - 1, self.pos + n - 1)
+        if end < self.pos:
+            return b""
+        for attempt in range(2):
+            try:
+                self.conn.request(
+                    "GET",
+                    self.req_path,
+                    headers={"Range": f"bytes={self.pos}-{end}", "Connection": "keep-alive"},
+                )
+                resp = self.conn.getresponse()
+                data = resp.read()
+                self.pos += len(data)
+                return data
+            except http.client.HTTPException:
+                if attempt == 1:
+                    raise
+                self.conn.close()
+                self.conn = self._open_conn()
+        return b""
+
+    def readinto(self, b):
+        data = self.read(len(b))
+        b[:len(data)] = data
+        return len(data)
+
+    def close(self):
+        try:
+            self.conn.close()
+        except Exception:
+            pass
+        super().close()
+
+f = KeepAliveHttpRangeFile(parsed, path_q)
+try:
+    pf = pq.ParquetFile(f)
+    schema_cols = [pf.schema_arrow.field(i).name for i in range(len(pf.schema_arrow))]
+    sql_low = sql.lower()
+    if "select *" in sql_low:
+        cols = schema_cols
+    else:
+        cols = [c for c in schema_cols if re.search(rf"\b{re.escape(c.lower())}\b", sql_low)]
+        if not cols:
+            cols = None
+
+    filters = []
+    m_where = re.search(r"\bwhere\b(.+?)(?:\bgroup\s+by\b|\border\s+by\b|\blimit\b|$)", sql, re.I | re.S)
+    if m_where:
+        for clause in re.split(r"\band\b", m_where.group(1), flags=re.I):
+            mb = re.search(r"\b([A-Za-z_][A-Za-z0-9_]*)\s+between\s+(-?\d+)\s+and\s+(-?\d+)", clause, re.I)
+            if mb:
+                c, lo, hi = mb.group(1), int(mb.group(2)), int(mb.group(3))
+                if c in schema_cols:
+                    filters.append((c, ">=", lo))
+                    filters.append((c, "<=", hi))
+                continue
+            mc = re.search(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*(=|!=|<=|>=|<|>)\s*(?:'([^']*)'|(-?\d+(?:\.\d+)?))", clause)
+            if mc:
+                c, op, sval, nval = mc.group(1), mc.group(2), mc.group(3), mc.group(4)
+                if c in schema_cols:
+                    val = sval if sval is not None else (float(nval) if "." in nval else int(nval))
+                    filters.append((c, op, val))
+
+    if cols is None and not filters and "count(" in sql_low:
+        print(pf.metadata.num_rows)
+    else:
+        tbl = pq.read_table(f, columns=cols, filters=filters or None)
+        print(tbl.num_rows)
+finally:
+    f.close()
 "#;
     let started = Instant::now();
     let out = Command::new(py)
-        .args(["-c", py_script, &spec.url])
+        .args(["-c", py_script, &spec.url, &spec.query])
         .output()
         .await
         .map_err(|e| Error::Engine {
@@ -317,16 +407,8 @@ async fn run_clickhouse_cli(
     version: Option<String>,
     spec: &RunSpec,
 ) -> Result<EngineMetadata> {
-    let query = spec
-        .query
-        .replace(
-            "{{url}}",
-            &format!("url('{}', 'Parquet')", escape_sql_single(&spec.url)),
-        )
-        .replace(
-            "FROM data",
-            &format!("FROM url('{}', 'Parquet')", escape_sql_single(&spec.url)),
-        );
+    let url_expr = format!("url('{}', 'Parquet')", escape_sql_single(&spec.url));
+    let query = rewrite_clickhouse_from_data(&spec.query.replace("{{url}}", &url_expr), &url_expr);
     let started = Instant::now();
     let out = Command::new(bin)
         .args(["local", "--format", "CSV", "--query", &query])
@@ -382,9 +464,19 @@ async fn run_custom_command(cmd_template: &str, spec: &RunSpec) -> Result<Engine
     )
 }
 
-/// Built-in zero-dependency Rust Parquet HTTP Range reader that performs real
-/// `HEAD`, tail footer fetch, column projection, and row-group min/max pruning
-/// against the live loopback Range server.
+/// Built-in zero-dependency Rust Parquet HTTP Range reader that operates
+/// strictly over the live HTTP wire (never peeking at local disk):
+///
+/// 1. `HEAD` to discover `Content-Length`.
+/// 2. Speculative 64 KiB tail `GET` (`(64 * 1024).min(file_size)`), cached in memory.
+/// 3. Parses trailing `[footer_len: u32 LE][PAR1]` from the HTTP tail bytes;
+///    fetches the remainder of the Thrift footer only if `footer_len + 8 > tail_size`.
+/// 4. Decodes real Parquet `FileMetaData` directly from HTTP wire bytes via
+///    [`ParquetMetaDataReader::decode_metadata`].
+/// 5. Evaluates SQL column projection and row-group min/max pruning (`=`, `!=`,
+///    `<`, `<=`, `>`, `>=`, `BETWEEN`, and compound `AND` predicates).
+/// 6. Fetches only surviving projected column chunks whose byte range is not
+///    already satisfied by the in-memory tail buffer (zero redundant overlap).
 async fn run_builtin_probe(spec: &RunSpec) -> Result<EngineMetadata> {
     let started = Instant::now();
     let client = reqwest::Client::builder()
@@ -405,104 +497,132 @@ async fn run_builtin_probe(spec: &RunSpec) -> Result<EngineMetadata> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
 
+    if file_size < 12 {
+        return Err(Error::Http(format!(
+            "remote Parquet object too small ({file_size} bytes)"
+        )));
+    }
+
     // 2. Speculative 64 KiB tail fetch for footer + magic (matching DuckDB/Polars behavior)
-    let tail_size = 64 * 1024_u64.min(file_size);
-    if tail_size > 0 {
-        let tail_start = file_size - tail_size;
-        let resp = client
+    let tail_size = (64 * 1024_u64).min(file_size);
+    let mut cached_start = file_size - tail_size;
+    let tail_resp = client
+        .get(&spec.url)
+        .header("Range", format!("bytes={cached_start}-{}", file_size - 1))
+        .send()
+        .await
+        .map_err(|e| Error::Http(e.to_string()))?;
+    let mut cached_tail = tail_resp
+        .bytes()
+        .await
+        .map_err(|e| Error::Http(e.to_string()))?
+        .to_vec();
+
+    if cached_tail.len() < 8 || &cached_tail[cached_tail.len() - 4..] != b"PAR1" {
+        return Err(Error::Http(
+            "invalid trailing PAR1 magic in HTTP tail response".into(),
+        ));
+    }
+    let len_pos = cached_tail.len() - 8;
+    let footer_len = u32::from_le_bytes([
+        cached_tail[len_pos],
+        cached_tail[len_pos + 1],
+        cached_tail[len_pos + 2],
+        cached_tail[len_pos + 3],
+    ]) as u64;
+    let footer_offset = file_size.saturating_sub(8 + footer_len);
+
+    // 3. If Thrift footer extends earlier than the 64 KiB speculative tail, fetch the exact missing prefix
+    if footer_offset < cached_start {
+        let prefix_resp = client
             .get(&spec.url)
-            .header("Range", format!("bytes={tail_start}-{}", file_size - 1))
+            .header(
+                "Range",
+                format!("bytes={footer_offset}-{}", cached_start - 1),
+            )
             .send()
             .await
             .map_err(|e| Error::Http(e.to_string()))?;
-        let _ = resp.bytes().await.map_err(|e| Error::Http(e.to_string()))?;
+        let prefix = prefix_resp
+            .bytes()
+            .await
+            .map_err(|e| Error::Http(e.to_string()))?;
+        let mut combined = Vec::with_capacity(prefix.len() + cached_tail.len());
+        combined.extend_from_slice(&prefix);
+        combined.extend_from_slice(&cached_tail);
+        cached_tail = combined;
+        cached_start = footer_offset;
     }
 
-    // 3. Parse simple projected columns & equality predicate from SQL query
-    let mut rows_matched_estimate = 0_u64;
-    if let Some(map) = &spec.file_map {
-        // Ensure full footer is fetched if footer > 64 KiB
-        if map.footer_offset < file_size.saturating_sub(tail_size) {
-            let resp = client
-                .get(&spec.url)
-                .header(
-                    "Range",
-                    format!(
-                        "bytes={}-{}",
-                        map.footer_offset,
-                        file_size.saturating_sub(tail_size + 1)
-                    ),
-                )
-                .send()
-                .await
-                .map_err(|e| Error::Http(e.to_string()))?;
-            let _ = resp.bytes().await.map_err(|e| Error::Http(e.to_string()))?;
-        }
+    // 4. Decode real Parquet Thrift FileMetaData strictly from HTTP bytes
+    let footer_rel_start = usize::try_from(footer_offset.saturating_sub(cached_start))
+        .map_err(|_| Error::Http("footer offset overflow".into()))?;
+    let footer_rel_end = cached_tail.len().saturating_sub(8);
+    let metadata =
+        ParquetMetaDataReader::decode_metadata(&cached_tail[footer_rel_start..footer_rel_end])?;
 
-        let q_lower = spec.query.to_ascii_lowercase();
-        let wanted_cols: Vec<usize> = map
-            .columns
-            .iter()
-            .filter(|c| {
-                q_lower.contains(&c.name.to_ascii_lowercase()) || q_lower.contains("select *")
-            })
-            .map(|c| c.index)
-            .collect();
-        let active_cols = if wanted_cols.is_empty() {
-            (0..map.num_columns.min(2)).collect::<Vec<_>>()
+    let schema = metadata.file_metadata().schema_descr();
+    let col_names: Vec<String> = (0..schema.num_columns())
+        .map(|i| schema.column(i).path().string())
+        .collect();
+
+    let predicates = parse_sql_predicates(&spec.query);
+    let q_lower = spec.query.to_ascii_lowercase();
+    let is_metadata_only_count = q_lower.contains("count(*)")
+        && !q_lower.contains(" where ")
+        && !q_lower.contains(" group by ");
+
+    let mut rows_matched_estimate = 0_u64;
+
+    if is_metadata_only_count {
+        rows_matched_estimate = u64::try_from(metadata.file_metadata().num_rows()).unwrap_or(0);
+    } else {
+        let active_cols: Vec<usize> = if q_lower.contains("select *") {
+            (0..col_names.len()).collect()
         } else {
-            wanted_cols
+            let matched: Vec<usize> = col_names
+                .iter()
+                .enumerate()
+                .filter(|(_, name)| contains_sql_identifier(&q_lower, &name.to_ascii_lowercase()))
+                .map(|(idx, _)| idx)
+                .collect();
+            if matched.is_empty() {
+                (0..col_names.len().min(1)).collect()
+            } else {
+                matched
+            }
         };
 
-        let eq_filter = extract_simple_int_equality(&spec.query);
-
-        for rg in 0..map.num_row_groups {
-            // Evaluate row-group min/max pruning if a simple `col = N` predicate is present
-            if let Some((ref pred_col, pred_val)) = eq_filter {
-                if let Some(chunk) = map
-                    .chunks
-                    .iter()
-                    .find(|c| c.row_group == rg && c.column_name.eq_ignore_ascii_case(pred_col))
-                {
-                    let min_i = chunk
-                        .min_value
-                        .as_deref()
-                        .and_then(|s| s.parse::<i64>().ok());
-                    let max_i = chunk
-                        .max_value
-                        .as_deref()
-                        .and_then(|s| s.parse::<i64>().ok());
-                    if let (Some(lo), Some(hi)) = (min_i, max_i) {
-                        if pred_val < lo || pred_val > hi {
-                            continue; // Pruned!
-                        }
-                    }
-                }
+        for rg in metadata.row_groups() {
+            if !row_group_matches_predicates(rg, &col_names, &predicates) {
+                continue;
             }
-
-            if let Some(rg_info) = map.row_groups.get(rg) {
-                rows_matched_estimate = rows_matched_estimate.saturating_add(rg_info.num_rows);
-            }
+            rows_matched_estimate =
+                rows_matched_estimate.saturating_add(u64::try_from(rg.num_rows()).unwrap_or(0));
 
             for &col_idx in &active_cols {
-                if let Some(chunk) = map
-                    .chunks
-                    .iter()
-                    .find(|c| c.row_group == rg && c.column_index == col_idx)
-                {
-                    if chunk.end_offset > chunk.start_offset {
-                        let resp = client
-                            .get(&spec.url)
-                            .header(
-                                "Range",
-                                format!("bytes={}-{}", chunk.start_offset, chunk.end_offset - 1),
-                            )
-                            .send()
-                            .await
-                            .map_err(|e| Error::Http(e.to_string()))?;
-                        let _ = resp.bytes().await.map_err(|e| Error::Http(e.to_string()))?;
-                    }
+                let chunk = rg.column(col_idx);
+                let (chunk_start, chunk_len) = chunk.byte_range();
+                if chunk_len == 0 {
+                    continue;
                 }
+                let chunk_end = chunk_start.saturating_add(chunk_len).min(file_size);
+                // Serve from already-downloaded in-memory tail buffer when fully covered,
+                // or clip to the uncached prefix [chunk_start, cached_start) to avoid overlap!
+                if chunk_start >= cached_start {
+                    continue;
+                }
+                let fetch_end = chunk_end.min(cached_start);
+                if fetch_end <= chunk_start {
+                    continue;
+                }
+                let resp = client
+                    .get(&spec.url)
+                    .header("Range", format!("bytes={chunk_start}-{}", fetch_end - 1))
+                    .send()
+                    .await
+                    .map_err(|e| Error::Http(e.to_string()))?;
+                let _ = resp.bytes().await.map_err(|e| Error::Http(e.to_string()))?;
             }
         }
     }
@@ -519,18 +639,293 @@ async fn run_builtin_probe(spec: &RunSpec) -> Result<EngineMetadata> {
     })
 }
 
-fn extract_simple_int_equality(sql: &str) -> Option<(String, i64)> {
+#[derive(Debug, Clone, PartialEq)]
+enum PredOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum PredVal {
+    Int(i64),
+    Float(f64),
+    Str(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct SqlPredicate {
+    column: String,
+    op: PredOp,
+    value: PredVal,
+}
+
+/// Extracts conjunctive (`AND`) scalar filter predicates from a SQL `WHERE` clause
+/// (`=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, and `BETWEEN lo AND hi`).
+fn parse_sql_predicates(sql: &str) -> Vec<SqlPredicate> {
     let lower = sql.to_ascii_lowercase();
-    let idx = lower.find("where ")?;
-    let rest = &sql[idx + 6..];
-    let eq_pos = rest.find('=')?;
-    let lhs = rest[..eq_pos].split_whitespace().last()?.trim();
-    let rhs = rest[eq_pos + 1..]
-        .trim()
-        .split(|c: char| !c.is_ascii_digit() && c != '-')
-        .next()?;
-    let val = rhs.parse::<i64>().ok()?;
-    Some((lhs.to_string(), val))
+    let Some(where_idx) = find_keyword(&lower, "where") else {
+        return Vec::new();
+    };
+    let after_where = &sql[where_idx + 5..];
+    let after_lower = &lower[where_idx + 5..];
+
+    // Cut at GROUP BY / ORDER BY / LIMIT / HAVING / semicolon
+    let end_idx = ["group by", "order by", "limit", "having", ";"]
+        .iter()
+        .filter_map(|kw| find_keyword(after_lower, kw))
+        .min()
+        .unwrap_or(after_where.len());
+    let clause = after_where[..end_idx].trim();
+
+    // Split on top-level `AND`, preserving `BETWEEN x AND y` pairs.
+    let tokens: Vec<&str> = clause.split_whitespace().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if tokens[i].eq_ignore_ascii_case("and") {
+            i += 1;
+            continue;
+        }
+        // Pattern: `col BETWEEN lo AND hi`
+        if i + 4 < tokens.len()
+            && tokens[i + 1].eq_ignore_ascii_case("between")
+            && tokens[i + 3].eq_ignore_ascii_case("and")
+        {
+            let col = clean_ident(tokens[i]);
+            if let (Some(lo), Some(hi)) =
+                (parse_literal(tokens[i + 2]), parse_literal(tokens[i + 4]))
+            {
+                out.push(SqlPredicate {
+                    column: col.clone(),
+                    op: PredOp::Ge,
+                    value: lo,
+                });
+                out.push(SqlPredicate {
+                    column: col,
+                    op: PredOp::Le,
+                    value: hi,
+                });
+                i += 5;
+                continue;
+            }
+        }
+        // Collect tokens until next `AND`
+        let start = i;
+        while i < tokens.len() && !tokens[i].eq_ignore_ascii_case("and") {
+            i += 1;
+        }
+        let expr = tokens[start..i].join(" ");
+        if let Some(p) = parse_binary_predicate(&expr) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn parse_binary_predicate(expr: &str) -> Option<SqlPredicate> {
+    let ops = [
+        ("<=", PredOp::Le),
+        (">=", PredOp::Ge),
+        ("!=", PredOp::Ne),
+        ("<>", PredOp::Ne),
+        ("=", PredOp::Eq),
+        ("<", PredOp::Lt),
+        (">", PredOp::Gt),
+    ];
+    for (sym, op) in ops {
+        if let Some(pos) = expr.find(sym) {
+            let lhs = clean_ident(expr[..pos].trim());
+            let rhs = expr[pos + sym.len()..].trim().trim_end_matches(')');
+            if lhs.is_empty() {
+                return None;
+            }
+            let val = parse_literal(rhs)?;
+            return Some(SqlPredicate {
+                column: lhs,
+                op,
+                value: val,
+            });
+        }
+    }
+    None
+}
+
+fn clean_ident(tok: &str) -> String {
+    tok.trim_matches(|c: char| matches!(c, '(' | ')' | '"' | '`' | ','))
+        .to_string()
+}
+
+fn parse_literal(raw: &str) -> Option<PredVal> {
+    let s = raw.trim().trim_matches(|c: char| c == ')' || c == ',');
+    if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
+        return Some(PredVal::Str(s[1..s.len() - 1].to_string()));
+    }
+    if let Ok(iv) = s.parse::<i64>() {
+        return Some(PredVal::Int(iv));
+    }
+    if let Ok(fv) = s.parse::<f64>() {
+        return Some(PredVal::Float(fv));
+    }
+    None
+}
+
+fn row_group_matches_predicates(
+    rg: &parquet::file::metadata::RowGroupMetaData,
+    col_names: &[String],
+    predicates: &[SqlPredicate],
+) -> bool {
+    for pred in predicates {
+        let Some(col_idx) = col_names
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(&pred.column))
+        else {
+            continue;
+        };
+        let Some(stats) = rg.column(col_idx).statistics() else {
+            continue;
+        };
+        if !stats_may_match(stats, &pred.op, &pred.value) {
+            return false;
+        }
+    }
+    true
+}
+
+fn stats_may_match(stats: &Statistics, op: &PredOp, val: &PredVal) -> bool {
+    match (stats, val) {
+        (Statistics::Int32(s), PredVal::Int(v)) => {
+            if let (Some(&lo), Some(&hi)) = (s.min_opt(), s.max_opt()) {
+                return range_may_match_ord(i64::from(lo), i64::from(hi), op, *v);
+            }
+        }
+        (Statistics::Int64(s), PredVal::Int(v)) => {
+            if let (Some(&lo), Some(&hi)) = (s.min_opt(), s.max_opt()) {
+                return range_may_match_ord(lo, hi, op, *v);
+            }
+        }
+        (Statistics::Float(s), PredVal::Float(v)) => {
+            if let (Some(&lo), Some(&hi)) = (s.min_opt(), s.max_opt()) {
+                return range_may_match_f64(f64::from(lo), f64::from(hi), op, *v);
+            }
+        }
+        (Statistics::Float(s), PredVal::Int(v)) => {
+            if let (Some(&lo), Some(&hi)) = (s.min_opt(), s.max_opt()) {
+                return range_may_match_f64(f64::from(lo), f64::from(hi), op, *v as f64);
+            }
+        }
+        (Statistics::Double(s), PredVal::Float(v)) => {
+            if let (Some(&lo), Some(&hi)) = (s.min_opt(), s.max_opt()) {
+                return range_may_match_f64(lo, hi, op, *v);
+            }
+        }
+        (Statistics::Double(s), PredVal::Int(v)) => {
+            if let (Some(&lo), Some(&hi)) = (s.min_opt(), s.max_opt()) {
+                return range_may_match_f64(lo, hi, op, *v as f64);
+            }
+        }
+        (Statistics::ByteArray(s), PredVal::Str(v)) => {
+            if let (Some(lo), Some(hi)) = (s.min_opt(), s.max_opt()) {
+                return range_may_match_ord(lo.data(), hi.data(), op, v.as_bytes());
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
+fn range_may_match_ord<T: Ord>(lo: T, hi: T, op: &PredOp, v: T) -> bool {
+    match op {
+        PredOp::Eq => v >= lo && v <= hi,
+        PredOp::Ne => !(lo == hi && lo == v),
+        PredOp::Lt => lo < v,
+        PredOp::Le => lo <= v,
+        PredOp::Gt => hi > v,
+        PredOp::Ge => hi >= v,
+    }
+}
+
+fn range_may_match_f64(lo: f64, hi: f64, op: &PredOp, v: f64) -> bool {
+    if lo.is_nan() || hi.is_nan() || v.is_nan() {
+        return true;
+    }
+    match op {
+        PredOp::Eq => v >= lo && v <= hi,
+        PredOp::Ne => !(lo == hi && lo == v),
+        PredOp::Lt => lo < v,
+        PredOp::Le => lo <= v,
+        PredOp::Gt => hi > v,
+        PredOp::Ge => hi >= v,
+    }
+}
+
+fn find_keyword(haystack_lower: &str, keyword: &str) -> Option<usize> {
+    if keyword == ";" {
+        return haystack_lower.find(';');
+    }
+    let bytes = haystack_lower.as_bytes();
+    let kw_bytes = keyword.as_bytes();
+    if kw_bytes.len() > bytes.len() {
+        return None;
+    }
+    for i in 0..=(bytes.len() - kw_bytes.len()) {
+        if &bytes[i..i + kw_bytes.len()] == kw_bytes {
+            let before_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
+            let after_idx = i + kw_bytes.len();
+            let after_ok = after_idx == bytes.len() || !is_ident_byte(bytes[after_idx]);
+            if before_ok && after_ok {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+fn contains_sql_identifier(haystack_lower: &str, ident_lower: &str) -> bool {
+    find_keyword(haystack_lower, ident_lower).is_some()
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Replaces `FROM data` (case-insensitive, arbitrary whitespace, strict word boundary)
+/// with `FROM <url_expr>` without corrupting identifiers like `FROM dataset`.
+fn rewrite_clickhouse_from_data(sql: &str, url_expr: &str) -> String {
+    let lower = sql.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut out = String::with_capacity(sql.len() + url_expr.len());
+    let mut pos = 0usize;
+
+    while pos < bytes.len() {
+        let rem = &lower[pos..];
+        let Some(rel_from) = find_keyword(rem, "from") else {
+            out.push_str(&sql[pos..]);
+            break;
+        };
+        let from_idx = pos + rel_from;
+        let after_from = from_idx + 4;
+        let ws_len = lower[after_from..]
+            .bytes()
+            .take_while(|b| b.is_ascii_whitespace())
+            .count();
+        let table_start = after_from + ws_len;
+        if ws_len > 0
+            && lower[table_start..].starts_with("data")
+            && (table_start + 4 == bytes.len() || !is_ident_byte(bytes[table_start + 4]))
+        {
+            out.push_str(&sql[pos..table_start]);
+            out.push_str(url_expr);
+            pos = table_start + 4;
+        } else {
+            out.push_str(&sql[pos..after_from]);
+            pos = after_from;
+        }
+    }
+    out
 }
 
 fn finalize_subprocess(
@@ -585,4 +980,89 @@ fn resolve_sql_url(query: &str, url: &str) -> String {
 
 fn escape_sql_single(s: &str) -> String {
     s.replace('\'', "''")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analyze::analyze_trace;
+    use crate::parquet_map::decode_parquet_file;
+    use crate::server::ParquetServer;
+    use crate::synth::{generate_parquet, SynthConfig, SynthLayout};
+    use crate::trace::NetworkProfile;
+
+    #[test]
+    fn parses_compound_and_between_sql_predicates() {
+        let preds = parse_sql_predicates(
+            "SELECT user_id, amount FROM data WHERE event_date BETWEEN 20250110 AND 20250115 AND region = 'us-east' AND amount >= 100.5 ORDER BY amount LIMIT 10",
+        );
+        assert_eq!(preds.len(), 4);
+        assert_eq!(preds[0].column, "event_date");
+        assert_eq!(preds[0].op, PredOp::Ge);
+        assert_eq!(preds[0].value, PredVal::Int(20250110));
+        assert_eq!(preds[1].op, PredOp::Le);
+        assert_eq!(preds[1].value, PredVal::Int(20250115));
+        assert_eq!(preds[2].column, "region");
+        assert_eq!(preds[2].value, PredVal::Str("us-east".into()));
+        assert_eq!(preds[3].column, "amount");
+        assert_eq!(preds[3].value, PredVal::Float(100.5));
+    }
+
+    #[test]
+    fn clickhouse_rewrite_respects_word_boundaries_and_case() {
+        let u = "url('http://127.0.0.1:80/a.parquet', 'Parquet')";
+        assert_eq!(
+            rewrite_clickhouse_from_data("select * from   data where x = 1", u),
+            format!("select * from   {u} where x = 1")
+        );
+        assert_eq!(
+            rewrite_clickhouse_from_data("SELECT * FROM dataset WHERE x = 1", u),
+            "SELECT * FROM dataset WHERE x = 1"
+        );
+    }
+
+    #[tokio::test]
+    async fn builtin_probe_handles_tiny_file_without_panic_or_overlap() {
+        // File smaller than 64 KiB: previously panicked due to `64 * 1024_u64.min(file_size)`
+        // AND previously re-downloaded chunks already covered by the 64 KiB tail fetch!
+        let dir = tempfile::tempdir().unwrap();
+        let pq = dir.path().join("tiny.parquet");
+        generate_parquet(
+            &pq,
+            &SynthConfig {
+                rows: 50,
+                row_group_rows: 25,
+                layout: SynthLayout::Sorted,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let map = decode_parquet_file(&pq).unwrap();
+        assert!(map.file_size < 64 * 1024);
+
+        let server = ParquetServer::bind_path(&pq, NetworkProfile::local())
+            .await
+            .unwrap();
+        let spec = RunSpec {
+            engine: EngineKind::BuiltinProbe,
+            query: "SELECT amount FROM data WHERE event_date = 20250115".into(),
+            url: server.primary_url(),
+            base_url: server.base_url(),
+            custom_cmd: None,
+            verify_results: false,
+            file_map: None, // Prove zero reliance on local file_map!
+        };
+        let meta = execute_engine(&spec).await.unwrap();
+        assert_eq!(meta.exit_code, 0);
+        let events = server.shutdown().await;
+        let analysis = analyze_trace(&[map], &events);
+        assert_eq!(
+            analysis.overlap_bytes, 0,
+            "tail buffer must prevent redundant overlap"
+        );
+        assert_eq!(
+            analysis.category_breakdown.total(),
+            analysis.total_bytes_downloaded
+        );
+    }
 }
