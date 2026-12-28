@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::analyze::diagnostics::{evaluate_diagnostics, Diagnostic};
 use crate::analyze::intervals::{
-    analyze_overlaps, attribute_to_regions, effective_delivered_ranges, max_concurrency,
-    OverlapSegment,
+    analyze_overlaps, attribute_to_regions, causal_serial_waves, effective_delivered_ranges,
+    max_concurrency, OverlapSegment,
 };
 use crate::parquet_map::{ParquetFileMap, RegionKind};
 use crate::trace::events::{ByteRange, HttpRequestEvent};
@@ -153,6 +153,9 @@ pub struct FileTraceAnalysis {
     pub unique_connections: usize,
     /// Peak concurrent in-flight HTTP requests.
     pub max_concurrency: usize,
+    /// Exact number of causally sequential HTTP round-trip waves on the critical path.
+    #[serde(default)]
+    pub serial_waves: usize,
     /// Number of row groups touched by at least one column read.
     pub row_groups_touched: usize,
     /// Total row groups in the file.
@@ -167,6 +170,9 @@ pub struct FileTraceAnalysis {
     pub page_pruning_pct: f64,
     /// Non-metadata bytes downloaded during speculative tail-reads that touched the footer.
     pub tail_overread_bytes: u64,
+    /// Bytes swept across physical inter-chunk gaps or proven unprojected bystander columns inside coalesced Range reads.
+    #[serde(default)]
+    pub coalescing_gap_bytes: u64,
     /// Structural byte category breakdown.
     pub category_breakdown: RegionCategoryBreakdown,
     /// GET request payload size percentiles.
@@ -208,7 +214,13 @@ pub struct TraceAnalysis {
     pub row_group_pruning_pct: f64,
     /// Aggregate byte breakdown by Parquet structural category.
     pub category_breakdown: RegionCategoryBreakdown,
-    /// Projected cloud wall-clock RTT overhead (ms) assuming 20 ms S3 RTT and observed concurrency.
+    /// Exact number of causally sequential HTTP round-trip waves across the trace.
+    #[serde(default)]
+    pub serial_waves: usize,
+    /// Aggregate bytes swept across coalescing gaps across all files.
+    #[serde(default)]
+    pub coalescing_gap_bytes: u64,
+    /// Projected cloud wall-clock RTT overhead (ms) assuming 20 ms S3 RTT across causal sequential waves.
     pub projected_s3_rtt_ms: u64,
     /// Per-file detailed analyses.
     pub files: Vec<FileTraceAnalysis>,
@@ -268,9 +280,9 @@ pub fn analyze_trace(files: &[ParquetFileMap], requests: &[HttpRequestEvent]) ->
         category_breakdown.out_of_bounds_bytes += b.out_of_bounds_bytes;
     }
 
-    let global_max_conc = max_concurrency(requests).max(1);
-    let serial_waves = (http_request_count as f64 / global_max_conc as f64).ceil() as u64;
-    let projected_s3_rtt_ms = serial_waves.saturating_mul(20);
+    let serial_waves = causal_serial_waves(requests);
+    let coalescing_gap_bytes: u64 = file_analyses.iter().map(|f| f.coalescing_gap_bytes).sum();
+    let projected_s3_rtt_ms = (serial_waves as u64).saturating_mul(20);
 
     let diagnostics = evaluate_diagnostics(files, &file_analyses);
 
@@ -288,6 +300,8 @@ pub fn analyze_trace(files: &[ParquetFileMap], requests: &[HttpRequestEvent]) ->
         total_row_groups,
         row_group_pruning_pct,
         category_breakdown,
+        serial_waves,
+        coalescing_gap_bytes,
         projected_s3_rtt_ms,
         files: file_analyses,
         diagnostics,
@@ -493,6 +507,9 @@ fn analyze_single_file(file_map: &ParquetFileMap, reqs: &[&HttpRequestEvent]) ->
         )
     };
 
+    let coalescing_gap_bytes = compute_coalescing_gap_bytes(file_map, reqs, &col_rg_unique);
+    let file_serial_waves = causal_serial_waves(&owned_reqs);
+
     FileTraceAnalysis {
         file_name: file_map.file_name.clone(),
         file_size: file_map.file_size,
@@ -509,6 +526,7 @@ fn analyze_single_file(file_map: &ParquetFileMap, reqs: &[&HttpRequestEvent]) ->
         aborted_request_count: aborted_count,
         unique_connections: connections.len(),
         max_concurrency: max_concurrency(&owned_reqs),
+        serial_waves: file_serial_waves,
         row_groups_touched: rgs_touched,
         total_row_groups: num_rgs,
         row_group_pruning_pct,
@@ -516,12 +534,86 @@ fn analyze_single_file(file_map: &ParquetFileMap, reqs: &[&HttpRequestEvent]) ->
         total_pages,
         page_pruning_pct,
         tail_overread_bytes,
+        coalescing_gap_bytes,
         category_breakdown: breakdown,
         request_sizes: compute_size_stats(&mut get_sizes),
         columns,
         row_groups,
         overlapping_segments: overlap_summary.overlapping_segments,
     }
+}
+
+/// Computes exact bytes swept across inter-chunk physical gaps or provably
+/// unprojected bystander columns inside coalesced `GET 206` requests.
+///
+/// Zero-false-positive guarantee:
+/// 1. Any non-data gap region (`UnmappedPadding`, `BloomFilter`, `ColumnIndex`,
+///    `OffsetIndex`) sandwiched strictly between two touched column-data regions
+///    inside a single `GET 206` byte range is always counted.
+/// 2. Any strictly interior column chunk inside a multi-column `GET 206` range
+///    is counted ONLY if that column was skipped (`unique_bytes == 0`) in at
+///    least one OTHER touched row group of the same trace (proving the column is
+///    not part of the query's projected column set).
+fn compute_coalescing_gap_bytes(
+    file_map: &ParquetFileMap,
+    reqs: &[&HttpRequestEvent],
+    col_rg_unique: &[Vec<u64>],
+) -> u64 {
+    let touched_rgs: Vec<usize> = (0..file_map.num_row_groups)
+        .filter(|&rg| (0..file_map.num_columns).any(|c| col_rg_unique[c][rg] > 0))
+        .collect();
+    let proven_unprojected_cols: BTreeSet<usize> = if touched_rgs.len() >= 2 {
+        (0..file_map.num_columns)
+            .filter(|&c| touched_rgs.iter().any(|&rg| col_rg_unique[c][rg] == 0))
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+
+    let mut gap_bytes = 0_u64;
+    for req in reqs {
+        if req.status != 206 || req.method.eq_ignore_ascii_case("HEAD") {
+            continue;
+        }
+        for r in effective_delivered_ranges(req) {
+            // Skip speculative tail reads that touch the footer; those are accounted under tail_overread_bytes.
+            if r.end >= file_map.file_size.saturating_sub(8) {
+                continue;
+            }
+            let (hits, _) = attribute_to_regions(&file_map.regions, &[(req.seq, r)]);
+            let first_data = hits.iter().position(|h| {
+                file_map
+                    .regions
+                    .get(h.region_index)
+                    .is_some_and(|reg| reg.kind.is_column_data())
+            });
+            let last_data = hits.iter().rposition(|h| {
+                file_map
+                    .regions
+                    .get(h.region_index)
+                    .is_some_and(|reg| reg.kind.is_column_data())
+            });
+            let (Some(lo), Some(hi)) = (first_data, last_data) else {
+                continue;
+            };
+            if hi <= lo + 1 {
+                continue;
+            }
+            for h in &hits[(lo + 1)..hi] {
+                let Some(reg) = file_map.regions.get(h.region_index) else {
+                    continue;
+                };
+                if !reg.kind.is_column_data() {
+                    gap_bytes = gap_bytes.saturating_add(h.bytes_downloaded);
+                } else if let Some(col) = reg.column_index {
+                    if proven_unprojected_cols.contains(&col) {
+                        gap_bytes = gap_bytes.saturating_add(h.bytes_downloaded);
+                    }
+                }
+            }
+        }
+    }
+    gap_bytes
 }
 
 fn compute_size_stats(sizes: &mut [u64]) -> RequestSizeStats {
