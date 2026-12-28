@@ -1,5 +1,7 @@
 //! SARIF 2.1.0 export (`--sarif`) for GitHub Code Scanning and CI security/quality tabs.
 
+use std::collections::HashSet;
+
 use serde_json::{json, Value};
 
 use crate::analyze::DiagnosticSeverity;
@@ -10,6 +12,7 @@ use crate::trace::TraceReport;
 pub fn render_sarif_json(report: &TraceReport, verdict: Option<&GateVerdict>) -> Value {
     let mut results = Vec::new();
     let mut rules = Vec::new();
+    let mut seen_rule_ids: HashSet<String> = HashSet::new();
 
     for diag in &report.analysis.diagnostics {
         let level = match diag.severity {
@@ -17,11 +20,13 @@ pub fn render_sarif_json(report: &TraceReport, verdict: Option<&GateVerdict>) ->
             DiagnosticSeverity::Warning => "warning",
             DiagnosticSeverity::Info => "note",
         };
-        rules.push(json!({
-            "id": diag.code,
-            "shortDescription": { "text": diag.title },
-            "help": { "text": diag.remediation }
-        }));
+        if seen_rule_ids.insert(diag.code.clone()) {
+            rules.push(json!({
+                "id": diag.code,
+                "shortDescription": { "text": diag.title },
+                "help": { "text": diag.remediation }
+            }));
+        }
         results.push(json!({
             "ruleId": diag.code,
             "level": level,
@@ -39,10 +44,12 @@ pub fn render_sarif_json(report: &TraceReport, verdict: Option<&GateVerdict>) ->
     if let Some(v) = verdict {
         for check in &v.checks {
             if !check.passed {
-                rules.push(json!({
-                    "id": check.rule,
-                    "shortDescription": { "text": format!("CI gate violation: {}", check.rule) }
-                }));
+                if seen_rule_ids.insert(check.rule.clone()) {
+                    rules.push(json!({
+                        "id": check.rule,
+                        "shortDescription": { "text": format!("CI gate violation: {}", check.rule) }
+                    }));
+                }
                 results.push(json!({
                     "ruleId": check.rule,
                     "level": "error",
