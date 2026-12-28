@@ -98,8 +98,11 @@ pub struct ByteRegion {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_value: Option<String>,
     /// Null count statistic, if present.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub null_count: Option<u64>,
+    /// True if Parquet `ColumnIndex` marks this data page as 100% null.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_null_page: Option<bool>,
 }
 
 impl ByteRegion {
@@ -134,6 +137,9 @@ pub struct ColumnInfo {
     pub has_bloom_filter: bool,
     /// Whether any row group has a ColumnIndex/OffsetIndex for this column.
     pub has_page_index: bool,
+    /// Observed physical ordering across ColumnIndex pages (`ASCENDING`, `DESCENDING`, `UNORDERED`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary_order: Option<String>,
 }
 
 /// Summary metadata for a single Parquet row group.
@@ -189,8 +195,11 @@ pub struct ColumnChunkSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_value: Option<String>,
     /// Chunk-level null count from Parquet statistics.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub null_count: Option<u64>,
+    /// Page-level boundary order from Parquet `ColumnIndex` (`ASCENDING`, `DESCENDING`, `UNORDERED`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary_order: Option<String>,
 }
 
 /// Complete structural byte-offset map of a single Parquet file.
