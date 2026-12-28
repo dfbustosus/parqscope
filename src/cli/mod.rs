@@ -973,16 +973,17 @@ async fn launch_studio(traces: Vec<TraceReport>, port: u16, auto_open: bool) -> 
 }
 
 fn should_auto_open_browser() -> bool {
-    if std::env::var_os("CI").is_some() || std::env::var_os("SSH_CONNECTION").is_some() {
-        return false;
-    }
+    let interactive =
+        std::env::var_os("CI").is_none() && std::env::var_os("SSH_CONNECTION").is_none();
     #[cfg(target_os = "linux")]
     {
-        std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()
+        interactive
+            && (std::env::var_os("DISPLAY").is_some()
+                || std::env::var_os("WAYLAND_DISPLAY").is_some())
     }
     #[cfg(not(target_os = "linux"))]
     {
-        true
+        interactive
     }
 }
 
