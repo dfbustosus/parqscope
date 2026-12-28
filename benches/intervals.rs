@@ -19,6 +19,7 @@ fn bench_intervals(c: &mut Criterion) {
             min_value: None,
             max_value: None,
             null_count: None,
+            is_null_page: None,
         })
         .collect();
 
