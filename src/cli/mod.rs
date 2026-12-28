@@ -47,6 +47,10 @@ pub struct Cli {
     #[arg(long, default_value_t = 7890)]
     pub ui_port: u16,
 
+    /// Do not automatically open the system browser when `--ui` starts.
+    #[arg(long)]
+    pub no_open: bool,
+
     /// Subcommand to execute.
     #[command(subcommand)]
     pub command: Option<Commands>,
@@ -136,6 +140,9 @@ pub struct RunArgs {
     /// Port for `--ui` (default `7890`).
     #[arg(long, default_value_t = 7890)]
     pub ui_port: u16,
+    /// Do not automatically open the system browser when `--ui` starts.
+    #[arg(long)]
+    pub no_open: bool,
 }
 
 /// Top-level `parqscope` subcommands.
@@ -170,6 +177,9 @@ pub enum Commands {
         /// Write standalone HTML report to this path.
         #[arg(long)]
         html: Option<PathBuf>,
+        /// Print a zero-backend `#share=v1.` Studio permalink token for the primary trace.
+        #[arg(long)]
+        share: bool,
         /// Open interactive Ratatui TUI after running the demo.
         #[arg(long)]
         tui: bool,
@@ -179,18 +189,33 @@ pub enum Commands {
         /// Port for `--ui` (default `7890`).
         #[arg(long, default_value_t = 7890)]
         ui_port: u16,
+        /// Do not automatically open the system browser when `--ui` starts.
+        #[arg(long)]
+        no_open: bool,
     },
 
-    /// Inspect one or more saved TraceReport JSON files in the interactive TUI or Web Studio.
+    /// Inspect or re-render one or more saved TraceReport JSON files (TUI, Web Studio, SVG, or HTML).
     View {
         /// One or more `.json` trace files (pass two to enable Side-by-Side Diff).
         files: Vec<PathBuf>,
+        /// Export a shareable SVG card from the loaded trace(s) and exit (unless `--ui` is set).
+        #[arg(long)]
+        card: Option<PathBuf>,
+        /// SVG card color theme (`dark` or `light`).
+        #[arg(long, default_value = "dark")]
+        theme: String,
+        /// Export a standalone offline HTML report from the loaded trace(s).
+        #[arg(long)]
+        html: Option<PathBuf>,
         /// Open in the embedded Local Web Studio instead of the terminal TUI.
         #[arg(long)]
         ui: bool,
         /// Port for `--ui` (default `7890`).
         #[arg(long, default_value_t = 7890)]
         ui_port: u16,
+        /// Do not automatically open the system browser when `--ui` starts.
+        #[arg(long)]
+        no_open: bool,
     },
 
     /// Generate a deterministic synthetic Parquet file for benchmarking and layout testing.
@@ -247,6 +272,12 @@ pub enum Commands {
         /// Card color theme (`dark` or `light`).
         #[arg(long, default_value = "dark")]
         theme: String,
+        /// Write standalone HTML comparison report.
+        #[arg(long)]
+        html: Option<PathBuf>,
+        /// Write Markdown comparison report.
+        #[arg(long)]
+        markdown: Option<PathBuf>,
         /// Write sticky PR comment Markdown.
         #[arg(long)]
         pr_comment: Option<PathBuf>,
@@ -289,7 +320,11 @@ pub enum Commands {
     },
 
     /// Check installed query engines (DuckDB, Polars, DataFusion, PyArrow, ClickHouse).
-    Doctor,
+    Doctor {
+        /// Output detected host and engine report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Scaffold `.github/workflows/parqscope-gate.yml` for PR I/O regression gating.
     InitCi {
@@ -306,6 +341,9 @@ pub enum Commands {
         /// Target shell.
         shell: clap_complete::Shell,
     },
+
+    /// Generate a Unix roff man page (`parqscope manpage > parqscope.1`).
+    Manpage,
 }
 
 /// Executes the parsed CLI command.
@@ -321,7 +359,7 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
     }
 
     if cli.ui && cli.command.is_none() {
-        return launch_studio(Vec::new(), cli.ui_port).await;
+        return launch_studio(Vec::new(), cli.ui_port, !cli.no_open).await;
     }
 
     let Some(cmd) = cli.command else {
@@ -331,9 +369,19 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
     };
 
     match cmd {
-        Commands::Doctor => {
+        Commands::Doctor { json } => {
             let report = run_doctor();
-            print!("{}", format_doctor_report(&report));
+            if json {
+                let doc = serde_json::json!({
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "os": report.os,
+                    "arch": report.arch,
+                    "engines": report.engines,
+                });
+                println!("{}", serde_json::to_string_pretty(&doc)?);
+            } else {
+                print!("{}", format_doctor_report(&report));
+            }
             Ok(())
         }
         Commands::Inspect { path, json } => {
@@ -405,6 +453,7 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 tui,
                 ui,
                 ui_port,
+                no_open,
             } = *boxed;
             let sql = resolve_query_arg(&query)?;
             let engine_kinds = resolve_engine_args(&engine, cmd.is_some())?;
@@ -590,7 +639,7 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             }
 
             if ui {
-                launch_studio(reports.clone(), ui_port).await?;
+                launch_studio(reports.clone(), ui_port, !no_open).await?;
             } else if tui {
                 run_tui(reports.clone())?;
             }
@@ -599,6 +648,16 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 return Err(Error::GateFailed(
                     "result parity mismatch across compared engines".into(),
                 ));
+            }
+            if fail_on_overlap {
+                if let Some(offender) = reports.iter().find(|r| r.analysis.overlap_bytes > 0) {
+                    return Err(Error::GateFailed(format!(
+                        "`{}` downloaded {} overlapping bytes ({:.2}%)",
+                        offender.display_label(),
+                        crate::report::format_bytes(offender.analysis.overlap_bytes),
+                        offender.analysis.overlap_pct
+                    )));
+                }
             }
             if let Some(v) = verdict {
                 if !v.passed {
@@ -618,9 +677,11 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             theme,
             json,
             html,
+            share,
             tui,
             ui,
             ui_port,
+            no_open,
         } => {
             let profile = NetworkProfile::from_preset(&net_profile)?;
             let parsed_engines: Vec<EngineKind> = match engines {
@@ -650,14 +711,30 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 std::fs::write(&p, render_html_report(&reports))?;
                 println!("Wrote HTML report to {}", p.display());
             }
+            if share {
+                if let Some(first) = reports.first() {
+                    let token = encode_share_token(first)?;
+                    println!(
+                        "\nShare URL:\n  https://dfbustosus.github.io/parqscope/studio/#share={token}"
+                    );
+                }
+            }
             if ui {
-                launch_studio(reports, ui_port).await?;
+                launch_studio(reports, ui_port, !no_open).await?;
             } else if tui {
                 run_tui(reports)?;
             }
             Ok(())
         }
-        Commands::View { files, ui, ui_port } => {
+        Commands::View {
+            files,
+            card,
+            theme,
+            html,
+            ui,
+            ui_port,
+            no_open,
+        } => {
             if files.is_empty() {
                 return Err(Error::Config(
                     "provide at least one TraceReport JSON file".into(),
@@ -674,10 +751,22 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                     reports.push(serde_json::from_str(&text)?);
                 }
             }
+            let exported = card.is_some() || html.is_some();
+            if let Some(p) = card {
+                let t = CardTheme::parse(&theme)?;
+                std::fs::write(&p, render_svg_card(&reports, t))?;
+                println!("Wrote SVG card to {}", p.display());
+            }
+            if let Some(p) = html {
+                std::fs::write(&p, render_html_report(&reports))?;
+                println!("Wrote HTML report to {}", p.display());
+            }
             if ui {
-                launch_studio(reports, ui_port).await
-            } else {
+                launch_studio(reports, ui_port, !no_open).await
+            } else if !exported {
                 run_tui(reports)
+            } else {
+                Ok(())
             }
         }
         Commands::Compare {
@@ -689,6 +778,8 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             fail_on_overlap,
             card,
             theme,
+            html,
+            markdown,
             pr_comment,
             junit,
             sarif,
@@ -719,18 +810,25 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             );
             print!("{}", render_diff_terminal(&diff, Some(&verdict)));
 
+            let pair = [base, cand];
             if let Some(p) = card {
                 let t = CardTheme::parse(&theme)?;
-                std::fs::write(&p, render_svg_card(&[base.clone(), cand.clone()], t))?;
+                std::fs::write(&p, render_svg_card(&pair, t))?;
+            }
+            if let Some(p) = html {
+                std::fs::write(&p, render_html_report(&pair))?;
+            }
+            if let Some(p) = markdown {
+                std::fs::write(&p, render_markdown_report(&pair, Some(&verdict)))?;
             }
             if let Some(p) = pr_comment {
-                std::fs::write(&p, render_pr_comment(&cand, Some(&diff), Some(&verdict)))?;
+                std::fs::write(&p, render_pr_comment(&pair[1], Some(&diff), Some(&verdict)))?;
             }
             if let Some(p) = junit {
                 std::fs::write(&p, render_junit_xml("parqscope-compare", &verdict))?;
             }
             if let Some(p) = sarif {
-                let doc = render_sarif_json(&cand, Some(&verdict));
+                let doc = render_sarif_json(&pair[1], Some(&verdict));
                 std::fs::write(&p, serde_json::to_string_pretty(&doc)?)?;
             }
             if !verdict.passed {
@@ -851,17 +949,67 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             clap_complete::generate(shell, &mut cmd, "parqscope", &mut std::io::stdout());
             Ok(())
         }
+        Commands::Manpage => {
+            let cmd = Cli::command();
+            let man = clap_mangen::Man::new(cmd);
+            man.render(&mut std::io::stdout())?;
+            Ok(())
+        }
     }
 }
 
-async fn launch_studio(traces: Vec<TraceReport>, port: u16) -> Result<()> {
+async fn launch_studio(traces: Vec<TraceReport>, port: u16, auto_open: bool) -> Result<()> {
     let server = StudioServer::bind(traces, port).await?;
-    println!("parqscope Web Studio listening at {}", server.url());
+    let url = server.url();
+    println!("parqscope Web Studio listening at {url}");
     println!("Bound strictly to 127.0.0.1 (zero telemetry, zero external CDNs).");
+    if auto_open && should_auto_open_browser() {
+        try_open_browser(&url);
+    }
     println!("Press Ctrl+C to stop.");
     tokio::signal::ctrl_c().await?;
     server.shutdown().await;
     Ok(())
+}
+
+fn should_auto_open_browser() -> bool {
+    if std::env::var_os("CI").is_some() || std::env::var_os("SSH_CONNECTION").is_some() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+fn try_open_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("xdg-open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
 }
 
 fn resolve_query_arg(query: &str) -> Result<String> {
