@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>parqscope — Open Parquet Engine I/O Leaderboard</title>
+  <style>
+    :root { color-scheme: dark; --bg:#070d1a; --surface:#0f172a; --border:#1e2d4a; --text:#f1f5f9; --muted:#94a3b8; --accent:#38bdf8; --good:#34d399; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }
+    .wrap { max-width: 1120px; margin: 0 auto; padding: 32px 24px 64px; }
+    header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 24px; border-bottom: 1px solid var(--border); padding-bottom: 16px; }
+    h1 { margin: 0; font-size: 24px; color: var(--accent); }
+    a { color: var(--accent); text-decoration: none; }
+    .filters { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 18px; }
+    select { background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; font-size: 13px; }
+    table { width: 100%; border-collapse: collapse; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; font-size: 13px; }
+    th, td { padding: 10px 12px; border-bottom: 1px solid var(--border); text-align: left; }
+    th { color: var(--muted); font-weight: 600; background: #131f37; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .good { color: var(--good); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>Open Parquet Engine I/O Leaderboard</h1>
+        <div style="color:var(--muted);font-size:13px;">Community-submitted, CI-verified HTTP Range download benchmarks across engines and file layouts.</div>
+      </div>
+      <div style="display:flex;gap:14px;font-size:14px;font-weight:600;">
+        <a href="../">Home</a>
+        <a href="../studio/">Live Studio</a>
+        <a href="https://github.com/dfbustosus/parqscope/blob/main/CONTRIBUTING.md">Submit a Benchmark</a>
+      </div>
+    </header>
+
+    <div class="filters">
+      <select id="suiteFilter"><option value="all">All Benchmark Suites</option></select>
+      <select id="engineFilter"><option value="all">All Engines</option></select>
+      <select id="layoutFilter"><option value="all">All Layouts</option></select>
+    </div>
+
+    <table>
+      <thead>
+        <tr>
+          <th>Suite</th>
+          <th>Engine</th>
+          <th>Layout</th>
+          <th>Downloaded</th>
+          <th>HTTP Reqs</th>
+          <th>RG Pruned</th>
+          <th>Overlap</th>
+          <th>Heatmap</th>
+          <th>Contributor</th>
+        </tr>
+      </thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </div>
+  <script>
+    function fmtBytes(b) {
+      if (b >= 1048576) return (b / 1048576).toFixed(3) + ' MiB';
+      if (b >= 1024) return (b / 1024).toFixed(2) + ' KiB';
+      return b + ' B';
+    }
+    fetch('../data/leaderboard.json').then(r => r.json()).then(data => {
+      const entries = data.entries || [];
+      const suites = [...new Set(entries.map(e => e.suite))];
+      const engines = [...new Set(entries.map(e => e.engine))];
+      const layouts = [...new Set(entries.map(e => e.layout))];
+      const sf = document.getElementById('suiteFilter');
+      const ef = document.getElementById('engineFilter');
+      const lf = document.getElementById('layoutFilter');
+      suites.forEach(s => sf.add(new Option(s, s)));
+      engines.forEach(s => ef.add(new Option(s, s)));
+      layouts.forEach(s => lf.add(new Option(s, s)));
+
+      function render() {
+        const tbody = document.getElementById('rows');
+        tbody.innerHTML = '';
+        entries
+          .filter(e => (sf.value === 'all' || e.suite === sf.value) &&
+                       (ef.value === 'all' || e.engine === ef.value) &&
+                       (lf.value === 'all' || e.layout === lf.value))
+          .sort((a, b) => a.bytes_downloaded - b.bytes_downloaded)
+          .forEach(e => {
+            const tr = document.createElement('tr');
+            tr.innerHTML = `
+              <td class="mono">${e.suite}</td>
+              <td class="mono"><strong>${e.engine}</strong> ${e.engine_version || ''}</td>
+              <td class="mono">${e.layout}</td>
+              <td class="mono">${fmtBytes(e.bytes_downloaded)}</td>
+              <td class="mono">${e.http_requests}</td>
+              <td class="mono good">${Number(e.row_group_pruning_pct).toFixed(1)}%</td>
+              <td class="mono">${Number(e.overlap_pct).toFixed(2)}%</td>
+              <td class="mono" style="letter-spacing:0.5px;">${e.block_map || ''}</td>
+              <td>@${e.contributor || 'community'}</td>
+            `;
+            tbody.appendChild(tr);
+          });
+      }
+      sf.onchange = ef.onchange = lf.onchange = render;
+      render();
+    });
+  </script>
+</body>
+</html>
