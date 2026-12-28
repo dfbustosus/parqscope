@@ -1,20 +1,19 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "parqscope"
 version = "0.1.0"
 description = "Visualize, compare, and CI-gate what SQL and dataframe engines actually download from Parquet files over HTTP."
-readme = "../README.md"
-license = { text = "Apache-2.0" }
+readme = "README.md"
+license = "Apache-2.0"
 requires-python = ">=3.9"
 authors = [{ name = "David Bustos" }]
 keywords = ["parquet", "arrow", "duckdb", "polars", "datafusion", "http", "benchmark"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",
-  "License :: OSI Approved :: Apache Software License",
   "Programming Language :: Python :: 3",
   "Programming Language :: Rust",
   "Topic :: Database",
