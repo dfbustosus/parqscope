@@ -1,0 +1,11 @@
+FROM rust:1.88-alpine AS builder
+RUN apk add --no-cache musl-dev
+WORKDIR /src
+COPY . .
+RUN cargo build --release --locked --target $(uname -m)-unknown-linux-musl && \
+    cp target/$(uname -m)-unknown-linux-musl/release/parqscope /parqscope
+
+FROM scratch
+COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder /parqscope /parqscope
+ENTRYPOINT ["/parqscope"]
