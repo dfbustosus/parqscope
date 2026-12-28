@@ -4,6 +4,14 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>parqscope — Parquet HTTP Range X-Ray &amp; CI Egress Gate</title>
+  <meta name="description" content="Visualize, compare, and CI-gate every byte DuckDB, Polars, Apache DataFusion, PyArrow, and ClickHouse actually download from Parquet files over HTTP." />
+  <meta property="og:title" content="parqscope — Parquet HTTP Range X-Ray & CI Egress Gate" />
+  <meta property="og:description" content="Exact byte-to-Parquet conservation, causal S3 RTT waves, 12 I/O diagnostics, embedded Web Studio, and CI egress gates." />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://dfbustosus.github.io/parqscope/" />
+  <meta property="og:image" content="https://raw.githubusercontent.com/dfbustosus/parqscope/main/docs/assets/sample-card-dark.svg" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <style>
     :root { color-scheme: dark; --bg:#070b14; --surface:#0d1629; --surface-alt:#111c33; --border:#1e2d4a; --text:#f8fafc; --muted:#94a3b8; --accent:#38bdf8; --good:#34d399; }
     * { box-sizing: border-box; }
@@ -42,6 +50,7 @@
 
     <section class="panel">
       <h2>Measured 27.7× Sorted-vs-Shuffled Parquet Layout Effect (1,048,576 Rows)</h2>
+      <img class="card-img" src="./assets/sample-card-dark.svg" alt="parqscope 1M-row sorted vs shuffled Parquet HTTP Range comparison card" />
       <pre>parqscope demo --rows 1048576 --row-group-rows 32768
 
   Run                         Downloaded    Reqs   Overlap    Pruned   Wall ms
