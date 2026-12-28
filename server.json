@@ -1,0 +1,44 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.dfbustosus/parqscope",
+  "title": "parqscope",
+  "description": "Visualize, compare, and CI-gate what SQL and dataframe engines actually download from Parquet files over HTTP.",
+  "websiteUrl": "https://dfbustosus.github.io/parqscope/",
+  "repository": {
+    "url": "https://github.com/dfbustosus/parqscope",
+    "source": "github"
+  },
+  "version": "0.1.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "parqscope",
+      "version": "0.1.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "named",
+          "name": "--mcp",
+          "description": "Start the cancel-safe JSON-RPC stdio MCP server."
+        }
+      ]
+    },
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/dfbustosus/parqscope:0.1.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "named",
+          "name": "--mcp",
+          "description": "Start the cancel-safe JSON-RPC stdio MCP server."
+        }
+      ]
+    }
+  ]
+}
