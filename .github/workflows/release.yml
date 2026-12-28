@@ -18,31 +18,44 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             archive: tar.gz
+            use_zigbuild: true
           - os: ubuntu-latest
             target: aarch64-unknown-linux-musl
             archive: tar.gz
-          - os: macos-15-intel
+            use_zigbuild: true
+          - os: macos-14
             target: x86_64-apple-darwin
             archive: tar.gz
+            use_zigbuild: false
           - os: macos-14
             target: aarch64-apple-darwin
             archive: tar.gz
+            use_zigbuild: false
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             archive: zip
+            use_zigbuild: false
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - name: Install musl tools (Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y musl-tools gcc-aarch64-linux-gnu
-      - name: Build release binary
+      - name: Setup Zig and cargo-zigbuild (Linux musl)
+        if: matrix.use_zigbuild
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.13.0
+      - name: Install cargo-zigbuild
+        if: matrix.use_zigbuild
+        uses: taiki-e/install-action@cargo-zigbuild
+      - name: Build release binary (zigbuild)
+        if: matrix.use_zigbuild
         shell: bash
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
+        run: cargo zigbuild --release --locked --target ${{ matrix.target }}
+      - name: Build release binary
+        if: ${{ !matrix.use_zigbuild }}
+        shell: bash
         run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Package archive (Unix)
         if: matrix.archive == 'tar.gz'
