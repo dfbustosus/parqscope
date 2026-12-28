@@ -3,6 +3,12 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      publish_crate_only:
+        description: "Only run cargo publish to crates.io"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -10,6 +16,7 @@ permissions:
 jobs:
   build:
     name: Build (${{ matrix.target }})
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.publish_crate_only }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -24,11 +31,7 @@ jobs:
             archive: tar.gz
             use_zigbuild: true
           - os: macos-latest
-            target: x86_64-apple-darwin
-            archive: tar.gz
-            use_zigbuild: false
-          - os: macos-latest
-            target: aarch64-apple-darwin
+            target: macos-both
             archive: tar.gz
             use_zigbuild: false
           - os: windows-latest
@@ -38,8 +41,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        if: matrix.target != 'macos-both'
         with:
           targets: ${{ matrix.target }}
+      - uses: dtolnay/rust-toolchain@stable
+        if: matrix.target == 'macos-both'
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - name: Setup Zig and cargo-zigbuild (Linux musl)
         if: matrix.use_zigbuild
@@ -53,16 +61,28 @@ jobs:
         if: matrix.use_zigbuild
         shell: bash
         run: cargo zigbuild --release --locked --target ${{ matrix.target }}
-      - name: Build release binary
-        if: ${{ !matrix.use_zigbuild }}
+      - name: Build release binaries (macOS)
+        if: matrix.target == 'macos-both'
         shell: bash
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+      - name: Build release binary (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
         run: cargo build --release --locked --target ${{ matrix.target }}
-      - name: Package archive (Unix)
-        if: matrix.archive == 'tar.gz'
+      - name: Package archive (Linux)
+        if: matrix.use_zigbuild
         shell: bash
         run: |
           NAME="parqscope-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz"
           tar -C "target/${{ matrix.target }}/release" -czf "$NAME" parqscope
+      - name: Package archives (macOS)
+        if: matrix.target == 'macos-both'
+        shell: bash
+        run: |
+          tar -C "target/aarch64-apple-darwin/release" -czf "parqscope-${GITHUB_REF_NAME}-aarch64-apple-darwin.tar.gz" parqscope
+          tar -C "target/x86_64-apple-darwin/release" -czf "parqscope-${GITHUB_REF_NAME}-x86_64-apple-darwin.tar.gz" parqscope
       - name: Package archive (Windows)
         if: matrix.archive == 'zip'
         shell: pwsh
@@ -76,6 +96,7 @@ jobs:
 
   publish-release:
     needs: build
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.publish_crate_only }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -93,9 +114,9 @@ jobs:
           files: dist/*
 
   publish-crate:
-    needs: publish-release
+    needs: [publish-release]
     runs-on: ubuntu-latest
-    if: ${{ vars.ENABLE_CRATES_PUBLISH == 'true' }}
+    if: ${{ always() && vars.ENABLE_CRATES_PUBLISH == 'true' && (needs.publish-release.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.publish_crate_only)) }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
