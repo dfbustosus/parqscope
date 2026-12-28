@@ -25,6 +25,7 @@ export interface ByteRegion {
   min_value?: string;
   max_value?: string;
   null_count?: number;
+  is_null_page?: boolean;
 }
 
 export interface ColumnChunkSummary {
@@ -44,6 +45,7 @@ export interface ColumnChunkSummary {
   min_value?: string;
   max_value?: string;
   null_count?: number;
+  boundary_order?: string;
 }
 
 export interface ParquetFileMap {
@@ -127,6 +129,7 @@ export interface FileTraceAnalysis {
   aborted_request_count: number;
   unique_connections: number;
   max_concurrency: number;
+  serial_waves?: number;
   row_groups_touched: number;
   total_row_groups: number;
   row_group_pruning_pct: number;
@@ -134,6 +137,7 @@ export interface FileTraceAnalysis {
   total_pages: number;
   page_pruning_pct: number;
   tail_overread_bytes: number;
+  coalescing_gap_bytes?: number;
   category_breakdown: RegionCategoryBreakdown;
   request_sizes: {
     min_bytes: number;
@@ -169,6 +173,8 @@ export interface TraceAnalysis {
   total_row_groups: number;
   row_group_pruning_pct: number;
   category_breakdown: RegionCategoryBreakdown;
+  serial_waves?: number;
+  coalescing_gap_bytes?: number;
   projected_s3_rtt_ms: number;
   files: FileTraceAnalysis[];
   diagnostics: Diagnostic[];
