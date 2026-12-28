@@ -151,10 +151,45 @@ def main() -> int:
         # Verify SVG, JUnit, SARIF, PR comment artifacts exist and are well-formed
         assert "<svg" in card_svg.read_text(encoding="utf-8")
         assert "<testsuites>" in junit_xml.read_text(encoding="utf-8")
-        assert json.loads(sarif_json.read_text(encoding="utf-8"))["version"] == "2.1.0"
-        assert "<!-- parqscope-ci-gate -->" in pr_md.read_text(encoding="utf-8")
+        # Verify SARIF rule IDs are unique, and PR comment includes causal waves
+        sarif_doc = json.loads(sarif_json.read_text(encoding="utf-8"))
+        assert sarif_doc["version"] == "2.1.0"
+        rule_ids = [r["id"] for r in sarif_doc["runs"][0]["tool"]["driver"]["rules"]]
+        assert len(rule_ids) == len(set(rule_ids)), f"duplicate SARIF rule IDs: {rule_ids}"
+        pr_text = pr_md.read_text(encoding="utf-8")
+        assert "<!-- parqscope-ci-gate -->" in pr_text
+        assert "causal waves" in pr_text
+
+        # Verify doctor --json, manpage, and headless view --card/--html export
+        doc_proc = subprocess.run([binary, "doctor", "--json"], capture_output=True, text=True, check=True)
+        doc_json = json.loads(doc_proc.stdout)
+        assert any(e["kind"] == "builtin_probe" and e["available"] for e in doc_json["engines"])
+
+        man_proc = subprocess.run([binary, "manpage"], capture_output=True, text=True, check=True)
+        assert ".TH parqscope" in man_proc.stdout
+
+        view_card = tmp_path / "view-card.svg"
+        view_html = tmp_path / "view-report.html"
+        subprocess.run(
+            [binary, "view", str(sorted_json), str(shuffled_json), "--card", str(view_card), "--html", str(view_html)],
+            check=True,
+        )
+        assert "<svg" in view_card.read_text(encoding="utf-8")
+        view_html_text = view_html.read_text(encoding="utf-8")
+        assert "Automated I/O Diagnostics" in view_html_text
+        assert "probe-shuffled" in view_html_text
+
+        # Verify init-ci scaffolds valid dfbustosus/parqscope action reference
+        ci_dir = tmp_path / "ci-repo"
+        ci_dir.mkdir()
+        subprocess.run([binary, "init-ci", "--file", "data/sales.parquet"], cwd=ci_dir, check=True)
+        ci_yml = (ci_dir / ".github" / "workflows" / "parqscope-gate.yml").read_text(encoding="utf-8")
+        assert "dfbustosus/parqscope@v" in ci_yml
+        assert "parqscope-action" not in ci_yml
 
         # 3. Verify CI regression gate exits with code 2 when shuffled regresses vs sorted
+        cmp_html = tmp_path / "cmp.html"
+        cmp_md = tmp_path / "cmp.md"
         gate_proc = subprocess.run(
             [
                 binary,
@@ -163,17 +198,24 @@ def main() -> int:
                 str(shuffled_json),
                 "--max-bytes-regression",
                 "10",
+                "--html",
+                str(cmp_html),
+                "--markdown",
+                str(cmp_md),
             ],
             capture_output=True,
             text=True,
             check=False,
         )
         assert gate_proc.returncode == 2, f"expected exit code 2, got {gate_proc.returncode}"
+        assert "<svg" in cmp_html.read_text(encoding="utf-8")
+        assert "S3 RTT" in cmp_md.read_text(encoding="utf-8")
 
-        # 4. Verify MCP stdio JSON-RPC handshake
+        # 4. Verify MCP stdio JSON-RPC handshake + parqscope_demo tool
         mcp_req = (
             '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n'
             '{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n'
+            '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"parqscope_demo","arguments":{"rows":2048,"row_group_rows":512,"engine":"probe"}}}\n'
         )
         mcp_proc = subprocess.run(
             [binary, "--mcp"],
@@ -183,17 +225,27 @@ def main() -> int:
             check=True,
         )
         mcp_lines = [json.loads(line) for line in mcp_proc.stdout.strip().splitlines()]
-        assert len(mcp_lines) == 2
+        assert len(mcp_lines) == 3
         assert mcp_lines[0]["result"]["serverInfo"]["name"] == "parqscope"
-        assert len(mcp_lines[1]["result"]["tools"]) == 4
+        assert len(mcp_lines[1]["result"]["tools"]) == 5
+        assert mcp_lines[2]["result"]["isError"] is False
 
-        # 5. Verify typed Python SDK
+        # 5. Verify typed Python SDK (doctor, inspect, trace, compare)
         import parqscope as ps
 
+        env = ps.doctor()
+        assert "engines" in env
         meta = ps.inspect(sorted_pq)
         assert meta["num_rows"] == 8192
-        res = ps.trace(sorted_pq, query, engine="probe")
+        res = ps.trace(sorted_pq, query, engine="probe", fail_on_overlap=True, repeat=2)
         assert res.total_bytes_downloaded == s_bytes
+        assert res.serial_waves >= 1
+        assert res.projected_s3_rtt_ms == res.serial_waves * 20
+        assert isinstance(res.diagnostics, list)
+        cmp_res = ps.compare(sorted_json, shuffled_json, max_bytes_regression=10.0)
+        assert cmp_res["passed"] is False and cmp_res["exit_code"] == 2
+        cmp_ok = ps.compare(res, res, max_bytes_regression=10.0, fail_on_overlap=True)
+        assert cmp_ok["passed"] is True and cmp_ok["exit_code"] == 0
 
     print("contracts.py: all end-to-end CLI, schema, CI gate, MCP, and Python SDK checks passed")
     return 0
