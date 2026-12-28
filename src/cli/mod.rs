@@ -1,0 +1,793 @@
+//! Command-line interface definition and dispatch for `parqscope`.
+
+use std::path::PathBuf;
+
+use clap::{Args, CommandFactory, Parser, Subcommand};
+
+use crate::analyze::diff_analyses;
+use crate::doctor::{format_doctor_report, run_doctor};
+use crate::engines::{detect_engines, EngineKind};
+use crate::error::{Error, Result};
+use crate::gates::{evaluate_gate, SloPolicy};
+use crate::mcp::run_mcp_stdio;
+use crate::parquet_map::decode_parquet_file;
+use crate::proxy::ReverseProxy;
+use crate::report::{
+    render_comparison_terminal, render_diff_terminal, render_html_report, render_inspect_terminal,
+    render_junit_xml, render_markdown_report, render_pr_comment, render_sarif_json,
+    render_svg_card, render_trace_terminal, CardTheme,
+};
+use crate::runner::{run_demo, trace_query, write_init_ci, TraceRunOptions};
+use crate::server::ParquetServer;
+use crate::synth::{generate_parquet, SynthConfig, SynthLayout, DEFAULT_DEMO_QUERY};
+use crate::trace::{
+    encode_share_token, load_trace_json, save_trace_json, trace_report_json_schema, NetworkProfile,
+    TraceReport,
+};
+use crate::tui::run_tui;
+use crate::ui::StudioServer;
+
+/// Visualize, compare, and CI-gate what SQL and dataframe engines download from Parquet over HTTP.
+#[derive(Debug, Parser)]
+#[command(name = "parqscope", version, about, long_about = None)]
+pub struct Cli {
+    /// Print the canonical TraceReport v1 JSON Schema and exit.
+    #[arg(long)]
+    pub schema: bool,
+
+    /// Launch the embedded Local Web Studio (`127.0.0.1`, zero external CDNs).
+    #[arg(long)]
+    pub ui: bool,
+
+    /// Start the cancel-safe JSON-RPC 2.0 stdio MCP server.
+    #[arg(long)]
+    pub mcp: bool,
+
+    /// Loopback port for `--ui` (`0` picks an ephemeral port; default `7890`).
+    #[arg(long, default_value_t = 7890)]
+    pub ui_port: u16,
+
+    /// Subcommand to execute.
+    #[command(subcommand)]
+    pub command: Option<Commands>,
+}
+
+/// Arguments for `parqscope run`.
+#[derive(Debug, Args)]
+pub struct RunArgs {
+    /// Path to a `.parquet` file or directory of Parquet files.
+    pub path: PathBuf,
+    /// SQL query string or path to a `.sql` file (`FROM data` or `{{url}}`).
+    #[arg(short, long)]
+    pub query: String,
+    /// Engine adapter (`auto`, `duckdb`, `polars`, `datafusion`, `pyarrow`, `clickhouse`, `probe`, `custom`).
+    #[arg(short, long, default_value = "auto")]
+    pub engine: String,
+    /// Custom shell command when `--engine custom` (receives `$PARQSCOPE_URL` and `{{url}}`).
+    #[arg(long)]
+    pub cmd: Option<String>,
+    /// Human-readable label stamped onto reports and cards.
+    #[arg(long)]
+    pub label: Option<String>,
+    /// Simulated network profile (`local`, `s3-same-region`, `s3-cross-region`, `wan`).
+    #[arg(long, default_value = "local")]
+    pub net_profile: String,
+    /// Override per-request simulated RTT latency in milliseconds.
+    #[arg(long)]
+    pub latency_ms: Option<u64>,
+    /// Override simulated bandwidth ceiling in Mbps.
+    #[arg(long)]
+    pub bandwidth_mbps: Option<f64>,
+    /// Verify query output checksum across engines.
+    #[arg(long)]
+    pub verify_results: bool,
+    /// Write canonical TraceReport v1 JSON to this path.
+    #[arg(long)]
+    pub json: Option<PathBuf>,
+    /// Write shareable SVG benchmark card to this path.
+    #[arg(long)]
+    pub card: Option<PathBuf>,
+    /// SVG card color theme (`dark` or `light`).
+    #[arg(long, default_value = "dark")]
+    pub theme: String,
+    /// Write self-contained HTML report to this path.
+    #[arg(long)]
+    pub html: Option<PathBuf>,
+    /// Write Markdown report to this path.
+    #[arg(long)]
+    pub markdown: Option<PathBuf>,
+    /// Write sticky GitHub PR comment Markdown to this path.
+    #[arg(long)]
+    pub pr_comment: Option<PathBuf>,
+    /// Compare against a baseline TraceReport JSON file.
+    #[arg(long)]
+    pub baseline: Option<PathBuf>,
+    /// Declarative SLO gate (`max_bytes_mib=2,max_http_requests=25,max_overlap_pct=5,min_pruning_pct=80,max_full_scans=0`).
+    #[arg(long)]
+    pub slo: Option<String>,
+    /// Maximum allowed downloaded-bytes regression % vs `--baseline`.
+    #[arg(long)]
+    pub max_bytes_regression: Option<f64>,
+    /// Maximum allowed HTTP request count regression % vs `--baseline`.
+    #[arg(long)]
+    pub max_requests_regression: Option<f64>,
+    /// Write JUnit XML CI gate output to this path.
+    #[arg(long)]
+    pub junit: Option<PathBuf>,
+    /// Write SARIF 2.1.0 output to this path.
+    #[arg(long)]
+    pub sarif: Option<PathBuf>,
+    /// Print a zero-backend `#share=v1.` Studio permalink token.
+    #[arg(long)]
+    pub share: bool,
+    /// Open interactive Ratatui TUI after tracing.
+    #[arg(long)]
+    pub tui: bool,
+    /// Open embedded Local Web Studio (`127.0.0.1`) after tracing.
+    #[arg(long)]
+    pub ui: bool,
+    /// Port for `--ui` (default `7890`).
+    #[arg(long, default_value_t = 7890)]
+    pub ui_port: u16,
+}
+
+/// Top-level `parqscope` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Run a SQL query against a local Parquet file/dir over a traced loopback HTTP Range server.
+    Run(Box<RunArgs>),
+
+    /// Reproduce the flagship sorted-vs-shuffled Parquet HTTP download experiment locally.
+    Demo {
+        /// Number of synthetic rows per file (default: 262144 for fast demo; use 1048576 for 1M).
+        #[arg(long, default_value_t = 262_144)]
+        rows: usize,
+        /// Rows per Parquet row group (default: 8192 -> 32 row groups).
+        #[arg(long, default_value_t = 8_192)]
+        row_group_rows: usize,
+        /// Comma-separated engines to run (defaults to auto-detected engines or built-in probe).
+        #[arg(short, long)]
+        engines: Option<String>,
+        /// Simulated network profile (`local`, `s3-same-region`, `s3-cross-region`, `wan`).
+        #[arg(long, default_value = "local")]
+        net_profile: String,
+        /// Write shareable comparison SVG card to this path.
+        #[arg(long)]
+        card: Option<PathBuf>,
+        /// SVG card color theme (`dark` or `light`).
+        #[arg(long, default_value = "dark")]
+        theme: String,
+        /// Write JSON array of TraceReports to this path.
+        #[arg(long)]
+        json: Option<PathBuf>,
+        /// Write standalone HTML report to this path.
+        #[arg(long)]
+        html: Option<PathBuf>,
+        /// Open interactive Ratatui TUI after running the demo.
+        #[arg(long)]
+        tui: bool,
+        /// Open embedded Local Web Studio after running the demo.
+        #[arg(long)]
+        ui: bool,
+        /// Port for `--ui` (default `7890`).
+        #[arg(long, default_value_t = 7890)]
+        ui_port: u16,
+    },
+
+    /// Inspect one or more saved TraceReport JSON files in the interactive TUI or Web Studio.
+    View {
+        /// One or more `.json` trace files (pass two to enable Side-by-Side Diff).
+        files: Vec<PathBuf>,
+        /// Open in the embedded Local Web Studio instead of the terminal TUI.
+        #[arg(long)]
+        ui: bool,
+        /// Port for `--ui` (default `7890`).
+        #[arg(long, default_value_t = 7890)]
+        ui_port: u16,
+    },
+
+    /// Generate a deterministic synthetic Parquet file for benchmarking and layout testing.
+    Synth {
+        /// Output `.parquet` file path.
+        out: PathBuf,
+        /// Layout preset (`sorted`, `shuffled`, `clustered`, `no-page-index`, `with-bloom`, `wide`).
+        #[arg(long, default_value = "sorted")]
+        layout: String,
+        /// Total logical rows to generate.
+        #[arg(long, default_value_t = 1_048_576)]
+        rows: usize,
+        /// Rows per Parquet row group.
+        #[arg(long, default_value_t = 32_768)]
+        row_group_rows: usize,
+        /// Compression codec (`snappy`, `lz4`, `gzip`, `brotli`, `uncompressed`).
+        #[arg(long, default_value = "snappy")]
+        compression: String,
+        /// Deterministic PRNG seed.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+    },
+
+    /// Inspect static byte layout, row groups, page indexes, and Bloom filters of a Parquet file.
+    Inspect {
+        /// Path to a local `.parquet` file.
+        path: PathBuf,
+        /// Output raw decoded `ParquetFileMap` as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Compare two recorded TraceReport JSON files and optionally enforce regression gates.
+    Compare {
+        /// Baseline trace JSON path.
+        baseline: PathBuf,
+        /// Candidate trace JSON path.
+        candidate: PathBuf,
+        /// Declarative SLO gate rules.
+        #[arg(long)]
+        slo: Option<String>,
+        /// Max allowed byte regression percentage.
+        #[arg(long)]
+        max_bytes_regression: Option<f64>,
+        /// Max allowed HTTP request regression percentage.
+        #[arg(long)]
+        max_requests_regression: Option<f64>,
+        /// Write comparison SVG card.
+        #[arg(long)]
+        card: Option<PathBuf>,
+        /// Card color theme (`dark` or `light`).
+        #[arg(long, default_value = "dark")]
+        theme: String,
+        /// Write sticky PR comment Markdown.
+        #[arg(long)]
+        pr_comment: Option<PathBuf>,
+        /// Write JUnit XML gate report.
+        #[arg(long)]
+        junit: Option<PathBuf>,
+        /// Write SARIF 2.1.0 report.
+        #[arg(long)]
+        sarif: Option<PathBuf>,
+    },
+
+    /// Serve a local Parquet file/directory over HTTP and record live Range requests until Ctrl+C.
+    Serve {
+        /// Path to a `.parquet` file or directory of Parquet files.
+        path: PathBuf,
+        /// Loopback port (`0` chooses an ephemeral OS port).
+        #[arg(short, long, default_value_t = 0)]
+        port: u16,
+        /// Simulated network profile (`local`, `s3-same-region`, `s3-cross-region`, `wan`).
+        #[arg(long, default_value = "local")]
+        net_profile: String,
+        /// Save recorded TraceReport JSON on shutdown.
+        #[arg(long)]
+        json: Option<PathBuf>,
+        /// Save shareable SVG card on shutdown.
+        #[arg(long)]
+        card: Option<PathBuf>,
+    },
+
+    /// Reverse-proxy a remote HTTPS or S3-compatible endpoint and trace every Range request.
+    Proxy {
+        /// Upstream base URL (e.g. `https://s3.us-east-1.amazonaws.com` or `https://example.com`).
+        upstream: String,
+        /// Loopback listen port (`0` picks an ephemeral port).
+        #[arg(short, long, default_value_t = 0)]
+        port: u16,
+        /// Save recorded HTTP events JSON on shutdown.
+        #[arg(long)]
+        json: Option<PathBuf>,
+    },
+
+    /// Check installed query engines (DuckDB, Polars, DataFusion, PyArrow, ClickHouse).
+    Doctor,
+
+    /// Scaffold `.github/workflows/parqscope-gate.yml` for PR I/O regression gating.
+    InitCi {
+        /// Parquet file path referenced in the generated workflow.
+        #[arg(long, default_value = "data/sales.parquet")]
+        file: String,
+        /// SQL query referenced in the generated workflow.
+        #[arg(long, default_value = DEFAULT_DEMO_QUERY)]
+        query: String,
+    },
+
+    /// Generate shell completions (`bash`, `zsh`, `fish`, `powershell`).
+    Completions {
+        /// Target shell.
+        shell: clap_complete::Shell,
+    },
+}
+
+/// Executes the parsed CLI command.
+pub async fn run_cli(cli: Cli) -> Result<()> {
+    if cli.schema {
+        let schema = serde_json::to_string_pretty(&trace_report_json_schema())?;
+        println!("{schema}");
+        return Ok(());
+    }
+
+    if cli.mcp {
+        return run_mcp_stdio().await;
+    }
+
+    if cli.ui && cli.command.is_none() {
+        return launch_studio(Vec::new(), cli.ui_port).await;
+    }
+
+    let Some(cmd) = cli.command else {
+        Cli::command().print_help()?;
+        println!();
+        return Ok(());
+    };
+
+    match cmd {
+        Commands::Doctor => {
+            let report = run_doctor();
+            print!("{}", format_doctor_report(&report));
+            Ok(())
+        }
+        Commands::Inspect { path, json } => {
+            let map = decode_parquet_file(&path)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&map)?);
+            } else {
+                print!("{}", render_inspect_terminal(&map));
+            }
+            Ok(())
+        }
+        Commands::Synth {
+            out,
+            layout,
+            rows,
+            row_group_rows,
+            compression,
+            seed,
+        } => {
+            let layout_enum = SynthLayout::parse(&layout)?;
+            generate_parquet(
+                &out,
+                &SynthConfig {
+                    rows,
+                    row_group_rows,
+                    layout: layout_enum,
+                    compression,
+                    seed,
+                },
+            )?;
+            let map = decode_parquet_file(&out)?;
+            println!(
+                "Generated {} ({}, {} rows, {} row groups, {} columns, layout={})",
+                out.display(),
+                crate::report::format_bytes(map.file_size),
+                map.num_rows,
+                map.num_row_groups,
+                map.num_columns,
+                layout_enum.as_str()
+            );
+            Ok(())
+        }
+        Commands::Run(boxed) => {
+            let RunArgs {
+                path,
+                query,
+                engine,
+                cmd,
+                label,
+                net_profile,
+                latency_ms,
+                bandwidth_mbps,
+                verify_results,
+                json,
+                card,
+                theme,
+                html,
+                markdown,
+                pr_comment,
+                baseline,
+                slo,
+                max_bytes_regression,
+                max_requests_regression,
+                junit,
+                sarif,
+                share,
+                tui,
+                ui,
+                ui_port,
+            } = *boxed;
+            let sql = resolve_query_arg(&query)?;
+            let engine_kind = resolve_engine_arg(&engine, cmd.is_some())?;
+            let mut profile = NetworkProfile::from_preset(&net_profile)?;
+            if let Some(ms) = latency_ms {
+                profile.latency_ms = ms;
+                profile.name = "custom".into();
+            }
+            if let Some(bw) = bandwidth_mbps {
+                profile.bandwidth_mbps = Some(bw);
+                profile.name = "custom".into();
+            }
+
+            let report = trace_query(&TraceRunOptions {
+                path,
+                query: sql,
+                engine: engine_kind,
+                custom_cmd: cmd,
+                label,
+                net_profile: profile,
+                verify_results,
+            })
+            .await?;
+
+            print!("{}", render_trace_terminal(&report));
+
+            let base_report = match baseline {
+                Some(ref bp) => Some(load_trace_json(bp)?),
+                None => None,
+            };
+            let mut policy = match slo {
+                Some(ref expr) => SloPolicy::parse(expr)?,
+                None => SloPolicy::default(),
+            };
+            if let Some(v) = max_bytes_regression {
+                policy.max_bytes_regression_pct = Some(v);
+            }
+            if let Some(v) = max_requests_regression {
+                policy.max_requests_regression_pct = Some(v);
+            }
+
+            let verdict = if !policy.is_empty() || base_report.is_some() {
+                let v = evaluate_gate(&report, base_report.as_ref(), &policy);
+                if let Some(d) = &v.diff {
+                    println!();
+                    print!("{}", render_diff_terminal(d, Some(&v)));
+                } else if !v.checks.is_empty() {
+                    println!(
+                        "\nCI Gate Verdict: {}",
+                        if v.passed { "PASSED" } else { "FAILED" }
+                    );
+                    for c in &v.checks {
+                        println!(
+                            "  [{}] {}: {}",
+                            if c.passed { "PASS" } else { "FAIL" },
+                            c.rule,
+                            c.message
+                        );
+                    }
+                }
+                Some(v)
+            } else {
+                None
+            };
+
+            let reports_slice = [report.clone()];
+            if let Some(p) = json {
+                save_trace_json(&p, &report)?;
+            }
+            if let Some(p) = card {
+                let t = CardTheme::parse(&theme)?;
+                std::fs::write(&p, render_svg_card(&reports_slice, t))?;
+            }
+            if let Some(p) = html {
+                std::fs::write(&p, render_html_report(&reports_slice))?;
+            }
+            if let Some(p) = markdown {
+                std::fs::write(&p, render_markdown_report(&reports_slice, verdict.as_ref()))?;
+            }
+            if let Some(p) = pr_comment {
+                let diff_ref = verdict.as_ref().and_then(|v| v.diff.as_ref());
+                std::fs::write(&p, render_pr_comment(&report, diff_ref, verdict.as_ref()))?;
+            }
+            if let Some(p) = junit {
+                let empty_v = crate::gates::GateVerdict {
+                    passed: true,
+                    checks: Vec::new(),
+                    diff: None,
+                };
+                let vref = verdict.as_ref().unwrap_or(&empty_v);
+                std::fs::write(&p, render_junit_xml("parqscope", vref))?;
+            }
+            if let Some(p) = sarif {
+                let doc = render_sarif_json(&report, verdict.as_ref());
+                std::fs::write(&p, serde_json::to_string_pretty(&doc)?)?;
+            }
+            if share {
+                let token = encode_share_token(&report)?;
+                println!(
+                    "\nShare URL:\n  https://dfbustosus.github.io/parqscope/studio/#share={token}"
+                );
+            }
+
+            if ui {
+                launch_studio(vec![report.clone()], ui_port).await?;
+            } else if tui {
+                run_tui(vec![report.clone()])?;
+            }
+
+            if let Some(v) = verdict {
+                if !v.passed {
+                    return Err(Error::GateFailed(
+                        "one or more SLO / baseline regression checks failed".into(),
+                    ));
+                }
+            }
+            Ok(())
+        }
+        Commands::Demo {
+            rows,
+            row_group_rows,
+            engines,
+            net_profile,
+            card,
+            theme,
+            json,
+            html,
+            tui,
+            ui,
+            ui_port,
+        } => {
+            let profile = NetworkProfile::from_preset(&net_profile)?;
+            let parsed_engines: Vec<EngineKind> = match engines {
+                Some(list) => list
+                    .split(',')
+                    .filter(|s| !s.trim().is_empty())
+                    .map(EngineKind::parse)
+                    .collect::<Result<Vec<_>>>()?,
+                None => Vec::new(),
+            };
+            let reports = run_demo(rows, row_group_rows, &parsed_engines, profile).await?;
+            print!(
+                "{}",
+                render_comparison_terminal(&reports, Some("event_date"))
+            );
+
+            if let Some(p) = card {
+                let t = CardTheme::parse(&theme)?;
+                std::fs::write(&p, render_svg_card(&reports, t))?;
+                println!("Wrote SVG card to {}", p.display());
+            }
+            if let Some(p) = json {
+                std::fs::write(&p, serde_json::to_string_pretty(&reports)?)?;
+                println!("Wrote JSON traces to {}", p.display());
+            }
+            if let Some(p) = html {
+                std::fs::write(&p, render_html_report(&reports))?;
+                println!("Wrote HTML report to {}", p.display());
+            }
+            if ui {
+                launch_studio(reports, ui_port).await?;
+            } else if tui {
+                run_tui(reports)?;
+            }
+            Ok(())
+        }
+        Commands::View { files, ui, ui_port } => {
+            if files.is_empty() {
+                return Err(Error::Config(
+                    "provide at least one TraceReport JSON file".into(),
+                ));
+            }
+            let mut reports = Vec::with_capacity(files.len());
+            for f in files {
+                let text = std::fs::read_to_string(&f)?;
+                let trimmed = text.trim_start();
+                if trimmed.starts_with('[') {
+                    let batch: Vec<TraceReport> = serde_json::from_str(&text)?;
+                    reports.extend(batch);
+                } else {
+                    reports.push(serde_json::from_str(&text)?);
+                }
+            }
+            if ui {
+                launch_studio(reports, ui_port).await
+            } else {
+                run_tui(reports)
+            }
+        }
+        Commands::Compare {
+            baseline,
+            candidate,
+            slo,
+            max_bytes_regression,
+            max_requests_regression,
+            card,
+            theme,
+            pr_comment,
+            junit,
+            sarif,
+        } => {
+            let base = load_trace_json(&baseline)?;
+            let cand = load_trace_json(&candidate)?;
+            let mut policy = match slo {
+                Some(ref expr) => SloPolicy::parse(expr)?,
+                None => SloPolicy::default(),
+            };
+            if let Some(v) = max_bytes_regression {
+                policy.max_bytes_regression_pct = Some(v);
+            }
+            if let Some(v) = max_requests_regression {
+                policy.max_requests_regression_pct = Some(v);
+            }
+            let verdict = evaluate_gate(&cand, Some(&base), &policy);
+            let diff = diff_analyses(
+                base.display_label(),
+                &base.engine,
+                &base.analysis,
+                cand.display_label(),
+                &cand.engine,
+                &cand.analysis,
+            );
+            print!("{}", render_diff_terminal(&diff, Some(&verdict)));
+
+            if let Some(p) = card {
+                let t = CardTheme::parse(&theme)?;
+                std::fs::write(&p, render_svg_card(&[base.clone(), cand.clone()], t))?;
+            }
+            if let Some(p) = pr_comment {
+                std::fs::write(&p, render_pr_comment(&cand, Some(&diff), Some(&verdict)))?;
+            }
+            if let Some(p) = junit {
+                std::fs::write(&p, render_junit_xml("parqscope-compare", &verdict))?;
+            }
+            if let Some(p) = sarif {
+                let doc = render_sarif_json(&cand, Some(&verdict));
+                std::fs::write(&p, serde_json::to_string_pretty(&doc)?)?;
+            }
+            if !verdict.passed {
+                return Err(Error::GateFailed("comparison gate failed".into()));
+            }
+            Ok(())
+        }
+        Commands::Serve {
+            path,
+            port,
+            net_profile,
+            json,
+            card,
+        } => {
+            let profile = NetworkProfile::from_preset(&net_profile)?;
+            let server = ParquetServer::bind_path_on_port(&path, profile.clone(), port).await?;
+            let maps = server.file_maps();
+            println!("parqscope Range server listening on {}", server.base_url());
+            println!("Primary Parquet URL: {}", server.primary_url());
+            println!("S3 ListObjectsV2:    {}/?list-type=2", server.base_url());
+            println!("Press Ctrl+C to stop and print the trace summary...");
+
+            let mut rx = server.subscribe();
+            let log_task = tokio::spawn(async move {
+                while let Ok(ev) = rx.recv().await {
+                    println!(
+                        "  [#{:>3}] {:<4} {} {}  {} ({:.2} ms)",
+                        ev.seq,
+                        ev.method,
+                        ev.status,
+                        ev.range_header.as_deref().unwrap_or("full"),
+                        crate::report::format_bytes(ev.delivered_bytes),
+                        ev.duration_us as f64 / 1000.0
+                    );
+                }
+            });
+
+            tokio::signal::ctrl_c().await?;
+            log_task.abort();
+            let events = server.shutdown().await;
+            let report = TraceReport::build(
+                Some("external-client".into()),
+                None,
+                profile,
+                crate::trace::EngineMetadata {
+                    name: "external".into(),
+                    version: None,
+                    command: None,
+                    result_rows: None,
+                    result_sha256: None,
+                    exit_code: 0,
+                    wall_time_ms: 0,
+                },
+                maps,
+                events,
+            );
+            println!();
+            print!("{}", render_trace_terminal(&report));
+            if let Some(p) = json {
+                save_trace_json(&p, &report)?;
+            }
+            if let Some(p) = card {
+                std::fs::write(&p, render_svg_card(&[report], CardTheme::Dark))?;
+            }
+            Ok(())
+        }
+        Commands::Proxy {
+            upstream,
+            port,
+            json,
+        } => {
+            let proxy = ReverseProxy::bind(&upstream, port).await?;
+            println!("parqscope reverse proxy listening at {}", proxy.base_url());
+            println!("Forwarding to upstream: {upstream}");
+            println!(
+                "Tip: export AWS_ENDPOINT_URL={} for S3 clients",
+                proxy.base_url()
+            );
+            println!("Press Ctrl+C to stop and print summary...");
+
+            let mut rx = proxy.subscribe();
+            let log_task = tokio::spawn(async move {
+                while let Ok(ev) = rx.recv().await {
+                    println!(
+                        "  [#{:>3}] {:<4} {} {} {} ({:.2} ms)",
+                        ev.seq,
+                        ev.method,
+                        ev.status,
+                        ev.path,
+                        crate::report::format_bytes(ev.delivered_bytes),
+                        ev.duration_us as f64 / 1000.0
+                    );
+                }
+            });
+
+            tokio::signal::ctrl_c().await?;
+            log_task.abort();
+            let events = proxy.shutdown().await;
+            let total_bytes: u64 = events.iter().map(|e| e.delivered_bytes).sum();
+            println!(
+                "\nProxy captured {} HTTP request(s), {} delivered.",
+                events.len(),
+                crate::report::format_bytes(total_bytes)
+            );
+            if let Some(p) = json {
+                std::fs::write(&p, serde_json::to_string_pretty(&events)?)?;
+            }
+            Ok(())
+        }
+        Commands::InitCi { file, query } => {
+            let cwd = std::env::current_dir()?;
+            let written = write_init_ci(&cwd, &file, &query)?;
+            println!("Scaffolded CI workflow at {}", written.display());
+            Ok(())
+        }
+        Commands::Completions { shell } => {
+            let mut cmd = Cli::command();
+            clap_complete::generate(shell, &mut cmd, "parqscope", &mut std::io::stdout());
+            Ok(())
+        }
+    }
+}
+
+async fn launch_studio(traces: Vec<TraceReport>, port: u16) -> Result<()> {
+    let server = StudioServer::bind(traces, port).await?;
+    println!("parqscope Web Studio listening at {}", server.url());
+    println!("Bound strictly to 127.0.0.1 (zero telemetry, zero external CDNs).");
+    println!("Press Ctrl+C to stop.");
+    tokio::signal::ctrl_c().await?;
+    server.shutdown().await;
+    Ok(())
+}
+
+fn resolve_query_arg(query: &str) -> Result<String> {
+    let p = PathBuf::from(query);
+    if p.is_file() {
+        Ok(std::fs::read_to_string(p)?)
+    } else {
+        Ok(query.to_string())
+    }
+}
+
+fn resolve_engine_arg(engine: &str, has_custom_cmd: bool) -> Result<EngineKind> {
+    if has_custom_cmd {
+        return Ok(EngineKind::Custom);
+    }
+    if engine.eq_ignore_ascii_case("auto") {
+        let detected = detect_engines();
+        for pref in [
+            EngineKind::DuckDb,
+            EngineKind::Polars,
+            EngineKind::DataFusion,
+            EngineKind::PyArrow,
+        ] {
+            if detected.iter().any(|d| d.kind == pref && d.available) {
+                return Ok(pref);
+            }
+        }
+        return Ok(EngineKind::BuiltinProbe);
+    }
+    EngineKind::parse(engine)
+}
