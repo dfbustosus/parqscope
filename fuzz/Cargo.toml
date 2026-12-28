@@ -1,0 +1,36 @@
+[package]
+name = "parqscope-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.parqscope]
+path = ".."
+default-features = false
+
+[[bin]]
+name = "range_header"
+path = "fuzz_targets/range_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parquet_map"
+path = "fuzz_targets/parquet_map.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "share_token"
+path = "fuzz_targets/share_token.rs"
+test = false
+doc = false
+bench = false
