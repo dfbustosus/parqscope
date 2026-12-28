@@ -255,6 +255,7 @@ mod tests {
     use parquet::file::properties::{EnabledStatistics, WriterProperties};
 
     use super::*;
+    use crate::synth::{generate_parquet, SynthConfig, SynthLayout};
     use crate::trace::{decode_share_token, encode_share_token, EngineMetadata, TraceReport};
 
     fn write_test_parquet(path: &Path) {
@@ -375,7 +376,8 @@ mod tests {
         assert!(xml.contains("<Key>sales.parquet</Key>"));
 
         let events = server.shutdown().await;
-        assert_eq!(events.len(), 5);
+        assert_eq!(events.len(), 6);
+        assert!(events[5].path.contains("list-type=2"));
 
         let report = TraceReport::build(
             Some("test".into()),
@@ -411,5 +413,137 @@ mod tests {
             decoded.analysis.total_bytes_downloaded,
             report.analysis.total_bytes_downloaded
         );
+    }
+
+    #[tokio::test]
+    async fn streams_large_multipart_byteranges_across_multiple_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let pq = dir.path().join("multi.parquet");
+        generate_parquet(
+            &pq,
+            &SynthConfig {
+                rows: 16_384,
+                row_group_rows: 4_096,
+                layout: SynthLayout::Sorted,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let disk_bytes = std::fs::read(&pq).unwrap();
+        assert!(
+            disk_bytes.len() > 150_000,
+            "test file must span >2 stream chunks"
+        );
+
+        let server = ParquetServer::bind_path(&pq, NetworkProfile::local())
+            .await
+            .unwrap();
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(server.primary_url())
+            .header("Range", "bytes=0-3, 4-149999")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 206);
+        let ct = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct.starts_with("multipart/byteranges; boundary="));
+        let body = resp.bytes().await.unwrap();
+        assert!(body.windows(4).any(|w| w == b"PAR1"));
+        assert!(body.len() > 150_000);
+
+        let events = server.shutdown().await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].delivered_bytes, 150_000);
+        assert!(!events[0].aborted);
+        assert_eq!(events[0].ranges.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn serves_and_analyzes_hive_partitioned_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let p1 = dir.path().join("year=2025/month=01/part-0.parquet");
+        let p2 = dir.path().join("year=2025/month=02/part-0.parquet");
+        generate_parquet(
+            &p1,
+            &SynthConfig {
+                rows: 1_000,
+                row_group_rows: 500,
+                layout: SynthLayout::Sorted,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        generate_parquet(
+            &p2,
+            &SynthConfig {
+                rows: 1_000,
+                row_group_rows: 500,
+                layout: SynthLayout::Shuffled,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let server = ParquetServer::bind_path(dir.path(), NetworkProfile::local())
+            .await
+            .unwrap();
+        let maps = server.file_maps();
+        assert_eq!(maps.len(), 2);
+
+        let client = reqwest::Client::new();
+        let list_xml = client
+            .get(format!("{}/?list-type=2", server.base_url()))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(list_xml.contains("year=2025/month=01/part-0.parquet"));
+        assert!(list_xml.contains("year=2025/month=02/part-0.parquet"));
+
+        for m in &maps {
+            let url = format!("{}/data/{}", server.base_url(), m.file_name);
+            let r = client
+                .get(&url)
+                .header(
+                    "Range",
+                    format!("bytes={}-{}", m.footer_offset, m.file_size - 1),
+                )
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 206);
+            let _ = r.bytes().await.unwrap();
+        }
+
+        let events = server.shutdown().await;
+        let report = TraceReport::build(
+            Some("hive-dir".into()),
+            None,
+            NetworkProfile::local(),
+            EngineMetadata {
+                name: "test".into(),
+                version: None,
+                command: None,
+                result_rows: None,
+                result_sha256: None,
+                exit_code: 0,
+                wall_time_ms: 1,
+            },
+            maps,
+            events,
+        );
+        assert_eq!(report.analysis.files.len(), 2);
+        assert_eq!(
+            report.analysis.category_breakdown.total(),
+            report.analysis.total_bytes_downloaded
+        );
+        assert!(report.analysis.category_breakdown.footer_bytes > 0);
     }
 }
