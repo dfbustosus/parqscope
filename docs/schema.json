@@ -1,0 +1,184 @@
+{
+  "$id": "https://dfbustosus.github.io/parqscope/schema/v1/trace-report.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Canonical JSON schema for parqscope Parquet HTTP Range trace reports.",
+  "properties": {
+    "analysis": {
+      "required": [
+        "total_file_bytes",
+        "total_bytes_downloaded",
+        "unique_bytes_downloaded",
+        "overlap_bytes",
+        "overlap_pct",
+        "dataset_coverage_pct",
+        "http_request_count",
+        "full_get_count",
+        "aborted_request_count",
+        "row_groups_touched",
+        "total_row_groups",
+        "row_group_pruning_pct",
+        "category_breakdown",
+        "projected_s3_rtt_ms",
+        "files",
+        "diagnostics"
+      ],
+      "type": "object"
+    },
+    "engine": {
+      "properties": {
+        "command": {
+          "type": "string"
+        },
+        "exit_code": {
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "result_rows": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "result_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        },
+        "wall_time_ms": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "name",
+        "exit_code",
+        "wall_time_ms"
+      ],
+      "type": "object"
+    },
+    "environment": {
+      "properties": {
+        "arch": {
+          "type": "string"
+        },
+        "cpu_count": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "os": {
+          "type": "string"
+        },
+        "parqscope_version": {
+          "type": "string"
+        },
+        "timestamp_utc_secs": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "os",
+        "arch",
+        "cpu_count",
+        "parqscope_version",
+        "timestamp_utc_secs"
+      ],
+      "type": "object"
+    },
+    "files": {
+      "items": {
+        "required": [
+          "file_name",
+          "file_size",
+          "sha256",
+          "num_rows",
+          "num_row_groups",
+          "num_columns",
+          "format_version",
+          "footer_offset",
+          "footer_len",
+          "has_page_index",
+          "has_bloom_filters",
+          "columns",
+          "row_groups",
+          "chunks",
+          "regions"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "label": {
+      "type": "string"
+    },
+    "network_profile": {
+      "properties": {
+        "bandwidth_mbps": {
+          "exclusiveMinimum": 0,
+          "type": "number"
+        },
+        "latency_ms": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "latency_ms"
+      ],
+      "type": "object"
+    },
+    "query": {
+      "type": "string"
+    },
+    "query_sha256": {
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "requests": {
+      "items": {
+        "required": [
+          "seq",
+          "connection_id",
+          "method",
+          "path",
+          "status",
+          "ranges",
+          "requested_bytes",
+          "delivered_bytes",
+          "aborted",
+          "t_start_us",
+          "ttfb_us",
+          "duration_us"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "schema_version": {
+      "const": "1",
+      "type": "string"
+    },
+    "trace_id": {
+      "minLength": 8,
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema_version",
+    "trace_id",
+    "environment",
+    "network_profile",
+    "engine",
+    "files",
+    "requests",
+    "analysis"
+  ],
+  "title": "parqscope TraceReport v1",
+  "type": "object"
+}
