@@ -1,9 +1,9 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg">
-  <img alt="parqscope — See every byte SQL and dataframe engines download from Parquet over HTTP" src="docs/assets/banner-dark.svg" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/dfbustosus/parqscope/main/docs/assets/banner-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/dfbustosus/parqscope/main/docs/assets/banner-light.svg">
+  <img alt="parqscope — See every byte SQL and dataframe engines download from Parquet over HTTP" src="https://raw.githubusercontent.com/dfbustosus/parqscope/main/docs/assets/banner-dark.svg" width="100%">
 </picture>
 
 <br/><br/>
@@ -46,9 +46,9 @@ Point any engine at a local Parquet file (or live S3/R2/GCS bucket via `parqscop
 
 <div align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/sample-card-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/sample-card-light.svg">
-  <img alt="parqscope 1M-row sorted vs shuffled Parquet HTTP Range comparison card" src="docs/assets/sample-card-dark.svg" width="96%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/dfbustosus/parqscope/main/docs/assets/sample-card-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/dfbustosus/parqscope/main/docs/assets/sample-card-light.svg">
+  <img alt="parqscope 1M-row sorted vs shuffled Parquet HTTP Range comparison card" src="https://raw.githubusercontent.com/dfbustosus/parqscope/main/docs/assets/sample-card-dark.svg" width="96%">
 </picture>
 </div>
 
@@ -107,7 +107,7 @@ Spread: `builtin-probe (sorted)` downloaded 27.7x less data than `builtin-probe 
 </tr>
 </table>
 
-Check which SQL/dataframe engines are available on your machine:
+Check which SQL/dataframe engines are available on your machine (or pass `--json` for CI scripts):
 
 ```bash
 parqscope doctor
@@ -168,11 +168,18 @@ Columns:
 ### 4. Interactive Local Web Studio (`--ui`) & Terminal TUI (`--tui`)
 
 ```bash
-# Embedded single-binary React Studio on 127.0.0.1 (zero telemetry, zero external CDNs)
+# Embedded single-binary React Studio on 127.0.0.1 (auto-opens browser; --no-open to disable)
 parqscope view trace-a.json trace-b.json --ui
 
-# Keyboard-driven Ratatui terminal inspector (Heatmap, Waterfall, Diagnostics, Summary)
+# Keyboard-driven Ratatui terminal inspector (Heatmap, ByteMap, Waterfall, Diagnostics, Diff)
 parqscope view trace-a.json --tui
+
+# Re-render saved traces straight to publication-ready SVG cards or offline HTML
+parqscope view trace-a.json trace-b.json --card diff.svg --html report.html
+
+# Shell completions & Unix man page
+parqscope completions zsh > _parqscope
+parqscope manpage > parqscope.1
 ```
 
 Every trace also generates a zero-backend compressed `#share=v1.` URL (`--share`) that opens directly in the [Live Playground](https://dfbustosus.github.io/parqscope/studio/) with 2× retina PNG/SVG export.
@@ -289,7 +296,7 @@ flowchart LR
     D --> F[Terminal · TUI · Embedded Web Studio<br/>SVG/PNG Card · JSON v1 · JUnit · SARIF · MCP]
 ```
 
-Every trace enforces four strict invariants tested on every commit:
+Every trace enforces five strict invariants tested on every commit:
 
 1. **Exact Byte Conservation:** Every Parquet file is partitioned into a contiguous, non-overlapping set of typed regions covering `[0, file_size)`. For every trace:
    $$\sum_{k \in \text{categories}} \text{bytes}(k) \equiv \text{total\_bytes\_downloaded} \quad \text{and} \quad \text{unique\_bytes} + \text{overlap\_bytes} \equiv \text{total\_bytes\_downloaded}$$
@@ -317,21 +324,35 @@ Click the **Cursor** or **VS Code** install badge at the top of this README, or 
 }
 ```
 
-Exposes 4 cancel-safe JSON-RPC 2.0 stdio tools: `trace_parquet_query`, `compare_parquet_traces`, `inspect_parquet_layout`, and `doctor_engines`.
+Exposes 5 cancel-safe JSON-RPC 2.0 stdio tools (compact agent-friendly JSON by default; pass `include_raw_regions: true` for full per-page byte maps):
+
+- `parqscope_trace` — Trace a SQL query over HTTP Range requests with optional declarative `slo` evaluation.
+- `parqscope_compare` — Diff two saved `TraceReport` JSON files against SLO / regression thresholds.
+- `parqscope_inspect` — Inspect static Parquet layout, `ColumnIndex` sort order, Page Index, and Bloom filters.
+- `parqscope_demo` — Run the built-in sorted-vs-shuffled experiment with zero local files required.
+- `parqscope_doctor` — Discover installed local query engines and versions.
 
 ### Python SDK (`pip install parqscope`)
 
 ```python
 import parqscope as ps
 
+env = ps.doctor()
 meta = ps.inspect("sales.parquet")
 trace = ps.trace(
     "sales.parquet",
     "SELECT COUNT(*), SUM(amount) FROM data WHERE event_date = 20250115",
     engine="duckdb",
     net_profile="s3-same-region",
+    fail_on_overlap=True,
 )
-print(f"{trace.total_bytes_downloaded:,} B in {trace.http_request_count} reqs ({trace.row_group_pruning_pct:.1f}% pruned)")
+print(
+    f"{trace.total_bytes_downloaded:,} B in {trace.http_request_count} reqs "
+    f"({trace.serial_waves} causal waves, ~{trace.projected_s3_rtt_ms} ms S3 RTT, "
+    f"{trace.row_group_pruning_pct:.1f}% pruned)"
+)
+verdict = ps.compare(trace, trace, max_bytes_regression=10.0, fail_on_overlap=True)
+assert verdict["passed"]
 ```
 
 ### Rust Library (`default-features = false` omits CLI/TUI crates)
