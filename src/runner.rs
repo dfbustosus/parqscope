@@ -1,8 +1,11 @@
 //! High-level trace execution orchestrator (`trace_query`, `run_demo`, and CI scaffolder).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::engines::{detect_engines, execute_engine, EngineKind, RunSpec};
+
+static DEMO_COUNTER: AtomicU64 = AtomicU64::new(0);
 use crate::error::Result;
 use crate::server::ParquetServer;
 use crate::synth::{generate_parquet, SynthConfig, SynthLayout, DEFAULT_DEMO_QUERY};
@@ -67,7 +70,8 @@ pub async fn run_demo(
     requested_engines: &[EngineKind],
     net_profile: NetworkProfile,
 ) -> Result<Vec<TraceReport>> {
-    let tmp = std::env::temp_dir().join(format!("parqscope-demo-{}", std::process::id()));
+    let seq = DEMO_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = std::env::temp_dir().join(format!("parqscope-demo-{}-{seq}", std::process::id()));
     std::fs::create_dir_all(&tmp)?;
     let sorted_path = tmp.join("sales_sorted.parquet");
     let shuffled_path = tmp.join("sales_shuffled.parquet");
@@ -137,6 +141,9 @@ pub async fn run_demo(
 
 /// Generates a ready-to-commit GitHub Actions CI workflow (`.github/workflows/parqscope-gate.yml`).
 pub fn render_init_ci_workflow(file_arg: &str, query_arg: &str) -> String {
+    let file_esc = escape_yaml_double_quoted(file_arg);
+    let query_esc = escape_yaml_double_quoted(query_arg);
+    let version = env!("CARGO_PKG_VERSION");
     format!(
         r#"name: parqscope Parquet I/O Gate
 
@@ -156,18 +163,32 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dfbustosus/parqscope-action@v1
+      - uses: dfbustosus/parqscope@v{version}
         with:
-          file: "{file_arg}"
-          query: "{query_arg}"
+          file: "{file_esc}"
+          query: "{query_esc}"
           engine: "auto"
           slo: "max_overlap_pct=5,max_full_scans=0,min_pruning_pct=75"
           baseline: "baseline/parqscope-trace.json"
           max-bytes-regression: "15"
           max-requests-regression: "25"
+          fail-on-overlap: "false"
           post-comment: "true"
+
+      - name: Upload SARIF diagnostics to GitHub Code Scanning
+        if: always() && hashFiles('parqscope-results.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: parqscope-results.sarif
 "#
     )
+}
+
+fn escape_yaml_double_quoted(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
 }
 
 /// Writes the scaffolded CI workflow into `<root>/.github/workflows/parqscope-gate.yml`.
