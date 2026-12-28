@@ -1,0 +1,66 @@
+{
+  "schema_version": "1",
+  "updated_utc": "2026-12-28T00:00:00Z",
+  "entries": [
+    {
+      "suite": "sorted-vs-shuffled-1m",
+      "engine": "polars",
+      "engine_version": "1.24.0",
+      "layout": "sorted",
+      "rows": 1048576,
+      "bytes_downloaded": 532676,
+      "unique_bytes_downloaded": 532676,
+      "http_requests": 3,
+      "overlap_pct": 0.0,
+      "row_group_pruning_pct": 96.9,
+      "block_map": "...█............................",
+      "result_parity": true,
+      "contributor": "dfbustosus"
+    },
+    {
+      "suite": "sorted-vs-shuffled-1m",
+      "engine": "duckdb",
+      "engine_version": "1.2.1",
+      "layout": "sorted",
+      "rows": 1048576,
+      "bytes_downloaded": 590348,
+      "unique_bytes_downloaded": 590348,
+      "http_requests": 4,
+      "overlap_pct": 0.0,
+      "row_group_pruning_pct": 96.9,
+      "block_map": "...█............................",
+      "result_parity": true,
+      "contributor": "dfbustosus"
+    },
+    {
+      "suite": "sorted-vs-shuffled-1m",
+      "engine": "duckdb",
+      "engine_version": "1.2.1",
+      "layout": "shuffled",
+      "rows": 1048576,
+      "bytes_downloaded": 16582180,
+      "unique_bytes_downloaded": 16582180,
+      "http_requests": 35,
+      "overlap_pct": 0.0,
+      "row_group_pruning_pct": 3.1,
+      "block_map": "███████████████████████.████████",
+      "result_parity": true,
+      "contributor": "dfbustosus"
+    },
+    {
+      "suite": "sorted-vs-shuffled-1m",
+      "engine": "polars",
+      "engine_version": "1.24.0",
+      "layout": "shuffled",
+      "rows": 1048576,
+      "bytes_downloaded": 16787701,
+      "unique_bytes_downloaded": 16787701,
+      "http_requests": 34,
+      "overlap_pct": 0.0,
+      "row_group_pruning_pct": 0.0,
+      "block_map": "████████████████████████████████",
+      "result_parity": true,
+      "contributor": "dfbustosus"
+    }
+  ]
+}
