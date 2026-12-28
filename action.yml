@@ -1,0 +1,85 @@
+name: "parqscope CI Gate"
+description: "Trace Parquet HTTP downloads, detect I/O regressions, and post sticky PR heatmap comments."
+branding:
+  icon: "activity"
+  color: "blue"
+
+inputs:
+  file:
+    description: "Path to local .parquet file or directory"
+    required: true
+  query:
+    description: "SQL query string or path to a .sql file"
+    required: true
+  engine:
+    description: "Engine adapter (auto, duckdb, polars, datafusion, pyarrow, probe, custom)"
+    default: "auto"
+  slo:
+    description: "Declarative SLO gate expression (e.g. max_overlap_pct=5,max_full_scans=0)"
+    default: ""
+  baseline:
+    description: "Optional baseline TraceReport JSON path"
+    default: ""
+  max-bytes-regression:
+    description: "Max allowed downloaded-bytes regression percentage vs baseline"
+    default: ""
+  max-requests-regression:
+    description: "Max allowed HTTP request count regression percentage vs baseline"
+    default: ""
+  post-comment:
+    description: "Post or update a sticky PR comment with the heatmap diff"
+    default: "false"
+  version:
+    description: "parqscope release version (or 'latest')"
+    default: "latest"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install parqscope
+      shell: bash
+      run: |
+        if ! command -v parqscope >/dev/null 2>&1; then
+          curl -fsSL https://raw.githubusercontent.com/dfbustosus/parqscope/main/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        fi
+
+    - name: Run parqscope gate
+      id: run
+      shell: bash
+      run: |
+        ARGS=(
+          run "${{ inputs.file }}"
+          --query "${{ inputs.query }}"
+          --engine "${{ inputs.engine }}"
+          --json parqscope-trace.json
+          --card parqscope-card.svg
+          --pr-comment parqscope-comment.md
+          --junit parqscope-junit.xml
+          --sarif parqscope-results.sarif
+        )
+        if [ -n "${{ inputs.slo }}" ]; then
+          ARGS+=(--slo "${{ inputs.slo }}")
+        fi
+        if [ -n "${{ inputs.baseline }}" ] && [ -f "${{ inputs.baseline }}" ]; then
+          ARGS+=(--baseline "${{ inputs.baseline }}")
+        fi
+        if [ -n "${{ inputs.max-bytes-regression }}" ]; then
+          ARGS+=(--max-bytes-regression "${{ inputs.max-bytes-regression }}")
+        fi
+        if [ -n "${{ inputs.max-requests-regression }}" ]; then
+          ARGS+=(--max-requests-regression "${{ inputs.max-requests-regression }}")
+        fi
+        parqscope "${ARGS[@]}"
+
+    - name: Post sticky PR comment
+      if: always() && inputs.post-comment == 'true' && github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        if [ -f parqscope-comment.md ]; then
+          gh pr comment "${{ github.event.pull_request.number }}" \
+            --body-file parqscope-comment.md \
+            --edit-last || gh pr comment "${{ github.event.pull_request.number }}" --body-file parqscope-comment.md
+        fi
