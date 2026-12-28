@@ -45,6 +45,8 @@ function makeTrace(opts: {
         min_value: c === 1 ? String(opts.touchedRgs.length <= 2 ? 20250101 + rg * 3 : 20250101) : undefined,
         max_value: c === 1 ? String(opts.touchedRgs.length <= 2 ? 20250103 + rg * 3 : 20250330) : undefined,
         null_count: 0,
+        boundary_order:
+          c === 0 || (c === 1 && opts.touchedRgs.length <= 2) ? 'ASCENDING' : 'UNORDERED',
       });
       regions.push({
         start,
@@ -134,6 +136,7 @@ function makeTrace(opts: {
     });
   }
 
+  const serialWaves = 2 + Math.ceil(dataReqs / 2);
   const prunedPct = Number((((numRgs - touchedSet.size) / numRgs) * 100).toFixed(1));
   const diagnostics =
     touchedSet.size >= 24
@@ -198,6 +201,8 @@ function makeTrace(opts: {
       overlap_pct: 0,
       dataset_coverage_pct: Number(((opts.downloaded / fileSize) * 100).toFixed(2)),
       http_request_count: opts.requests,
+      serial_waves: serialWaves,
+      coalescing_gap_bytes: 0,
       full_get_count: 0,
       aborted_request_count: 0,
       row_groups_touched: touchedSet.size,
@@ -213,7 +218,7 @@ function makeTrace(opts: {
         padding_bytes: 0,
         out_of_bounds_bytes: 0,
       },
-      projected_s3_rtt_ms: Math.ceil(opts.requests / 2) * 20,
+      projected_s3_rtt_ms: serialWaves * 20,
       files: [
         {
           file_name: opts.fileName,
@@ -231,6 +236,8 @@ function makeTrace(opts: {
           aborted_request_count: 0,
           unique_connections: 2,
           max_concurrency: 2,
+          serial_waves: serialWaves,
+          coalescing_gap_bytes: 0,
           row_groups_touched: touchedSet.size,
           total_row_groups: numRgs,
           row_group_pruning_pct: prunedPct,
