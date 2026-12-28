@@ -12,8 +12,11 @@ inputs:
     description: "SQL query string or path to a .sql file"
     required: true
   engine:
-    description: "Engine adapter (auto, duckdb, polars, datafusion, pyarrow, probe, custom)"
+    description: "Engine adapter(s) (auto, duckdb, polars, datafusion, pyarrow, clickhouse, probe, custom)"
     default: "auto"
+  repeat:
+    description: "Number of cold iterations per engine (reports median run)"
+    default: "1"
   slo:
     description: "Declarative SLO gate expression (e.g. max_overlap_pct=5,max_full_scans=0)"
     default: ""
@@ -26,18 +29,46 @@ inputs:
   max-requests-regression:
     description: "Max allowed HTTP request count regression percentage vs baseline"
     default: ""
+  fail-on-overlap:
+    description: "Fail with exit code 2 if any overlapping or duplicate byte ranges are downloaded"
+    default: "false"
   post-comment:
     description: "Post or update a sticky PR comment with the heatmap diff"
     default: "false"
   version:
-    description: "parqscope release version (or 'latest')"
+    description: "parqscope release version (e.g. v0.1.0 or 'latest')"
     default: "latest"
+
+outputs:
+  bytes-downloaded:
+    description: "Total HTTP bytes downloaded by the primary trace"
+    value: ${{ steps.metrics.outputs.bytes_downloaded }}
+  http-requests:
+    description: "Total HTTP requests issued by the primary trace"
+    value: ${{ steps.metrics.outputs.http_requests }}
+  serial-waves:
+    description: "Exact causal sequential HTTP round-trip waves"
+    value: ${{ steps.metrics.outputs.serial_waves }}
+  pruning-pct:
+    description: "Row-group pruning percentage"
+    value: ${{ steps.metrics.outputs.pruning_pct }}
+  overlap-pct:
+    description: "Overlapping/duplicate byte percentage"
+    value: ${{ steps.metrics.outputs.overlap_pct }}
+  trace-path:
+    description: "Path to the generated TraceReport JSON"
+    value: "parqscope-trace.json"
+  card-path:
+    description: "Path to the generated SVG comparison card"
+    value: "parqscope-card.svg"
 
 runs:
   using: "composite"
   steps:
     - name: Install parqscope
       shell: bash
+      env:
+        PARQSCOPE_VERSION: ${{ inputs.version }}
       run: |
         if ! command -v parqscope >/dev/null 2>&1; then
           curl -fsSL https://raw.githubusercontent.com/dfbustosus/parqscope/main/install.sh | sh
@@ -47,30 +78,62 @@ runs:
     - name: Run parqscope gate
       id: run
       shell: bash
+      env:
+        INPUT_FILE: ${{ inputs.file }}
+        INPUT_QUERY: ${{ inputs.query }}
+        INPUT_ENGINE: ${{ inputs.engine }}
+        INPUT_REPEAT: ${{ inputs.repeat }}
+        INPUT_SLO: ${{ inputs.slo }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_MAX_BYTES_REG: ${{ inputs.max-bytes-regression }}
+        INPUT_MAX_REQS_REG: ${{ inputs.max-requests-regression }}
+        INPUT_FAIL_ON_OVERLAP: ${{ inputs.fail-on-overlap }}
       run: |
         ARGS=(
-          run "${{ inputs.file }}"
-          --query "${{ inputs.query }}"
-          --engine "${{ inputs.engine }}"
+          run "$INPUT_FILE"
+          --query "$INPUT_QUERY"
+          --engine "$INPUT_ENGINE"
+          --repeat "${INPUT_REPEAT:-1}"
           --json parqscope-trace.json
           --card parqscope-card.svg
           --pr-comment parqscope-comment.md
           --junit parqscope-junit.xml
           --sarif parqscope-results.sarif
         )
-        if [ -n "${{ inputs.slo }}" ]; then
-          ARGS+=(--slo "${{ inputs.slo }}")
+        if [ -n "$INPUT_SLO" ]; then
+          ARGS+=(--slo "$INPUT_SLO")
         fi
-        if [ -n "${{ inputs.baseline }}" ] && [ -f "${{ inputs.baseline }}" ]; then
-          ARGS+=(--baseline "${{ inputs.baseline }}")
+        if [ -n "$INPUT_BASELINE" ] && [ -f "$INPUT_BASELINE" ]; then
+          ARGS+=(--baseline "$INPUT_BASELINE")
         fi
-        if [ -n "${{ inputs.max-bytes-regression }}" ]; then
-          ARGS+=(--max-bytes-regression "${{ inputs.max-bytes-regression }}")
+        if [ -n "$INPUT_MAX_BYTES_REG" ]; then
+          ARGS+=(--max-bytes-regression "$INPUT_MAX_BYTES_REG")
         fi
-        if [ -n "${{ inputs.max-requests-regression }}" ]; then
-          ARGS+=(--max-requests-regression "${{ inputs.max-requests-regression }}")
+        if [ -n "$INPUT_MAX_REQS_REG" ]; then
+          ARGS+=(--max-requests-regression "$INPUT_MAX_REQS_REG")
+        fi
+        if [ "$INPUT_FAIL_ON_OVERLAP" = "true" ]; then
+          ARGS+=(--fail-on-overlap)
         fi
         parqscope "${ARGS[@]}"
+
+    - name: Extract trace metrics
+      id: metrics
+      if: always() && hashFiles('parqscope-trace.json') != ''
+      shell: bash
+      run: |
+        python3 - <<'PY'
+        import json, os
+        data = json.load(open("parqscope-trace.json", encoding="utf-8"))
+        rep = data[0] if isinstance(data, list) else data
+        a = rep.get("analysis", {})
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+            out.write(f"bytes_downloaded={a.get('total_bytes_downloaded', 0)}\n")
+            out.write(f"http_requests={a.get('http_request_count', 0)}\n")
+            out.write(f"serial_waves={a.get('serial_waves', 0)}\n")
+            out.write(f"pruning_pct={a.get('row_group_pruning_pct', 0.0)}\n")
+            out.write(f"overlap_pct={a.get('overlap_pct', 0.0)}\n")
+        PY
 
     - name: Post sticky PR comment
       if: always() && inputs.post-comment == 'true' && github.event_name == 'pull_request'
