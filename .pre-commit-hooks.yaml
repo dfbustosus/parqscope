@@ -1,0 +1,6 @@
+- id: parqscope-gate
+  name: parqscope Parquet I/O regression check
+  description: Run parqscope SLO / baseline checks before commit or push
+  entry: parqscope
+  language: system
+  pass_filenames: false
