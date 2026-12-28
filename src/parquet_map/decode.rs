@@ -1,0 +1,669 @@
+//! Parquet metadata decoder that maps every byte offset `[0, file_size)` to a
+//! typed structural [`ByteRegion`].
+
+use std::fs::File;
+use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::path::Path;
+
+use bytes::Bytes;
+use parquet::file::metadata::{
+    ColumnChunkMetaData, PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader,
+};
+use parquet::file::page_index::column_index::ColumnIndexMetaData;
+use parquet::file::statistics::Statistics;
+use sha2::{Digest, Sha256};
+
+use crate::error::{Error, Result};
+use crate::parquet_map::regions::{
+    ByteRegion, ColumnChunkSummary, ColumnInfo, ParquetFileMap, RegionKind, RowGroupInfo,
+};
+
+const PARQUET_MAGIC: &[u8; 4] = b"PAR1";
+const MIN_PARQUET_FILE_SIZE: u64 = 12;
+
+/// Decodes the full structural byte-offset map of a Parquet file on disk.
+///
+/// Streams the SHA-256 digest in 64 KiB chunks and parses only footer + page
+/// index metadata without loading row data into memory.
+pub fn decode_parquet_file(path: &Path) -> Result<ParquetFileMap> {
+    if !path.is_file() {
+        return Err(Error::InvalidPath(path.to_path_buf()));
+    }
+
+    let file_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+
+    let mut file = File::open(path)?;
+    let file_size = file.metadata()?.len();
+    let footer_len = read_and_validate_magic_and_footer_len(&mut file, file_size)?;
+
+    file.seek(SeekFrom::Start(0))?;
+    let sha256 = sha256_reader(&mut file)?;
+
+    file.seek(SeekFrom::Start(0))?;
+    let metadata = ParquetMetaDataReader::new()
+        .with_page_index_policy(PageIndexPolicy::Optional)
+        .parse_and_finish(&file)?;
+
+    build_file_map(&file_name, file_size, sha256, footer_len, &metadata)
+}
+
+/// Decodes the full structural byte-offset map from an in-memory Parquet buffer.
+pub fn decode_parquet_bytes(file_name: &str, data: &[u8]) -> Result<ParquetFileMap> {
+    let file_size = data.len() as u64;
+    if file_size < MIN_PARQUET_FILE_SIZE {
+        return Err(Error::Parquet(parquet::errors::ParquetError::General(
+            format!("Parquet buffer too small ({file_size} bytes, minimum 12)"),
+        )));
+    }
+    if &data[0..4] != PARQUET_MAGIC || &data[data.len() - 4..] != PARQUET_MAGIC {
+        return Err(Error::Parquet(parquet::errors::ParquetError::General(
+            "invalid Parquet magic bytes (expected PAR1)".into(),
+        )));
+    }
+    let len_slice = &data[data.len() - 8..data.len() - 4];
+    let footer_len =
+        u32::from_le_bytes([len_slice[0], len_slice[1], len_slice[2], len_slice[3]]) as u64;
+    if footer_len + 8 > file_size.saturating_sub(4) {
+        return Err(Error::Parquet(parquet::errors::ParquetError::General(
+            format!("invalid Parquet footer length {footer_len} for file size {file_size}"),
+        )));
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    let sha256 = hex::encode(hasher.finalize());
+
+    let bytes = Bytes::copy_from_slice(data);
+    let metadata = ParquetMetaDataReader::new()
+        .with_page_index_policy(PageIndexPolicy::Optional)
+        .parse_and_finish(&bytes)?;
+
+    build_file_map(file_name, file_size, sha256, footer_len, &metadata)
+}
+
+fn read_and_validate_magic_and_footer_len(file: &mut File, file_size: u64) -> Result<u64> {
+    if file_size < MIN_PARQUET_FILE_SIZE {
+        return Err(Error::Parquet(parquet::errors::ParquetError::General(
+            format!("Parquet file too small ({file_size} bytes, minimum 12)"),
+        )));
+    }
+    let mut header = [0_u8; 4];
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(&mut header)?;
+    if &header != PARQUET_MAGIC {
+        return Err(Error::Parquet(parquet::errors::ParquetError::General(
+            "missing leading PAR1 magic bytes".into(),
+        )));
+    }
+    let mut tail = [0_u8; 8];
+    file.seek(SeekFrom::Start(file_size - 8))?;
+    file.read_exact(&mut tail)?;
+    if &tail[4..8] != PARQUET_MAGIC {
+        return Err(Error::Parquet(parquet::errors::ParquetError::General(
+            "missing trailing PAR1 magic bytes".into(),
+        )));
+    }
+    let footer_len = u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]) as u64;
+    if footer_len + 8 > file_size.saturating_sub(4) {
+        return Err(Error::Parquet(parquet::errors::ParquetError::General(
+            format!("invalid footer length {footer_len} for {file_size}-byte file"),
+        )));
+    }
+    Ok(footer_len)
+}
+
+fn sha256_reader(file: &mut File) -> Result<String> {
+    let mut reader = BufReader::new(file);
+    let mut hasher = Sha256::new();
+    let mut buf = [0_u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn build_file_map(
+    file_name: &str,
+    file_size: u64,
+    sha256: String,
+    footer_len: u64,
+    metadata: &ParquetMetaData,
+) -> Result<ParquetFileMap> {
+    let file_meta = metadata.file_metadata();
+    let schema = file_meta.schema_descr();
+    let num_columns = schema.num_columns();
+    let num_row_groups = metadata.num_row_groups();
+    let num_rows = u64::try_from(file_meta.num_rows()).unwrap_or(0);
+    let footer_offset = file_size.saturating_sub(8 + footer_len);
+
+    let mut columns: Vec<ColumnInfo> = (0..num_columns)
+        .map(|idx| {
+            let col = schema.column(idx);
+            ColumnInfo {
+                index: idx,
+                name: col.path().string(),
+                physical_type: format!("{:?}", col.physical_type()),
+                logical_type: col.logical_type_ref().map(|lt| format!("{lt:?}")),
+                total_compressed_bytes: 0,
+                total_uncompressed_bytes: 0,
+                has_bloom_filter: false,
+                has_page_index: false,
+            }
+        })
+        .collect();
+
+    let mut raw_regions: Vec<ByteRegion> = Vec::with_capacity(num_row_groups * num_columns * 2 + 4);
+    raw_regions.push(make_simple_region(0, 4, RegionKind::MagicHeader));
+
+    let mut row_groups = Vec::with_capacity(num_row_groups);
+    let mut chunks = Vec::with_capacity(num_row_groups * num_columns);
+    let mut file_has_page_index = false;
+    let mut file_has_bloom_filters = false;
+
+    for (rg_idx, rg) in metadata.row_groups().iter().enumerate() {
+        let rg_page_index = metadata.page_index_for_row_group(rg_idx);
+        let mut rg_start = u64::MAX;
+        let mut rg_end = 0_u64;
+        let mut rg_compressed = 0_u64;
+        let mut rg_uncompressed = 0_u64;
+
+        for (col_idx, chunk) in rg.columns().iter().enumerate() {
+            let col_name = columns
+                .get(col_idx)
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| format!("col_{col_idx}"));
+            let compression = format!("{:?}", chunk.compression());
+            let (chunk_start, chunk_len) = chunk.byte_range();
+            let chunk_end = chunk_start.saturating_add(chunk_len).min(file_size);
+            let compressed_bytes = u64::try_from(chunk.compressed_size()).unwrap_or(chunk_len);
+            let uncompressed_bytes = u64::try_from(chunk.uncompressed_size()).unwrap_or(0);
+            let num_values = u64::try_from(chunk.num_values()).unwrap_or(0);
+
+            rg_start = rg_start.min(chunk_start);
+            rg_end = rg_end.max(chunk_end);
+            rg_compressed = rg_compressed.saturating_add(compressed_bytes);
+            rg_uncompressed = rg_uncompressed.saturating_add(uncompressed_bytes);
+
+            let has_bloom = chunk
+                .bloom_filter_offset()
+                .zip(chunk.bloom_filter_length())
+                .is_some_and(|(o, l)| o >= 0 && l > 0);
+            let has_col_idx = chunk
+                .column_index_offset()
+                .zip(chunk.column_index_length())
+                .is_some_and(|(o, l)| o >= 0 && l > 0);
+            let has_off_idx = chunk
+                .offset_index_offset()
+                .zip(chunk.offset_index_length())
+                .is_some_and(|(o, l)| o >= 0 && l > 0);
+            let has_page_idx = has_col_idx || has_off_idx;
+
+            if has_bloom {
+                file_has_bloom_filters = true;
+            }
+            if has_page_idx {
+                file_has_page_index = true;
+            }
+            if let Some(col_info) = columns.get_mut(col_idx) {
+                col_info.total_compressed_bytes = col_info
+                    .total_compressed_bytes
+                    .saturating_add(compressed_bytes);
+                col_info.total_uncompressed_bytes = col_info
+                    .total_uncompressed_bytes
+                    .saturating_add(uncompressed_bytes);
+                col_info.has_bloom_filter |= has_bloom;
+                col_info.has_page_index |= has_page_idx;
+            }
+
+            let (min_value, max_value, null_count) = extract_chunk_stats(chunk);
+            let data_page_offset = u64::try_from(chunk.data_page_offset()).unwrap_or(chunk_start);
+            let dict_offset = chunk
+                .dictionary_page_offset()
+                .and_then(|v| u64::try_from(v).ok())
+                .filter(|&d| d < data_page_offset);
+
+            if let Some(dict_start) = dict_offset {
+                let dict_end = data_page_offset.min(chunk_end);
+                if dict_end > dict_start {
+                    raw_regions.push(ByteRegion {
+                        start: dict_start,
+                        end: dict_end,
+                        kind: RegionKind::DictionaryPage,
+                        row_group: Some(rg_idx),
+                        column_index: Some(col_idx),
+                        column_name: Some(col_name.clone()),
+                        page_index: None,
+                        compression: Some(compression.clone()),
+                        uncompressed_bytes: None,
+                        row_count: None,
+                        min_value: None,
+                        max_value: None,
+                        null_count: None,
+                    });
+                }
+            }
+
+            let rg_rows = u64::try_from(rg.num_rows()).unwrap_or(0);
+            let page_count = emit_data_page_regions(
+                &mut raw_regions,
+                rg_idx,
+                col_idx,
+                &col_name,
+                &compression,
+                data_page_offset.min(chunk_end),
+                chunk_end,
+                file_size,
+                rg_rows,
+                uncompressed_bytes,
+                rg_page_index.offset_index(col_idx),
+                rg_page_index.column_index(col_idx),
+                (&min_value, &max_value, null_count),
+            );
+
+            if let (Some(off), Some(len)) =
+                (chunk.bloom_filter_offset(), chunk.bloom_filter_length())
+            {
+                push_aux_region(
+                    &mut raw_regions,
+                    off,
+                    i64::from(len),
+                    file_size,
+                    RegionKind::BloomFilter,
+                    rg_idx,
+                    col_idx,
+                    &col_name,
+                );
+            }
+            if let (Some(off), Some(len)) =
+                (chunk.column_index_offset(), chunk.column_index_length())
+            {
+                push_aux_region(
+                    &mut raw_regions,
+                    off,
+                    i64::from(len),
+                    file_size,
+                    RegionKind::ColumnIndex,
+                    rg_idx,
+                    col_idx,
+                    &col_name,
+                );
+            }
+            if let (Some(off), Some(len)) =
+                (chunk.offset_index_offset(), chunk.offset_index_length())
+            {
+                push_aux_region(
+                    &mut raw_regions,
+                    off,
+                    i64::from(len),
+                    file_size,
+                    RegionKind::OffsetIndex,
+                    rg_idx,
+                    col_idx,
+                    &col_name,
+                );
+            }
+
+            chunks.push(ColumnChunkSummary {
+                row_group: rg_idx,
+                column_index: col_idx,
+                column_name: col_name,
+                start_offset: chunk_start,
+                end_offset: chunk_end,
+                compressed_bytes,
+                uncompressed_bytes,
+                compression,
+                num_values,
+                has_dictionary: dict_offset.is_some(),
+                has_bloom_filter: has_bloom,
+                has_page_index: has_page_idx,
+                page_count,
+                min_value,
+                max_value,
+                null_count,
+            });
+        }
+
+        row_groups.push(RowGroupInfo {
+            index: rg_idx,
+            num_rows: u64::try_from(rg.num_rows()).unwrap_or(0),
+            total_compressed_bytes: rg_compressed,
+            total_uncompressed_bytes: rg_uncompressed,
+            start_offset: if rg_start == u64::MAX { 0 } else { rg_start },
+            end_offset: rg_end,
+        });
+    }
+
+    if footer_len > 0 {
+        raw_regions.push(make_simple_region(
+            footer_offset,
+            file_size.saturating_sub(8),
+            RegionKind::FooterMetadata,
+        ));
+    }
+    raw_regions.push(make_simple_region(
+        file_size.saturating_sub(8),
+        file_size,
+        RegionKind::FooterLengthAndMagic,
+    ));
+
+    let regions = normalize_partition(raw_regions, file_size);
+
+    Ok(ParquetFileMap {
+        file_name: file_name.to_string(),
+        file_size,
+        sha256,
+        num_rows,
+        num_row_groups,
+        num_columns,
+        created_by: file_meta.created_by().map(ToOwned::to_owned),
+        format_version: file_meta.version(),
+        footer_offset,
+        footer_len,
+        has_page_index: file_has_page_index,
+        has_bloom_filters: file_has_bloom_filters,
+        columns,
+        row_groups,
+        chunks,
+        regions,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_data_page_regions(
+    out: &mut Vec<ByteRegion>,
+    rg_idx: usize,
+    col_idx: usize,
+    col_name: &str,
+    compression: &str,
+    data_start: u64,
+    chunk_end: u64,
+    file_size: u64,
+    rg_rows: u64,
+    uncompressed_bytes: u64,
+    offset_idx: Option<&parquet::file::page_index::offset_index::OffsetIndexMetaData>,
+    col_idx_meta: Option<&ColumnIndexMetaData>,
+    chunk_stats: (&Option<String>, &Option<String>, Option<u64>),
+) -> usize {
+    if let Some(oi) = offset_idx {
+        let locations = oi.page_locations();
+        if !locations.is_empty() {
+            for (p_idx, loc) in locations.iter().enumerate() {
+                let start = u64::try_from(loc.offset)
+                    .unwrap_or(data_start)
+                    .min(file_size);
+                let size = u64::try_from(loc.compressed_page_size).unwrap_or(0);
+                let end = start.saturating_add(size).min(file_size);
+                if end <= start {
+                    continue;
+                }
+                let next_first_row = locations
+                    .get(p_idx + 1)
+                    .and_then(|n| u64::try_from(n.first_row_index).ok())
+                    .unwrap_or(rg_rows);
+                let this_first_row = u64::try_from(loc.first_row_index).unwrap_or(0);
+                let page_rows = next_first_row.saturating_sub(this_first_row);
+                let (p_min, p_max, p_nulls) = extract_page_stats(col_idx_meta, p_idx);
+
+                out.push(ByteRegion {
+                    start,
+                    end,
+                    kind: RegionKind::DataPage,
+                    row_group: Some(rg_idx),
+                    column_index: Some(col_idx),
+                    column_name: Some(col_name.to_string()),
+                    page_index: Some(p_idx),
+                    compression: Some(compression.to_string()),
+                    uncompressed_bytes: None,
+                    row_count: Some(page_rows),
+                    min_value: p_min,
+                    max_value: p_max,
+                    null_count: p_nulls,
+                });
+            }
+            return locations.len();
+        }
+    }
+
+    if chunk_end > data_start {
+        out.push(ByteRegion {
+            start: data_start,
+            end: chunk_end,
+            kind: RegionKind::DataPage,
+            row_group: Some(rg_idx),
+            column_index: Some(col_idx),
+            column_name: Some(col_name.to_string()),
+            page_index: None,
+            compression: Some(compression.to_string()),
+            uncompressed_bytes: Some(uncompressed_bytes),
+            row_count: Some(rg_rows),
+            min_value: chunk_stats.0.clone(),
+            max_value: chunk_stats.1.clone(),
+            null_count: chunk_stats.2,
+        });
+    }
+    1
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_aux_region(
+    out: &mut Vec<ByteRegion>,
+    offset: i64,
+    length: i64,
+    file_size: u64,
+    kind: RegionKind,
+    rg_idx: usize,
+    col_idx: usize,
+    col_name: &str,
+) {
+    let Ok(start) = u64::try_from(offset) else {
+        return;
+    };
+    let Ok(len) = u64::try_from(length) else {
+        return;
+    };
+    if len == 0 || start >= file_size {
+        return;
+    }
+    let end = start.saturating_add(len).min(file_size);
+    if end <= start {
+        return;
+    }
+    out.push(ByteRegion {
+        start,
+        end,
+        kind,
+        row_group: Some(rg_idx),
+        column_index: Some(col_idx),
+        column_name: Some(col_name.to_string()),
+        page_index: None,
+        compression: None,
+        uncompressed_bytes: None,
+        row_count: None,
+        min_value: None,
+        max_value: None,
+        null_count: None,
+    });
+}
+
+fn make_simple_region(start: u64, end: u64, kind: RegionKind) -> ByteRegion {
+    ByteRegion {
+        start,
+        end,
+        kind,
+        row_group: None,
+        column_index: None,
+        column_name: None,
+        page_index: None,
+        compression: None,
+        uncompressed_bytes: None,
+        row_count: None,
+        min_value: None,
+        max_value: None,
+        null_count: None,
+    }
+}
+
+/// Sorts raw regions, trims any overlapping malformed ranges defensively, and
+/// inserts [`RegionKind::UnmappedPadding`] so the output forms an exact
+/// contiguous partition of `[0, file_size)`.
+fn normalize_partition(mut raw: Vec<ByteRegion>, file_size: u64) -> Vec<ByteRegion> {
+    raw.retain(|r| r.start < file_size && r.end > r.start);
+    for r in &mut raw {
+        r.end = r.end.min(file_size);
+    }
+    raw.sort_by_key(|r| (r.start, r.end));
+
+    let mut out = Vec::with_capacity(raw.len() + 8);
+    let mut cursor = 0_u64;
+
+    for mut region in raw {
+        if region.end <= cursor {
+            continue;
+        }
+        if region.start > cursor {
+            out.push(make_simple_region(
+                cursor,
+                region.start,
+                RegionKind::UnmappedPadding,
+            ));
+        } else if region.start < cursor {
+            region.start = cursor;
+        }
+        if region.end > region.start {
+            cursor = region.end;
+            out.push(region);
+        }
+    }
+
+    if cursor < file_size {
+        out.push(make_simple_region(
+            cursor,
+            file_size,
+            RegionKind::UnmappedPadding,
+        ));
+    }
+
+    out
+}
+
+fn extract_chunk_stats(
+    chunk: &ColumnChunkMetaData,
+) -> (Option<String>, Option<String>, Option<u64>) {
+    let Some(stats) = chunk.statistics() else {
+        return (None, None, None);
+    };
+    let null_count = stats.null_count_opt();
+    let (min_val, max_val) = match stats {
+        Statistics::Boolean(s) => (
+            s.min_opt().map(|v| v.to_string()),
+            s.max_opt().map(|v| v.to_string()),
+        ),
+        Statistics::Int32(s) => (
+            s.min_opt().map(|v| v.to_string()),
+            s.max_opt().map(|v| v.to_string()),
+        ),
+        Statistics::Int64(s) => (
+            s.min_opt().map(|v| v.to_string()),
+            s.max_opt().map(|v| v.to_string()),
+        ),
+        Statistics::Int96(s) => (
+            s.min_opt().map(|v| format!("{v}")),
+            s.max_opt().map(|v| format!("{v}")),
+        ),
+        Statistics::Float(s) => (
+            s.min_opt().map(|v| format!("{v:.4}")),
+            s.max_opt().map(|v| format!("{v:.4}")),
+        ),
+        Statistics::Double(s) => (
+            s.min_opt().map(|v| format!("{v:.4}")),
+            s.max_opt().map(|v| format!("{v:.4}")),
+        ),
+        Statistics::ByteArray(s) => (
+            s.min_opt().map(|v| format_bytes_preview(v.data())),
+            s.max_opt().map(|v| format_bytes_preview(v.data())),
+        ),
+        Statistics::FixedLenByteArray(s) => (
+            s.min_opt().map(|v| format_bytes_preview(v.data())),
+            s.max_opt().map(|v| format_bytes_preview(v.data())),
+        ),
+    };
+    (min_val, max_val, null_count)
+}
+
+fn extract_page_stats(
+    col_idx: Option<&ColumnIndexMetaData>,
+    page_idx: usize,
+) -> (Option<String>, Option<String>, Option<u64>) {
+    let Some(ci) = col_idx else {
+        return (None, None, None);
+    };
+    match ci {
+        ColumnIndexMetaData::BOOLEAN(idx) => (
+            idx.min_value(page_idx).map(|v| v.to_string()),
+            idx.max_value(page_idx).map(|v| v.to_string()),
+            idx.null_count(page_idx).and_then(|v| u64::try_from(v).ok()),
+        ),
+        ColumnIndexMetaData::INT32(idx) => (
+            idx.min_value(page_idx).map(|v| v.to_string()),
+            idx.max_value(page_idx).map(|v| v.to_string()),
+            idx.null_count(page_idx).and_then(|v| u64::try_from(v).ok()),
+        ),
+        ColumnIndexMetaData::INT64(idx) => (
+            idx.min_value(page_idx).map(|v| v.to_string()),
+            idx.max_value(page_idx).map(|v| v.to_string()),
+            idx.null_count(page_idx).and_then(|v| u64::try_from(v).ok()),
+        ),
+        ColumnIndexMetaData::INT96(idx) => (
+            idx.min_value(page_idx).map(|v| format!("{v}")),
+            idx.max_value(page_idx).map(|v| format!("{v}")),
+            idx.null_count(page_idx).and_then(|v| u64::try_from(v).ok()),
+        ),
+        ColumnIndexMetaData::FLOAT(idx) => (
+            idx.min_value(page_idx).map(|v| format!("{v:.4}")),
+            idx.max_value(page_idx).map(|v| format!("{v:.4}")),
+            idx.null_count(page_idx).and_then(|v| u64::try_from(v).ok()),
+        ),
+        ColumnIndexMetaData::DOUBLE(idx) => (
+            idx.min_value(page_idx).map(|v| format!("{v:.4}")),
+            idx.max_value(page_idx).map(|v| format!("{v:.4}")),
+            idx.null_count(page_idx).and_then(|v| u64::try_from(v).ok()),
+        ),
+        ColumnIndexMetaData::BYTE_ARRAY(idx) => (
+            idx.min_value(page_idx).map(format_bytes_preview),
+            idx.max_value(page_idx).map(format_bytes_preview),
+            idx.null_count(page_idx).and_then(|v| u64::try_from(v).ok()),
+        ),
+        ColumnIndexMetaData::FIXED_LEN_BYTE_ARRAY(idx) => (
+            idx.min_value(page_idx).map(format_bytes_preview),
+            idx.max_value(page_idx).map(format_bytes_preview),
+            idx.null_count(page_idx).and_then(|v| u64::try_from(v).ok()),
+        ),
+    }
+}
+
+fn format_bytes_preview(bytes: &[u8]) -> String {
+    const MAX_CHARS: usize = 32;
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        if s.chars().all(|c| !c.is_control()) {
+            let truncated: String = s.chars().take(MAX_CHARS).collect();
+            return if s.chars().count() > MAX_CHARS {
+                format!("{truncated}...")
+            } else {
+                truncated
+            };
+        }
+    }
+    let hex_str = hex::encode(&bytes[..bytes.len().min(16)]);
+    if bytes.len() > 16 {
+        format!("0x{hex_str}...")
+    } else {
+        format!("0x{hex_str}")
+    }
+}
