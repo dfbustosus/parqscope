@@ -2,14 +2,23 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import platform
 import shutil
+import stat
 import subprocess
+import tarfile
 import tempfile
+import urllib.request
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional, Union
+
+__version__ = "0.1.0"
+_REPO = "dfbustosus/parqscope"
 
 
 class ParqscopeError(RuntimeError):
@@ -47,8 +56,87 @@ class TraceResult:
         return float(self.raw["analysis"]["row_group_pruning_pct"])
 
 
+def _detect_target() -> tuple[str, str]:
+    sys_name = platform.system().lower()
+    arch = platform.machine().lower()
+    if sys_name == "darwin":
+        if arch in ("arm64", "aarch64"):
+            return "aarch64-apple-darwin", "tar.gz"
+        if arch in ("x86_64", "amd64"):
+            return "x86_64-apple-darwin", "tar.gz"
+    elif sys_name == "linux":
+        if arch in ("x86_64", "amd64"):
+            return "x86_64-unknown-linux-musl", "tar.gz"
+        if arch in ("aarch64", "arm64"):
+            return "aarch64-unknown-linux-musl", "tar.gz"
+    elif sys_name == "windows":
+        if arch in ("x86_64", "amd64"):
+            return "x86_64-pc-windows-msvc", "zip"
+    raise ParqscopeError(f"Unsupported platform for automatic parqscope download: {sys_name}/{arch}")
+
+
+def _cache_dir() -> Path:
+    base = os.environ.get("XDG_CACHE_HOME")
+    if base:
+        return Path(base) / "parqscope" / f"v{__version__}"
+    return Path.home() / ".cache" / "parqscope" / f"v{__version__}"
+
+
+def _download_verified_binary() -> str:
+    target, ext = _detect_target()
+    bin_name = "parqscope.exe" if ext == "zip" else "parqscope"
+    dest_dir = _cache_dir()
+    dest_bin = dest_dir / bin_name
+    if dest_bin.is_file():
+        return str(dest_bin)
+
+    tag = f"v{__version__}"
+    archive_name = f"parqscope-{tag}-{target}.{ext}"
+    base_url = f"https://github.com/{_REPO}/releases/download/{tag}"
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="parqscope-dl-") as tmpdir:
+        tmp = Path(tmpdir)
+        sums_path = tmp / "SHA256SUMS"
+        archive_path = tmp / archive_name
+        urllib.request.urlretrieve(f"{base_url}/SHA256SUMS", sums_path)
+        urllib.request.urlretrieve(f"{base_url}/{archive_name}", archive_path)
+
+        expected = None
+        for line in sums_path.read_text(encoding="utf-8").splitlines():
+            parts = line.strip().split()
+            if len(parts) == 2 and parts[1].lstrip("*") == archive_name:
+                expected = parts[0].lower()
+                break
+        if not expected:
+            raise ParqscopeError(f"SHA256SUMS missing entry for {archive_name}")
+
+        actual = hashlib.sha256(archive_path.read_bytes()).hexdigest().lower()
+        if actual != expected:
+            raise ParqscopeError(
+                f"SHA-256 mismatch for {archive_name}: expected {expected}, got {actual}"
+            )
+
+        if ext == "zip":
+            with zipfile.ZipFile(archive_path) as zf:
+                zf.extract(bin_name, tmp)
+        else:
+            with tarfile.open(archive_path, "r:gz") as tf:
+                if hasattr(tarfile, "data_filter"):
+                    tf.extract(bin_name, tmp, filter="data")
+                else:
+                    tf.extract(bin_name, tmp)
+
+        extracted = tmp / bin_name
+        shutil.copy2(extracted, dest_bin)
+        if ext != "zip":
+            dest_bin.chmod(dest_bin.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    return str(dest_bin)
+
+
 def find_binary() -> str:
-    """Locates the bundled or PATH-installed `parqscope` binary."""
+    """Locates the bundled, PATH-installed, or auto-downloaded `parqscope` binary."""
     env_bin = os.environ.get("PARQSCOPE_BIN")
     if env_bin and Path(env_bin).is_file():
         return env_bin
@@ -59,10 +147,14 @@ def find_binary() -> str:
     on_path = shutil.which("parqscope")
     if on_path:
         return on_path
-    raise ParqscopeError(
-        "parqscope binary not found. Install via `brew install dfbustosus/tap/parqscope`, "
-        "`cargo install parqscope`, or set PARQSCOPE_BIN."
-    )
+    try:
+        return _download_verified_binary()
+    except Exception as exc:
+        raise ParqscopeError(
+            f"parqscope binary not found and automatic download failed ({exc}). "
+            "Install via `brew install dfbustosus/tap/parqscope`, "
+            "`cargo install parqscope`, or set PARQSCOPE_BIN."
+        ) from exc
 
 
 def inspect(path: Union[str, Path]) -> Dict[str, Any]:
