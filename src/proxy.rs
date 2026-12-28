@@ -1,14 +1,21 @@
 //! Live HTTPS and S3-compatible reverse proxy (`parqscope proxy`) for tracing
 //! remote Parquet files (S3, R2, GCS, public HTTPS URLs) without query rewrites.
+//!
+//! Streams upstream response bodies directly in constant O(1) memory using
+//! `reqwest`'s byte stream + [`InFlightTracker`], preserving exact upstream TTFB
+//! and mid-stream client abort accounting.
 
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Instant;
 
 use bytes::Bytes;
+use futures_util::{Stream, StreamExt};
 use http::{header, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
-use http_body_util::Full;
-use hyper::body::Incoming;
+use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::body::{Frame, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
@@ -16,10 +23,10 @@ use tokio::net::TcpListener;
 use tokio::sync::{broadcast, oneshot};
 
 use crate::error::{Error, Result};
-use crate::server::recorder::TraceRecorder;
+use crate::server::recorder::{InFlightTracker, TraceRecorder};
 use crate::trace::events::{ByteRange, HttpRequestEvent};
 
-type ProxyBody = Full<Bytes>;
+type ProxyBody = http_body_util::combinators::UnsyncBoxBody<Bytes, std::io::Error>;
 
 struct ProxyState {
     upstream_base: String,
@@ -172,12 +179,19 @@ async fn forward_request(
     };
     let mut up_builder = state.client.request(reqwest_method, &target_url);
 
-    // Forward safe range, caching, and S3 SigV4 auth headers transparently.
+    // Forward safe range, caching, and S3/GCS auth headers transparently.
     for (name, val) in req.headers() {
         let lower = name.as_str().to_ascii_lowercase();
         if matches!(
             lower.as_str(),
-            "range" | "authorization" | "if-none-match" | "if-match" | "user-agent" | "accept"
+            "range"
+                | "authorization"
+                | "if-none-match"
+                | "if-match"
+                | "if-modified-since"
+                | "if-unmodified-since"
+                | "user-agent"
+                | "accept"
         ) || lower.starts_with("x-amz-")
             || lower.starts_with("x-goog-")
         {
@@ -202,6 +216,7 @@ async fn forward_request(
         .get(header::CONTENT_RANGE)
         .and_then(|v| v.to_str().ok())
         .map(ToOwned::to_owned);
+    let content_length = up_resp.content_length();
 
     let mut resp_builder = Response::builder().status(status);
     for (k, v) in up_resp.headers() {
@@ -211,10 +226,13 @@ async fn forward_request(
             "content-type"
                 | "content-length"
                 | "content-range"
+                | "content-encoding"
                 | "accept-ranges"
                 | "etag"
                 | "last-modified"
-        ) {
+                | "cache-control"
+        ) || lower.starts_with("x-amz-")
+        {
             if let (Ok(hk), Ok(hv)) = (
                 HeaderName::from_bytes(k.as_str().as_bytes()),
                 HeaderValue::from_bytes(v.as_bytes()),
@@ -224,49 +242,103 @@ async fn forward_request(
         }
     }
 
-    let body_bytes = match up_resp.bytes().await {
-        Ok(b) => b,
-        Err(e) => {
-            return Ok(simple_err(
-                StatusCode::BAD_GATEWAY,
-                &format!("upstream body read failed: {e}"),
-            ));
-        }
-    };
+    if method == Method::HEAD {
+        let duration_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        state.recorder.record(HttpRequestEvent {
+            seq,
+            connection_id,
+            method: method_str,
+            path: logical_path,
+            status,
+            range_header,
+            ranges: Vec::new(),
+            requested_bytes: 0,
+            delivered_bytes: 0,
+            aborted: false,
+            t_start_us,
+            ttfb_us,
+            duration_us,
+            user_agent,
+        });
+        return Ok(resp_builder.body(empty_body()).unwrap_or_else(|_| {
+            simple_err(StatusCode::INTERNAL_SERVER_ERROR, "response build error")
+        }));
+    }
 
-    let delivered_bytes = if method == Method::HEAD {
-        0
-    } else {
-        body_bytes.len() as u64
-    };
-    let ranges = resolve_proxied_ranges(content_range.as_deref(), delivered_bytes, status);
-    let duration_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-
-    state.recorder.record(HttpRequestEvent {
+    let expected_bytes = content_length.unwrap_or(0);
+    let ranges = resolve_proxied_ranges(content_range.as_deref(), expected_bytes, status);
+    let tracker = InFlightTracker::start(
+        state.recorder.clone(),
         seq,
         connection_id,
-        method: method_str,
-        path: logical_path,
+        method_str,
+        logical_path,
         status,
         range_header,
         ranges,
-        requested_bytes: delivered_bytes,
-        delivered_bytes,
-        aborted: false,
+        expected_bytes,
         t_start_us,
-        ttfb_us,
-        duration_us,
+        started,
         user_agent,
-    });
+    );
+
+    let upstream_stream = up_resp.bytes_stream();
+    let body = stream_upstream_body(upstream_stream, tracker);
 
     Ok(resp_builder
-        .body(Full::new(body_bytes))
+        .body(body)
         .unwrap_or_else(|_| simple_err(StatusCode::INTERNAL_SERVER_ERROR, "response build error")))
+}
+
+fn stream_upstream_body<S>(upstream: S, tracker: InFlightTracker) -> ProxyBody
+where
+    S: Stream<Item = std::result::Result<Bytes, reqwest::Error>> + Send + 'static,
+{
+    let stream = futures_util::stream::unfold(
+        (Box::pin(upstream), Some(tracker)),
+        |(mut upstream, mut tracker)| async move {
+            match upstream.next().await {
+                Some(Ok(chunk)) => {
+                    if let Some(t) = tracker.as_mut() {
+                        t.add_delivered(chunk.len() as u64);
+                    }
+                    Some((Ok(chunk), (upstream, tracker)))
+                }
+                Some(Err(e)) => {
+                    // Upstream error: tracker drops and records exact delivered_bytes + aborted=true.
+                    let io_err = std::io::Error::other(e.to_string());
+                    Some((Err(io_err), (upstream, tracker)))
+                }
+                None => {
+                    if let Some(mut t) = tracker.take() {
+                        t.finish();
+                    }
+                    None
+                }
+            }
+        },
+    );
+    StreamBody::new(ProxyFrameStream(Box::pin(stream))).boxed_unsync()
+}
+
+struct ProxyFrameStream(Pin<Box<dyn Stream<Item = std::io::Result<Bytes>> + Send>>);
+
+impl Stream for ProxyFrameStream {
+    type Item = std::io::Result<Frame<Bytes>>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.0.as_mut().poll_next(cx) {
+            Poll::Ready(Some(Ok(bytes))) => Poll::Ready(Some(Ok(Frame::data(bytes)))),
+            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
 }
 
 fn resolve_proxied_ranges(
     content_range: Option<&str>,
-    delivered_bytes: u64,
+    expected_bytes: u64,
     status: u16,
 ) -> Vec<ByteRange> {
     if let Some(cr) = content_range {
@@ -283,17 +355,27 @@ fn resolve_proxied_ranges(
             }
         }
     }
-    if status == 200 && delivered_bytes > 0 {
-        return vec![ByteRange::new(0, delivered_bytes)];
+    if status == 200 && expected_bytes > 0 {
+        return vec![ByteRange::new(0, expected_bytes)];
     }
     Vec::new()
+}
+
+fn empty_body() -> ProxyBody {
+    Full::new(Bytes::new())
+        .map_err(|never| match never {})
+        .boxed_unsync()
 }
 
 fn simple_err(status: StatusCode, msg: &str) -> Response<ProxyBody> {
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-        .body(Full::new(Bytes::from(msg.to_string())))
+        .body(
+            Full::new(Bytes::from(msg.to_string()))
+                .map_err(|never| match never {})
+                .boxed_unsync(),
+        )
         .expect("static proxy error response must build")
 }
 
@@ -305,7 +387,7 @@ mod tests {
     use crate::trace::NetworkProfile;
 
     #[tokio::test]
-    async fn reverse_proxy_forwards_head_and_range_requests() {
+    async fn reverse_proxy_streams_head_and_range_requests() {
         let dir = tempfile::tempdir().unwrap();
         let pq = dir.path().join("remote.parquet");
         generate_parquet(
@@ -343,5 +425,6 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert_eq!(events[1].delivered_bytes, 4);
         assert_eq!(events[1].ranges, vec![ByteRange::new(0, 4)]);
+        assert!(!events[1].aborted);
     }
 }
