@@ -15,7 +15,7 @@ import urllib.request
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
 __version__ = "0.1.0"
 _REPO = "dfbustosus/parqscope"
@@ -52,8 +52,33 @@ class TraceResult:
         return int(self.raw["analysis"]["http_request_count"])
 
     @property
+    def serial_waves(self) -> int:
+        return int(self.raw["analysis"].get("serial_waves", 0))
+
+    @property
+    def projected_s3_rtt_ms(self) -> int:
+        return int(self.raw["analysis"].get("projected_s3_rtt_ms", 0))
+
+    @property
+    def coalescing_gap_bytes(self) -> int:
+        return int(self.raw["analysis"].get("coalescing_gap_bytes", 0))
+
+    @property
     def row_group_pruning_pct(self) -> float:
         return float(self.raw["analysis"]["row_group_pruning_pct"])
+
+    @property
+    def diagnostics(self) -> List[Dict[str, Any]]:
+        return list(self.raw["analysis"].get("diagnostics", []))
+
+    @property
+    def wall_time_ms(self) -> int:
+        return int(self.raw.get("engine", {}).get("wall_time_ms", 0))
+
+    @property
+    def result_sha256(self) -> Optional[str]:
+        val = self.raw.get("engine", {}).get("result_sha256")
+        return str(val) if val is not None else None
 
 
 def _detect_target() -> tuple[str, str]:
@@ -157,6 +182,20 @@ def find_binary() -> str:
         ) from exc
 
 
+def doctor() -> Dict[str, Any]:
+    """Discovers locally installed query engines and versions."""
+    binary = find_binary()
+    proc = subprocess.run(
+        [binary, "doctor", "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise ParqscopeError(proc.stderr.strip() or f"parqscope doctor exited {proc.returncode}")
+    return json.loads(proc.stdout)
+
+
 def inspect(path: Union[str, Path]) -> Dict[str, Any]:
     """Decodes the structural Parquet byte-offset map of `path`."""
     binary = find_binary()
@@ -179,6 +218,8 @@ def trace(
     net_profile: str = "local",
     label: Optional[str] = None,
     slo: Optional[str] = None,
+    fail_on_overlap: bool = False,
+    repeat: int = 1,
     verify_results: bool = True,
 ) -> TraceResult:
     """Runs a traced SQL query over HTTP Range requests and returns a :class:`TraceResult`."""
@@ -195,6 +236,8 @@ def trace(
             engine,
             "--net-profile",
             net_profile,
+            "--repeat",
+            str(max(1, int(repeat))),
             "--json",
             str(out_json),
         ]
@@ -202,10 +245,63 @@ def trace(
             cmd.extend(["--label", label])
         if slo:
             cmd.extend(["--slo", slo])
+        if fail_on_overlap:
+            cmd.append("--fail-on-overlap")
         if verify_results:
             cmd.append("--verify-results")
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             raise ParqscopeError(proc.stderr.strip() or f"parqscope run exited {proc.returncode}")
         data = json.loads(out_json.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            data = data[0]
         return TraceResult(raw=data)
+
+
+def compare(
+    baseline: Union[str, Path, TraceResult],
+    candidate: Union[str, Path, TraceResult],
+    *,
+    slo: Optional[str] = None,
+    max_bytes_regression: Optional[float] = None,
+    max_requests_regression: Optional[float] = None,
+    fail_on_overlap: bool = False,
+) -> Dict[str, Any]:
+    """Compares two traces (paths or :class:`TraceResult` objects) and evaluates optional gates."""
+    binary = find_binary()
+    with tempfile.TemporaryDirectory(prefix="parqscope-cmp-") as tmpdir:
+        tmp = Path(tmpdir)
+        if isinstance(baseline, TraceResult):
+            base_path = tmp / "baseline.json"
+            base_path.write_text(json.dumps(baseline.raw), encoding="utf-8")
+        else:
+            base_path = Path(baseline)
+        if isinstance(candidate, TraceResult):
+            cand_path = tmp / "candidate.json"
+            cand_path.write_text(json.dumps(candidate.raw), encoding="utf-8")
+        else:
+            cand_path = Path(candidate)
+
+        sarif_path = tmp / "compare.sarif"
+        cmd = [binary, "compare", str(base_path), str(cand_path), "--sarif", str(sarif_path)]
+        if slo:
+            cmd.extend(["--slo", slo])
+        if max_bytes_regression is not None:
+            cmd.extend(["--max-bytes-regression", str(max_bytes_regression)])
+        if max_requests_regression is not None:
+            cmd.extend(["--max-requests-regression", str(max_requests_regression)])
+        if fail_on_overlap:
+            cmd.append("--fail-on-overlap")
+
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode not in (0, 2):
+            raise ParqscopeError(
+                proc.stderr.strip() or f"parqscope compare exited {proc.returncode}"
+            )
+        sarif = json.loads(sarif_path.read_text(encoding="utf-8")) if sarif_path.is_file() else {}
+        return {
+            "passed": proc.returncode == 0,
+            "exit_code": proc.returncode,
+            "summary": proc.stdout,
+            "sarif": sarif,
+        }
