@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>parqscope — See exactly what your SQL query downloaded</title>
+  <style>
+    :root { color-scheme: dark; --bg:#070d1a; --surface:#0f172a; --border:#1e2d4a; --text:#f1f5f9; --muted:#94a3b8; --accent:#38bdf8; --good:#34d399; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; line-height: 1.6; }
+    .wrap { max-width: 980px; margin: 0 auto; padding: 48px 24px 72px; }
+    .hero { text-align: center; margin-bottom: 44px; }
+    .hero h1 { font-size: 46px; margin: 0 0 12px; letter-spacing: -0.03em; color: var(--accent); }
+    .hero p { font-size: 18px; color: var(--muted); max-width: 680px; margin: 0 auto 24px; }
+    .cta { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; }
+    .btn { display: inline-block; padding: 11px 20px; border-radius: 10px; text-decoration: none; font-weight: 700; font-size: 14px; border: 1px solid var(--border); color: var(--text); background: var(--surface); }
+    .btn-primary { background: #0284c7; border-color: var(--accent); color: #fff; }
+    .panel { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 22px; margin-bottom: 24px; }
+    pre { margin: 0; overflow-x: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; color: #7dd3fc; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
+    h2 { font-size: 20px; margin: 0 0 12px; }
+    h3 { font-size: 15px; margin: 0 0 6px; color: var(--accent); }
+    .muted { color: var(--muted); font-size: 14px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <section class="hero">
+      <h1>parqscope</h1>
+      <p>Visualize, compare, and CI-gate what DuckDB, Polars, DataFusion, and PyArrow actually download from Parquet files over HTTP.</p>
+      <div class="cta">
+        <a class="btn btn-primary" href="./studio/">Launch Live Playground (No Install)</a>
+        <a class="btn" href="./leaderboard/">Open Engine I/O Leaderboard</a>
+        <a class="btn" href="https://github.com/dfbustosus/parqscope">GitHub Repository</a>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>The 28x - 32x Parquet Layout Effect (1,048,576 Rows)</h2>
+      <pre>Engine  | Sorted data | Shuffled data | Difference
+--------+-------------+---------------+-----------
+DuckDB  |   0.563 MiB |    15.814 MiB |        28x
+Polars  |   0.508 MiB |    16.010 MiB |        32x
+
+Requested portions of column `event_date` (32 row groups):
+  DuckDB sorted    ...█............................
+  DuckDB shuffled  ███████████████████████.████████
+  Polars sorted    ...█............................
+  Polars shuffled  ████████████████████████████████</pre>
+    </section>
+
+    <section class="panel">
+      <h2>Try locally in 10 seconds</h2>
+      <pre># Zero-install via uvx, or Homebrew / Cargo
+uvx parqscope demo --ui
+brew install dfbustosus/tap/parqscope &amp;&amp; parqscope demo --card demo.svg
+cargo install parqscope &amp;&amp; parqscope run sales.parquet --query query.sql --ui</pre>
+    </section>
+
+    <div class="grid">
+      <div class="panel">
+        <h3>Exact Byte-to-Parquet Attribution</h3>
+        <p class="muted">Maps every HTTP Range request to RowGroups, ColumnChunks, Dictionary pages, Data pages (via OffsetIndex), Bloom filters, Page Index, and Footer.</p>
+      </div>
+      <div class="panel">
+        <h3>Interactive TUI + Zero-CDN Studio</h3>
+        <p class="muted">Inspect 2D Column x RowGroup heatmaps, byte-offset maps, HTTP waterfalls, what-if S3 RTT sliders, and export 2x Retina PNG / SVG cards.</p>
+      </div>
+      <div class="panel">
+        <h3>CI Regression Gate for Engines</h3>
+        <p class="muted">Catch regressions like 33 -&gt; 1,697 HTTP requests in pull requests with --baseline, declarative --slo rules, JUnit, SARIF 2.1.0, and sticky PR comments.</p>
+      </div>
+    </div>
+  </div>
+</body>
+</html>
