@@ -60,9 +60,13 @@ pub struct RunArgs {
     /// SQL query string or path to a `.sql` file (`FROM data` or `{{url}}`).
     #[arg(short, long)]
     pub query: String,
-    /// Engine adapter (`auto`, `duckdb`, `polars`, `datafusion`, `pyarrow`, `clickhouse`, `probe`, `custom`).
-    #[arg(short, long, default_value = "auto")]
-    pub engine: String,
+    /// Engine adapter(s) to trace (`auto`, `duckdb`, `polars`, `datafusion`, `pyarrow`, `clickhouse`, `probe`, `custom`).
+    /// Pass multiple times (`--engine duckdb --engine polars`) or comma-separated to compare side by side.
+    #[arg(short, long, value_delimiter = ',')]
+    pub engine: Vec<String>,
+    /// Number of cold iterations to execute per engine (reports median-bytes run when > 1).
+    #[arg(long, default_value_t = 1)]
+    pub repeat: usize,
     /// Custom shell command when `--engine custom` (receives `$PARQSCOPE_URL` and `{{url}}`).
     #[arg(long)]
     pub cmd: Option<String>,
@@ -81,6 +85,9 @@ pub struct RunArgs {
     /// Verify query output checksum across engines.
     #[arg(long)]
     pub verify_results: bool,
+    /// Fail with exit code 2 if any overlapping or duplicate byte ranges are downloaded.
+    #[arg(long)]
+    pub fail_on_overlap: bool,
     /// Write canonical TraceReport v1 JSON to this path.
     #[arg(long)]
     pub json: Option<PathBuf>,
@@ -231,6 +238,9 @@ pub enum Commands {
         /// Max allowed HTTP request regression percentage.
         #[arg(long)]
         max_requests_regression: Option<f64>,
+        /// Fail with exit code 2 if candidate trace has any overlapping byte ranges.
+        #[arg(long)]
+        fail_on_overlap: bool,
         /// Write comparison SVG card.
         #[arg(long)]
         card: Option<PathBuf>,
@@ -371,12 +381,14 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 path,
                 query,
                 engine,
+                repeat,
                 cmd,
                 label,
                 net_profile,
                 latency_ms,
                 bandwidth_mbps,
                 verify_results,
+                fail_on_overlap,
                 json,
                 card,
                 theme,
@@ -395,7 +407,8 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 ui_port,
             } = *boxed;
             let sql = resolve_query_arg(&query)?;
-            let engine_kind = resolve_engine_arg(&engine, cmd.is_some())?;
+            let engine_kinds = resolve_engine_args(&engine, cmd.is_some())?;
+            let repeats = repeat.clamp(1, 20);
             let mut profile = NetworkProfile::from_preset(&net_profile)?;
             if let Some(ms) = latency_ms {
                 profile.latency_ms = ms;
@@ -406,18 +419,87 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 profile.name = "custom".into();
             }
 
-            let report = trace_query(&TraceRunOptions {
-                path,
-                query: sql,
-                engine: engine_kind,
-                custom_cmd: cmd,
-                label,
-                net_profile: profile,
-                verify_results,
-            })
-            .await?;
+            let multi_engine = engine_kinds.len() > 1;
+            let mut reports: Vec<TraceReport> = Vec::with_capacity(engine_kinds.len());
 
-            print!("{}", render_trace_terminal(&report));
+            for engine_kind in engine_kinds {
+                let run_label = match (&label, multi_engine) {
+                    (Some(l), true) => Some(format!("{l} ({})", engine_kind.as_str())),
+                    (Some(l), false) => Some(l.clone()),
+                    (None, _) => None,
+                };
+                let mut runs = Vec::with_capacity(repeats);
+                for _ in 0..repeats {
+                    let rep = trace_query(&TraceRunOptions {
+                        path: path.clone(),
+                        query: sql.clone(),
+                        engine: engine_kind,
+                        custom_cmd: cmd.clone(),
+                        label: run_label.clone(),
+                        net_profile: profile.clone(),
+                        verify_results,
+                    })
+                    .await?;
+                    runs.push(rep);
+                }
+                if runs.len() > 1 {
+                    runs.sort_by_key(|r| r.analysis.total_bytes_downloaded);
+                    let min_b = runs
+                        .first()
+                        .map_or(0, |r| r.analysis.total_bytes_downloaded);
+                    let max_b = runs.last().map_or(0, |r| r.analysis.total_bytes_downloaded);
+                    let med = runs[runs.len() / 2].clone();
+                    eprintln!(
+                        "[repeat={repeats}] {}: min={} median={} max={} ({} reqs)",
+                        med.display_label(),
+                        crate::report::format_bytes(min_b),
+                        crate::report::format_bytes(med.analysis.total_bytes_downloaded),
+                        crate::report::format_bytes(max_b),
+                        med.analysis.http_request_count
+                    );
+                    reports.push(med);
+                } else if let Some(rep) = runs.into_iter().next() {
+                    reports.push(rep);
+                }
+            }
+
+            if multi_engine {
+                print!("{}", render_comparison_terminal(&reports, None));
+            } else if let Some(report) = reports.first() {
+                print!("{}", render_trace_terminal(report));
+            }
+
+            // Cross-engine result checksum parity check when --verify-results is active.
+            let mut parity_failed = false;
+            if verify_results && reports.len() > 1 {
+                let hashes: Vec<(String, &str)> = reports
+                    .iter()
+                    .filter_map(|r| {
+                        r.engine
+                            .result_sha256
+                            .as_deref()
+                            .map(|h| (r.display_label(), h))
+                    })
+                    .collect();
+                if hashes.len() > 1 {
+                    let first_hash = hashes[0].1;
+                    if hashes.iter().any(|(_, h)| *h != first_hash) {
+                        parity_failed = true;
+                        eprintln!("\nRESULT PARITY MISMATCH across engines:");
+                        for (name, h) in &hashes {
+                            eprintln!("  {name}: sha256={h}");
+                        }
+                    } else {
+                        println!(
+                            "\nResult parity verified across {} engine(s) (sha256={}).",
+                            hashes.len(),
+                            &first_hash[..12.min(first_hash.len())]
+                        );
+                    }
+                }
+            }
+
+            let primary = &reports[0];
 
             let base_report = match baseline {
                 Some(ref bp) => Some(load_trace_json(bp)?),
@@ -427,6 +509,9 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 Some(ref expr) => SloPolicy::parse(expr)?,
                 None => SloPolicy::default(),
             };
+            if fail_on_overlap {
+                policy.max_overlap_pct = Some(0.0);
+            }
             if let Some(v) = max_bytes_regression {
                 policy.max_bytes_regression_pct = Some(v);
             }
@@ -435,7 +520,7 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             }
 
             let verdict = if !policy.is_empty() || base_report.is_some() {
-                let v = evaluate_gate(&report, base_report.as_ref(), &policy);
+                let v = evaluate_gate(primary, base_report.as_ref(), &policy);
                 if let Some(d) = &v.diff {
                     println!();
                     print!("{}", render_diff_terminal(d, Some(&v)));
@@ -458,23 +543,31 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 None
             };
 
-            let reports_slice = [report.clone()];
             if let Some(p) = json {
-                save_trace_json(&p, &report)?;
+                if reports.len() == 1 {
+                    save_trace_json(&p, primary)?;
+                } else {
+                    if let Some(parent) = p.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                    }
+                    std::fs::write(&p, serde_json::to_string_pretty(&reports)?)?;
+                }
             }
             if let Some(p) = card {
                 let t = CardTheme::parse(&theme)?;
-                std::fs::write(&p, render_svg_card(&reports_slice, t))?;
+                std::fs::write(&p, render_svg_card(&reports, t))?;
             }
             if let Some(p) = html {
-                std::fs::write(&p, render_html_report(&reports_slice))?;
+                std::fs::write(&p, render_html_report(&reports))?;
             }
             if let Some(p) = markdown {
-                std::fs::write(&p, render_markdown_report(&reports_slice, verdict.as_ref()))?;
+                std::fs::write(&p, render_markdown_report(&reports, verdict.as_ref()))?;
             }
             if let Some(p) = pr_comment {
                 let diff_ref = verdict.as_ref().and_then(|v| v.diff.as_ref());
-                std::fs::write(&p, render_pr_comment(&report, diff_ref, verdict.as_ref()))?;
+                std::fs::write(&p, render_pr_comment(primary, diff_ref, verdict.as_ref()))?;
             }
             if let Some(p) = junit {
                 let empty_v = crate::gates::GateVerdict {
@@ -486,22 +579,27 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 std::fs::write(&p, render_junit_xml("parqscope", vref))?;
             }
             if let Some(p) = sarif {
-                let doc = render_sarif_json(&report, verdict.as_ref());
+                let doc = render_sarif_json(primary, verdict.as_ref());
                 std::fs::write(&p, serde_json::to_string_pretty(&doc)?)?;
             }
             if share {
-                let token = encode_share_token(&report)?;
+                let token = encode_share_token(primary)?;
                 println!(
                     "\nShare URL:\n  https://dfbustosus.github.io/parqscope/studio/#share={token}"
                 );
             }
 
             if ui {
-                launch_studio(vec![report.clone()], ui_port).await?;
+                launch_studio(reports.clone(), ui_port).await?;
             } else if tui {
-                run_tui(vec![report.clone()])?;
+                run_tui(reports.clone())?;
             }
 
+            if parity_failed {
+                return Err(Error::GateFailed(
+                    "result parity mismatch across compared engines".into(),
+                ));
+            }
             if let Some(v) = verdict {
                 if !v.passed {
                     return Err(Error::GateFailed(
@@ -588,6 +686,7 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             slo,
             max_bytes_regression,
             max_requests_regression,
+            fail_on_overlap,
             card,
             theme,
             pr_comment,
@@ -600,6 +699,9 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 Some(ref expr) => SloPolicy::parse(expr)?,
                 None => SloPolicy::default(),
             };
+            if fail_on_overlap {
+                policy.max_overlap_pct = Some(0.0);
+            }
             if let Some(v) = max_bytes_regression {
                 policy.max_bytes_regression_pct = Some(v);
             }
@@ -771,10 +873,28 @@ fn resolve_query_arg(query: &str) -> Result<String> {
     }
 }
 
-fn resolve_engine_arg(engine: &str, has_custom_cmd: bool) -> Result<EngineKind> {
+fn resolve_engine_args(engines: &[String], has_custom_cmd: bool) -> Result<Vec<EngineKind>> {
     if has_custom_cmd {
-        return Ok(EngineKind::Custom);
+        return Ok(vec![EngineKind::Custom]);
     }
+    if engines.is_empty() {
+        return Ok(vec![resolve_single_engine_arg("auto")?]);
+    }
+    let mut out = Vec::with_capacity(engines.len());
+    for e in engines {
+        let trimmed = e.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        out.push(resolve_single_engine_arg(trimmed)?);
+    }
+    if out.is_empty() {
+        out.push(resolve_single_engine_arg("auto")?);
+    }
+    Ok(out)
+}
+
+fn resolve_single_engine_arg(engine: &str) -> Result<EngineKind> {
     if engine.eq_ignore_ascii_case("auto") {
         let detected = detect_engines();
         for pref in [
