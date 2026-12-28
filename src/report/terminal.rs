@@ -84,13 +84,19 @@ pub fn render_trace_terminal(report: &TraceReport) -> String {
         a.dataset_coverage_pct
     ));
     out.push_str(&format!(
-        "  HTTP Reqs  : {:<14} (wall {} ms | proj. 20ms S3 RTT: ~{} ms)\n",
-        a.http_request_count, report.engine.wall_time_ms, a.projected_s3_rtt_ms
+        "  HTTP Reqs  : {:<14} ({} causal waves | wall {} ms | proj. 20ms S3 RTT: ~{} ms)\n",
+        a.http_request_count, a.serial_waves, report.engine.wall_time_ms, a.projected_s3_rtt_ms
     ));
     out.push_str(&format!(
         "  Row Groups : {}/{} touched ({:.1}% pruned)\n",
         a.row_groups_touched, a.total_row_groups, a.row_group_pruning_pct
     ));
+    if a.coalescing_gap_bytes > 0 {
+        out.push_str(&format!(
+            "  Coalescing : {} swept across inter-chunk / bystander gaps\n",
+            format_bytes(a.coalescing_gap_bytes)
+        ));
+    }
 
     let b = &a.category_breakdown;
     out.push_str(&format!(
@@ -112,13 +118,14 @@ pub fn render_trace_terminal(report: &TraceReport) -> String {
             fa.columns.len()
         ));
         out.push_str(&format!(
-            "  Req sizes: min {} | median {} | p95 {} | max {} | conns {} | max_conc {}\n",
+            "  Req sizes: min {} | median {} | p95 {} | max {} | conns {} | max_conc {} | waves {}\n",
             format_bytes(fa.request_sizes.min_bytes),
             format_bytes(fa.request_sizes.median_bytes),
             format_bytes(fa.request_sizes.p95_bytes),
             format_bytes(fa.request_sizes.max_bytes),
             fa.unique_connections,
-            fa.max_concurrency
+            fa.max_concurrency,
+            fa.serial_waves
         ));
         out.push_str(
             "  Column Access Map ('.'=0%, '░'=1-25%, '▒'=26-60%, '▓'=61-90%, '█'=91-100%):\n",
@@ -368,14 +375,21 @@ pub fn render_inspect_terminal(map: &ParquetFileMap) -> String {
         } else {
             1.0
         };
+        let order_tag = match col.boundary_order.as_deref() {
+            Some("ASCENDING") => "ASC",
+            Some("DESCENDING") => "DESC",
+            Some("UNORDERED") => "UNORD",
+            _ => "-",
+        };
         out.push_str(&format!(
-            "  [{:>2}] {:<24} {:<10} comp {:>10}  uncomp {:>10} ({:.2}x)  page_idx={} bloom={}\n",
+            "  [{:>2}] {:<22} {:<10} comp {:>10}  uncomp {:>10} ({:.2}x)  order={:<5} page_idx={} bloom={}\n",
             col.index,
-            truncate_label(&col.name, 24),
+            truncate_label(&col.name, 22),
             col.physical_type,
             format_bytes(col.total_compressed_bytes),
             format_bytes(col.total_uncompressed_bytes),
             ratio,
+            order_tag,
             if col.has_page_index { "y" } else { "n" },
             if col.has_bloom_filter { "y" } else { "n" },
         ));
