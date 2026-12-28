@@ -1,0 +1,129 @@
+[package]
+name = "parqscope"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "Visualize, compare, and CI-gate what SQL and dataframe engines actually download from Parquet files over HTTP."
+license = "Apache-2.0"
+repository = "https://github.com/dfbustosus/parqscope"
+homepage = "https://dfbustosus.github.io/parqscope/"
+readme = "README.md"
+keywords = ["parquet", "arrow", "duckdb", "polars", "cli"]
+categories = ["command-line-utilities", "development-tools", "database"]
+
+# Keep crates.io tarballs lean: exclude media, web source, packaging, and CI files.
+exclude = [
+  "docs/assets/**",
+  "docs/site/**",
+  "docs/launch/**",
+  "docs/book/**",
+  "docs/pages-dist/**",
+  "docs/*.gif",
+  "docs/*.tape",
+  "docs/*.png",
+  ".github/**",
+  ".devcontainer/**",
+  "docker/**",
+  "python/**",
+  "web/**",
+  "fuzz/**",
+  "benchmarks/**",
+  "packaging/**",
+  "scripts/**",
+  "tests/*.py",
+  "install.sh",
+  "install.ps1",
+  "flake.nix",
+  "deny.toml",
+  "codecov.yml",
+  "server.json",
+  "parqscope-report.*",
+]
+
+[package.metadata.cargo-semver-checks.lints]
+constructible_struct_adds_field = { level = "warn", required-update = "minor" }
+enum_variant_added = { level = "warn", required-update = "minor" }
+enum_struct_variant_field_added = { level = "warn", required-update = "minor" }
+enum_no_repr_variant_discriminant_changed = { level = "allow" }
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }{ archive-suffix }"
+bin-dir = "{ bin }{ binary-ext }"
+
+[features]
+default = ["cli"]
+## CLI binary dependencies (`clap`, completions, manpage generation, and Ratatui TUI).
+## Library embedders can set `default-features = false` to omit CLI and TUI crates.
+cli = [
+  "dep:clap",
+  "dep:clap_complete",
+  "dep:clap_mangen",
+  "dep:ratatui",
+  "dep:crossterm",
+]
+
+[dependencies]
+tokio = { version = "1", features = [
+  "macros",
+  "rt-multi-thread",
+  "net",
+  "fs",
+  "io-util",
+  "time",
+  "sync",
+  "signal",
+  "process",
+  "io-std",
+] }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1", "server"] }
+http = "1"
+http-body-util = "0.1"
+bytes = "1"
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls", "http2"] }
+parquet = { version = "60.3", default-features = false, features = [
+  "arrow",
+  "snap",
+  "brotli",
+  "flate2-zlib-rs",
+  "lz4",
+  "base64",
+  "simdutf8",
+] }
+arrow-array = "60.3"
+arrow-schema = "60.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.23"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+thiserror = "2"
+anyhow = "1"
+clap = { version = "4", features = ["derive"], optional = true }
+clap_complete = { version = "4", optional = true }
+clap_mangen = { version = "0.3", optional = true }
+ratatui = { version = "0.30", optional = true }
+crossterm = { version = "0.29", optional = true }
+
+[dev-dependencies]
+criterion = "0.8"
+tempfile = "3"
+
+[[bin]]
+name = "parqscope"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[[bench]]
+name = "intervals"
+harness = false
+
+[[bench]]
+name = "range_server"
+harness = false
+
+[profile.release]
+lto = true
+strip = true
