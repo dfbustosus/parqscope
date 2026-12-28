@@ -83,6 +83,22 @@ pub async fn handle_request(
     if method == Method::GET && uri_query.contains("list-type=2") {
         let prefix = extract_query_param(&uri_query, "prefix").unwrap_or_default();
         let xml = render_s3_list_xml(&state.files, &prefix);
+        let xml_len = xml.len() as u64;
+        record_instant(
+            &state.recorder,
+            seq,
+            connection_id,
+            method_str,
+            format!("{uri_path}?{uri_query}"),
+            200,
+            range_header,
+            Vec::new(),
+            xml_len,
+            xml_len,
+            t_start_us,
+            started_at,
+            user_agent,
+        );
         return Ok(simple_response(
             StatusCode::OK,
             "application/xml",
@@ -543,6 +559,34 @@ async fn read_next_chunk(
     }
 }
 
+enum MultiRangeState {
+    Init {
+        path: PathBuf,
+        file_size: u64,
+        ranges: Vec<ByteRange>,
+        profile: NetworkProfile,
+        tracker: Option<InFlightTracker>,
+    },
+    PartHeader {
+        file: tokio::fs::File,
+        file_size: u64,
+        ranges: Vec<ByteRange>,
+        idx: usize,
+        profile: NetworkProfile,
+        tracker: Option<InFlightTracker>,
+    },
+    PartBody {
+        file: tokio::fs::File,
+        file_size: u64,
+        ranges: Vec<ByteRange>,
+        idx: usize,
+        remaining: u64,
+        profile: NetworkProfile,
+        tracker: Option<InFlightTracker>,
+    },
+    Done,
+}
+
 fn stream_multi_range(
     path: PathBuf,
     file_size: u64,
@@ -550,69 +594,148 @@ fn stream_multi_range(
     profile: NetworkProfile,
     tracker: InFlightTracker,
 ) -> BoxBody {
-    let stream = futures_util::stream::unfold(
-        (Some(tracker), path, file_size, ranges, 0usize, profile),
-        |(mut tracker, path, file_size, ranges, idx, profile)| async move {
-            if idx > ranges.len() {
-                return None;
-            }
-            if idx == ranges.len() {
+    let init = MultiRangeState::Init {
+        path,
+        file_size,
+        ranges,
+        profile,
+        tracker: Some(tracker),
+    };
+    let stream = futures_util::stream::unfold(init, step_multi_range);
+    StreamBody::new(FrameStream(Box::pin(stream))).boxed_unsync()
+}
+
+async fn step_multi_range(
+    state: MultiRangeState,
+) -> Option<(std::io::Result<Bytes>, MultiRangeState)> {
+    match state {
+        MultiRangeState::Done => None,
+        MultiRangeState::Init {
+            path,
+            file_size,
+            ranges,
+            profile,
+            mut tracker,
+        } => {
+            if ranges.is_empty() {
                 if let Some(mut t) = tracker.take() {
                     t.finish();
                 }
                 let closing = format!("\r\n--{MULTIPART_BOUNDARY}--\r\n");
-                return Some((
-                    Ok(Bytes::from(closing)),
-                    (tracker, path, file_size, ranges, idx + 1, profile),
-                ));
+                return Some((Ok(Bytes::from(closing)), MultiRangeState::Done));
             }
-            let done_idx = ranges.len() + 1;
-            let r = ranges[idx];
-            let mut file = match tokio::fs::File::open(&path).await {
+            let file = match tokio::fs::File::open(&path).await {
                 Ok(f) => f,
-                Err(e) => {
-                    return Some((
-                        Err(e),
-                        (tracker, path, file_size, ranges, done_idx, profile),
-                    ))
-                }
+                Err(e) => return Some((Err(e), MultiRangeState::Done)),
             };
-            if let Err(e) = file.seek(std::io::SeekFrom::Start(r.start)).await {
-                return Some((
-                    Err(e),
-                    (tracker, path, file_size, ranges, done_idx, profile),
-                ));
+            step_multi_part_header(file, file_size, ranges, 0, profile, tracker).await
+        }
+        MultiRangeState::PartHeader {
+            file,
+            file_size,
+            ranges,
+            idx,
+            profile,
+            tracker,
+        } => step_multi_part_header(file, file_size, ranges, idx, profile, tracker).await,
+        MultiRangeState::PartBody {
+            mut file,
+            file_size,
+            ranges,
+            idx,
+            remaining,
+            profile,
+            mut tracker,
+        } => {
+            if remaining == 0 {
+                return step_multi_part_header(file, file_size, ranges, idx + 1, profile, tracker)
+                    .await;
             }
-            let len = usize::try_from(r.len()).unwrap_or(0);
-            let mut payload = vec![0_u8; len];
-            if let Err(e) = file.read_exact(&mut payload).await {
-                return Some((
-                    Err(e),
-                    (tracker, path, file_size, ranges, done_idx, profile),
-                ));
+            let to_read = usize::try_from(remaining.min(STREAM_CHUNK_BYTES as u64))
+                .unwrap_or(STREAM_CHUNK_BYTES);
+            let mut buf = vec![0_u8; to_read];
+            match file.read(&mut buf).await {
+                Ok(0) => {
+                    if let Some(mut t) = tracker.take() {
+                        t.finish();
+                    }
+                    let closing = format!("\r\n--{MULTIPART_BOUNDARY}--\r\n");
+                    Some((Ok(Bytes::from(closing)), MultiRangeState::Done))
+                }
+                Ok(n) => {
+                    buf.truncate(n);
+                    if let Some(delay) = chunk_transfer_delay(&profile, n) {
+                        tokio::time::sleep(delay).await;
+                    }
+                    if let Some(t) = tracker.as_mut() {
+                        t.add_delivered(n as u64);
+                    }
+                    let next_rem = remaining.saturating_sub(n as u64);
+                    let next_state = if next_rem == 0 {
+                        MultiRangeState::PartHeader {
+                            file,
+                            file_size,
+                            ranges,
+                            idx: idx + 1,
+                            profile,
+                            tracker,
+                        }
+                    } else {
+                        MultiRangeState::PartBody {
+                            file,
+                            file_size,
+                            ranges,
+                            idx,
+                            remaining: next_rem,
+                            profile,
+                            tracker,
+                        }
+                    };
+                    Some((Ok(Bytes::from(buf)), next_state))
+                }
+                Err(e) => Some((Err(e), MultiRangeState::Done)),
             }
-            if let Some(delay) = chunk_transfer_delay(&profile, len) {
-                tokio::time::sleep(delay).await;
-            }
-            if let Some(t) = tracker.as_mut() {
-                t.add_delivered(len as u64);
-            }
-            let part_header = format!(
-                "\r\n--{MULTIPART_BOUNDARY}\r\nContent-Type: application/vnd.apache.parquet\r\nContent-Range: bytes {}-{}/{}\r\n\r\n",
-                r.start,
-                r.end.saturating_sub(1),
-                file_size
-            );
-            let mut out = Vec::with_capacity(part_header.len() + payload.len());
-            out.extend_from_slice(part_header.as_bytes());
-            out.extend_from_slice(&payload);
-            Some((
-                Ok(Bytes::from(out)),
-                (tracker, path, file_size, ranges, idx + 1, profile),
-            ))
-        },
+        }
+    }
+}
+
+async fn step_multi_part_header(
+    mut file: tokio::fs::File,
+    file_size: u64,
+    ranges: Vec<ByteRange>,
+    idx: usize,
+    profile: NetworkProfile,
+    mut tracker: Option<InFlightTracker>,
+) -> Option<(std::io::Result<Bytes>, MultiRangeState)> {
+    if idx >= ranges.len() {
+        if let Some(mut t) = tracker.take() {
+            t.finish();
+        }
+        let closing = format!("\r\n--{MULTIPART_BOUNDARY}--\r\n");
+        return Some((Ok(Bytes::from(closing)), MultiRangeState::Done));
+    }
+    let r = ranges[idx];
+    if let Err(e) = file.seek(std::io::SeekFrom::Start(r.start)).await {
+        return Some((Err(e), MultiRangeState::Done));
+    }
+    let part_header = format!(
+        "\r\n--{MULTIPART_BOUNDARY}\r\nContent-Type: application/vnd.apache.parquet\r\nContent-Range: bytes {}-{}/{}\r\n\r\n",
+        r.start,
+        r.end.saturating_sub(1),
+        file_size
     );
-    StreamBody::new(FrameStream(Box::pin(stream))).boxed_unsync()
+    Some((
+        Ok(Bytes::from(part_header)),
+        MultiRangeState::PartBody {
+            file,
+            file_size,
+            ranges,
+            idx,
+            remaining: r.len(),
+            profile,
+            tracker,
+        },
+    ))
 }
 
 struct FrameStream(Pin<Box<dyn Stream<Item = std::io::Result<Bytes>> + Send>>);
