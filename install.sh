@@ -33,6 +33,15 @@ esac
 
 if [ "$VERSION" = "latest" ]; then
   VERSION=$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)
+  if [ -z "$VERSION" ]; then
+    echo "Failed to resolve latest release tag from GitHub API. Set PARQSCOPE_VERSION=v0.1.0 and retry." >&2
+    exit 1
+  fi
+else
+  case "$VERSION" in
+    v*) ;;
+    *) VERSION="v$VERSION" ;;
+  esac
 fi
 
 ARCHIVE="parqscope-${VERSION}-${TARGET}.tar.gz"
@@ -64,4 +73,9 @@ fi
 mkdir -p "$INSTALL_DIR"
 tar -xzf "$TMP/$ARCHIVE" -C "$TMP"
 install -m 755 "$TMP/parqscope" "$INSTALL_DIR/parqscope"
-echo "Installed parqscope to $INSTALL_DIR/parqscope"
+echo "Installed parqscope $VERSION to $INSTALL_DIR/parqscope"
+
+case ":${PATH:-}:" in
+  *":$INSTALL_DIR:"*) ;;
+  *) echo "Add to PATH: export PATH=\"$INSTALL_DIR:\$PATH\"" ;;
+esac
