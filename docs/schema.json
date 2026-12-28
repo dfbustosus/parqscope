@@ -4,6 +4,20 @@
   "description": "Canonical JSON schema for parqscope Parquet HTTP Range trace reports.",
   "properties": {
     "analysis": {
+      "properties": {
+        "coalescing_gap_bytes": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "projected_s3_rtt_ms": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "serial_waves": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
       "required": [
         "total_file_bytes",
         "total_bytes_downloaded",
