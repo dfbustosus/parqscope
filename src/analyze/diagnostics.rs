@@ -1,4 +1,9 @@
 //! Automated rule-based I/O diagnostic linter with actionable remediation advice.
+//!
+//! Evaluates 12 deterministic Parquet-over-HTTP pathology rules covering full scans,
+//! request amplification, overlap/duplication, row-group pruning, PageIndex presence,
+//! speculative tail reads, keep-alive pooling, stream aborts, coalescing gap waste,
+//! uncompressed columns, tiny row groups, and footer bloat.
 
 use serde::{Deserialize, Serialize};
 
@@ -35,7 +40,7 @@ pub struct Diagnostic {
     pub file_name: Option<String>,
 }
 
-/// Evaluates all diagnostic rules across the analyzed files in a trace.
+/// Evaluates all 12 diagnostic rules across the analyzed files in a trace.
 pub fn evaluate_diagnostics(
     maps: &[ParquetFileMap],
     analyses: &[FileTraceAnalysis],
@@ -45,6 +50,7 @@ pub fn evaluate_diagnostics(
     for (map, fa) in maps.iter().zip(analyses.iter()) {
         let fname = Some(fa.file_name.clone());
 
+        // 1. FULL_FILE_SCAN
         if fa.full_get_count > 0 {
             out.push(Diagnostic {
                 code: "FULL_FILE_SCAN".into(),
@@ -59,6 +65,7 @@ pub fn evaluate_diagnostics(
             });
         }
 
+        // 2. REQUEST_AMPLIFICATION
         if fa.http_request_count >= 64 && fa.request_sizes.median_bytes < 64 * 1024 {
             let sev = if fa.http_request_count >= 256 {
                 DiagnosticSeverity::Critical
@@ -70,14 +77,18 @@ pub fn evaluate_diagnostics(
                 severity: sev,
                 title: "High HTTP request amplification with tiny reads".into(),
                 detail: format!(
-                    "{} HTTP requests issued with median size {} B — on 20 ms S3 RTT this amplifies tail latency.",
-                    fa.http_request_count, fa.request_sizes.median_bytes
+                    "{} HTTP requests ({} causal serial waves) with median size {} B — on 20 ms S3 RTT this adds ~{} ms RTT overhead.",
+                    fa.http_request_count,
+                    fa.serial_waves,
+                    fa.request_sizes.median_bytes,
+                    (fa.serial_waves as u64).saturating_mul(20)
                 ),
                 remediation: "Enable engine read coalescing / prefetching or increase Parquet row-group / page sizes to reduce HTTP round trips.".into(),
                 file_name: fname.clone(),
             });
         }
 
+        // 3. DUPLICATE_RANGE_FETCH
         if fa.overlap_pct >= 5.0 || fa.duplicate_range_count > 0 {
             let sev = if fa.overlap_pct >= 20.0 {
                 DiagnosticSeverity::Critical
@@ -97,23 +108,40 @@ pub fn evaluate_diagnostics(
             });
         }
 
+        // 4. POOR_ROW_GROUP_PRUNING
         if fa.total_row_groups >= 4
             && fa.row_groups_touched * 10 >= fa.total_row_groups * 8
             && fa.total_bytes_downloaded >= 256 * 1024
         {
+            let unordered_cols: Vec<&str> = map
+                .columns
+                .iter()
+                .filter(|c| c.boundary_order.as_deref() == Some("UNORDERED"))
+                .take(3)
+                .map(|c| c.name.as_str())
+                .collect();
+            let order_note = if unordered_cols.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " Unordered ColumnIndex detected on: {}.",
+                    unordered_cols.join(", ")
+                )
+            };
             out.push(Diagnostic {
                 code: "POOR_ROW_GROUP_PRUNING".into(),
                 severity: DiagnosticSeverity::Warning,
                 title: "Low row-group pruning efficiency".into(),
                 detail: format!(
-                    "Engine read {}/{} row groups ({:.1}% pruned) — min/max statistics could not eliminate most row groups.",
-                    fa.row_groups_touched, fa.total_row_groups, fa.row_group_pruning_pct
+                    "Engine read {}/{} row groups ({:.1}% pruned) — min/max statistics could not eliminate most row groups.{}",
+                    fa.row_groups_touched, fa.total_row_groups, fa.row_group_pruning_pct, order_note
                 ),
                 remediation: "Sort or Z-order the Parquet file by the primary filter column (e.g. event_date or tenant_id) and tune row-group size.".into(),
                 file_name: fname.clone(),
             });
         }
 
+        // 5. MISSING_PAGE_INDEX
         if !map.has_page_index && fa.total_row_groups >= 2 {
             out.push(Diagnostic {
                 code: "MISSING_PAGE_INDEX".into(),
@@ -128,20 +156,29 @@ pub fn evaluate_diagnostics(
             });
         }
 
-        if fa.tail_overread_bytes >= 64 * 1024 {
+        // 6. TAIL_OVERREAD
+        let tail_pct = if fa.total_bytes_downloaded > 0 {
+            (fa.tail_overread_bytes as f64 / fa.total_bytes_downloaded as f64) * 100.0
+        } else {
+            0.0
+        };
+        if fa.tail_overread_bytes >= 64 * 1024
+            || (fa.tail_overread_bytes >= 16 * 1024 && tail_pct >= 15.0)
+        {
             out.push(Diagnostic {
                 code: "TAIL_OVERREAD".into(),
                 severity: DiagnosticSeverity::Info,
                 title: "Speculative footer tail read swept column data".into(),
                 detail: format!(
-                    "Initial footer tail read fetched {} B of column data ahead of the Parquet footer.",
-                    fa.tail_overread_bytes
+                    "Initial footer tail read fetched {} B ({:.1}% of total I/O) of column data ahead of the Parquet footer.",
+                    fa.tail_overread_bytes, tail_pct
                 ),
-                remediation: "Expected for engines using large speculative footer reads (e.g. 64 KiB-1 MiB); watch for wasted bytes on small selective queries.".into(),
+                remediation: "Expected for engines using large speculative footer reads (e.g. 64 KiB-1 MiB); ensure the engine caches tail bytes instead of re-reading them.".into(),
                 file_name: fname.clone(),
             });
         }
 
+        // 7. NO_KEEPALIVE_REUSE
         if fa.http_request_count >= 10 && fa.unique_connections * 2 >= fa.http_request_count {
             out.push(Diagnostic {
                 code: "NO_KEEPALIVE_REUSE".into(),
@@ -158,6 +195,7 @@ pub fn evaluate_diagnostics(
             });
         }
 
+        // 8. EARLY_STREAM_ABORT
         if fa.aborted_request_count > 0 {
             out.push(Diagnostic {
                 code: "EARLY_STREAM_ABORT".into(),
@@ -168,8 +206,104 @@ pub fn evaluate_diagnostics(
                     fa.aborted_request_count
                 ),
                 remediation: "Inspect whether speculative read-ahead is requesting larger byte ranges than necessary for LIMIT queries.".into(),
-                file_name: fname,
+                file_name: fname.clone(),
             });
+        }
+
+        // 9. WIDE_COALESCING_GAP
+        let gap_pct = if fa.total_bytes_downloaded > 0 {
+            (fa.coalescing_gap_bytes as f64 / fa.total_bytes_downloaded as f64) * 100.0
+        } else {
+            0.0
+        };
+        if fa.coalescing_gap_bytes >= 32 * 1024 && gap_pct >= 10.0 {
+            out.push(Diagnostic {
+                code: "WIDE_COALESCING_GAP".into(),
+                severity: DiagnosticSeverity::Warning,
+                title: "Coalesced HTTP Range reads swept wide inter-chunk gaps".into(),
+                detail: format!(
+                    "{} B ({:.1}% of downloaded I/O) were swept across padding, indexes, or unprojected bystander columns bridged inside wide Range reads.",
+                    fa.coalescing_gap_bytes, gap_pct
+                ),
+                remediation: "Lower the engine's Range coalescing max-gap threshold (e.g. 64-256 KiB) or reorder frequently co-projected columns adjacent in the Parquet schema.".into(),
+                file_name: fname.clone(),
+            });
+        }
+
+        // 10. UNCOMPRESSED_LARGE_COLUMN
+        let mut uncompressed_downloaded_cols: Vec<String> = Vec::new();
+        for col_acc in &fa.columns {
+            if col_acc.bytes_downloaded < 256 * 1024 {
+                continue;
+            }
+            let is_uncompressed = map.chunks.iter().any(|ch| {
+                ch.column_index == col_acc.column_index
+                    && ch.compression.eq_ignore_ascii_case("UNCOMPRESSED")
+            });
+            if is_uncompressed {
+                uncompressed_downloaded_cols.push(format!(
+                    "{} ({} B)",
+                    col_acc.column_name, col_acc.bytes_downloaded
+                ));
+            }
+        }
+        if !uncompressed_downloaded_cols.is_empty() {
+            out.push(Diagnostic {
+                code: "UNCOMPRESSED_LARGE_COLUMN".into(),
+                severity: DiagnosticSeverity::Warning,
+                title: "Large downloaded column(s) stored UNCOMPRESSED".into(),
+                detail: format!(
+                    "Uncompressed column data downloaded over HTTP: {}.",
+                    uncompressed_downloaded_cols.join(", ")
+                ),
+                remediation: "Rewrite Parquet files with ZSTD (level 1-3) or SNAPPY compression to cut S3 egress bytes by 2x-6x.".into(),
+                file_name: fname.clone(),
+            });
+        }
+
+        // 11. TINY_ROW_GROUPS
+        if map.num_row_groups >= 16 && map.file_size >= 512 * 1024 {
+            let total_rg_bytes: u64 = map
+                .row_groups
+                .iter()
+                .map(|rg| rg.total_compressed_bytes)
+                .sum();
+            let avg_rg_bytes = total_rg_bytes / (map.num_row_groups as u64);
+            if avg_rg_bytes < 512 * 1024 {
+                out.push(Diagnostic {
+                    code: "TINY_ROW_GROUPS".into(),
+                    severity: DiagnosticSeverity::Warning,
+                    title: "Fragmented tiny Parquet row groups".into(),
+                    detail: format!(
+                        "{} has {} row groups averaging only {} B compressed each (recommended cloud target: 32-256 MiB).",
+                        fa.file_name, map.num_row_groups, avg_rg_bytes
+                    ),
+                    remediation: "Compact or rewrite with larger row groups (e.g. 100K-1M rows / 64-128 MiB) to shrink footer overhead and improve HTTP Range throughput.".into(),
+                    file_name: fname.clone(),
+                });
+            }
+        }
+
+        // 12. EXCESSIVE_FOOTER_RATIO
+        if map.footer_len >= 64 * 1024 && map.file_size > 0 {
+            let footer_pct = (map.footer_len as f64 / map.file_size as f64) * 100.0;
+            if footer_pct >= 10.0 {
+                out.push(Diagnostic {
+                    code: "EXCESSIVE_FOOTER_RATIO".into(),
+                    severity: if footer_pct >= 25.0 {
+                        DiagnosticSeverity::Warning
+                    } else {
+                        DiagnosticSeverity::Info
+                    },
+                    title: "Parquet Thrift footer consumes excessive share of file".into(),
+                    detail: format!(
+                        "Footer is {} B ({:.1}% of total {} B file), inflating initial metadata fetch latency.",
+                        map.footer_len, footer_pct, map.file_size
+                    ),
+                    remediation: "Reduce row-group count, disable redundant per-column string statistics on high-cardinality blobs, or split ultra-wide schemas.".into(),
+                    file_name: fname,
+                });
+            }
         }
     }
 
@@ -179,4 +313,128 @@ pub fn evaluate_diagnostics(
             .then_with(|| a.code.cmp(&b.code))
     });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analyze::metrics::{ColumnAccessSummary, RegionCategoryBreakdown, RequestSizeStats};
+    use crate::parquet_map::{ColumnChunkSummary, ColumnInfo, RowGroupInfo};
+
+    fn dummy_map(num_rgs: usize, rg_bytes: u64, footer_len: u64, codec: &str) -> ParquetFileMap {
+        let file_size = (num_rgs as u64) * rg_bytes + footer_len + 12;
+        ParquetFileMap {
+            file_name: "test.parquet".into(),
+            file_size,
+            sha256: "deadbeef".into(),
+            num_rows: (num_rgs as u64) * 1000,
+            num_row_groups: num_rgs,
+            num_columns: 1,
+            created_by: None,
+            format_version: 2,
+            footer_offset: file_size - footer_len - 8,
+            footer_len,
+            has_page_index: true,
+            has_bloom_filters: false,
+            columns: vec![ColumnInfo {
+                index: 0,
+                name: "payload".into(),
+                physical_type: "BYTE_ARRAY".into(),
+                logical_type: None,
+                total_compressed_bytes: (num_rgs as u64) * rg_bytes,
+                total_uncompressed_bytes: (num_rgs as u64) * rg_bytes,
+                has_bloom_filter: false,
+                has_page_index: true,
+                boundary_order: Some("UNORDERED".into()),
+            }],
+            row_groups: (0..num_rgs)
+                .map(|i| RowGroupInfo {
+                    index: i,
+                    num_rows: 1000,
+                    total_compressed_bytes: rg_bytes,
+                    total_uncompressed_bytes: rg_bytes,
+                    start_offset: 4 + (i as u64) * rg_bytes,
+                    end_offset: 4 + ((i + 1) as u64) * rg_bytes,
+                })
+                .collect(),
+            chunks: vec![ColumnChunkSummary {
+                row_group: 0,
+                column_index: 0,
+                column_name: "payload".into(),
+                start_offset: 4,
+                end_offset: 4 + rg_bytes,
+                compressed_bytes: rg_bytes,
+                uncompressed_bytes: rg_bytes,
+                compression: codec.into(),
+                num_values: 1000,
+                has_dictionary: false,
+                has_bloom_filter: false,
+                has_page_index: true,
+                page_count: 1,
+                min_value: None,
+                max_value: None,
+                null_count: None,
+                boundary_order: Some("UNORDERED".into()),
+            }],
+            regions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn fires_new_diagnostic_rules_precisely() {
+        let map = dummy_map(20, 32 * 1024, 128 * 1024, "UNCOMPRESSED");
+        let fa = FileTraceAnalysis {
+            file_name: "test.parquet".into(),
+            file_size: map.file_size,
+            total_bytes_downloaded: 400 * 1024,
+            unique_bytes_downloaded: 400 * 1024,
+            overlap_bytes: 0,
+            overlap_pct: 0.0,
+            file_coverage_pct: 50.0,
+            duplicate_range_count: 0,
+            http_request_count: 5,
+            head_request_count: 1,
+            ranged_get_count: 4,
+            full_get_count: 0,
+            aborted_request_count: 0,
+            unique_connections: 1,
+            max_concurrency: 1,
+            serial_waves: 5,
+            row_groups_touched: 18,
+            total_row_groups: 20,
+            row_group_pruning_pct: 10.0,
+            pages_touched: 18,
+            total_pages: 20,
+            page_pruning_pct: 10.0,
+            tail_overread_bytes: 0,
+            coalescing_gap_bytes: 80 * 1024,
+            category_breakdown: RegionCategoryBreakdown::default(),
+            request_sizes: RequestSizeStats::default(),
+            columns: vec![ColumnAccessSummary {
+                column_index: 0,
+                column_name: "payload".into(),
+                total_compressed_bytes: 20 * 32 * 1024,
+                bytes_downloaded: 400 * 1024,
+                unique_bytes_downloaded: 400 * 1024,
+                overlap_bytes: 0,
+                row_groups_touched: 18,
+                total_row_groups: 20,
+                coverage_pct: 62.5,
+                row_group_coverage: vec![100; 20],
+            }],
+            row_groups: Vec::new(),
+            overlapping_segments: Vec::new(),
+        };
+
+        let diags = evaluate_diagnostics(&[map], &[fa]);
+        let codes: Vec<&str> = diags.iter().map(|d| d.code.as_str()).collect();
+        assert!(codes.contains(&"WIDE_COALESCING_GAP"), "got {codes:?}");
+        assert!(
+            codes.contains(&"UNCOMPRESSED_LARGE_COLUMN"),
+            "got {codes:?}"
+        );
+        assert!(codes.contains(&"TINY_ROW_GROUPS"), "got {codes:?}");
+        assert!(codes.contains(&"EXCESSIVE_FOOTER_RATIO"), "got {codes:?}");
+        assert!(codes.contains(&"POOR_ROW_GROUP_PRUNING"), "got {codes:?}");
+    }
 }
