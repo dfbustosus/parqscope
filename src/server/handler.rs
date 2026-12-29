@@ -816,8 +816,7 @@ fn simple_response(
 }
 
 fn fallback_500() -> Response<BoxBody> {
-    Response::builder()
-        .status(StatusCode::INTERNAL_SERVER_ERROR)
-        .body(empty_body())
-        .expect("static 500 response must build")
+    let mut resp = Response::new(empty_body());
+    *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+    resp
 }

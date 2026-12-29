@@ -5,7 +5,9 @@ pub mod schema;
 use std::path::PathBuf;
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
 
 use crate::analyze::diff_analyses;
 use crate::doctor::run_doctor;
@@ -20,26 +22,109 @@ use crate::trace::{load_trace_json, NetworkProfile, TraceReport};
 
 const PROTOCOL_VERSION: &str = "2025-03-26";
 
+/// Maximum accepted byte length of a single newline-delimited JSON-RPC request line (4 MiB).
+pub const MAX_MCP_LINE_BYTES: usize = 4 * 1024 * 1024;
+
 /// Runs the newline-delimited JSON-RPC 2.0 MCP server on stdin/stdout until EOF.
 pub async fn run_mcp_stdio() -> Result<()> {
-    let stdin = tokio::io::stdin();
-    let mut stdout = tokio::io::stdout();
-    let mut lines = BufReader::new(stdin).lines();
+    let reader = BufReader::new(tokio::io::stdin());
+    let writer = tokio::io::stdout();
+    run_mcp_io(reader, writer, MAX_MCP_LINE_BYTES).await
+}
 
-    while let Some(line) = lines.next_line().await? {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let response = handle_rpc_line(trimmed).await;
+enum BoundedLine {
+    Eof,
+    Line(String),
+    TooLong,
+    InvalidUtf8,
+}
+
+async fn run_mcp_io<R, W>(mut reader: R, mut writer: W, max_line_bytes: usize) -> Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    loop {
+        let response = match read_bounded_line(&mut reader, max_line_bytes).await? {
+            BoundedLine::Eof => break,
+            BoundedLine::TooLong => Some(rpc_error(
+                Value::Null,
+                -32600,
+                &format!("invalid request: line exceeds maximum size of {max_line_bytes} bytes"),
+            )),
+            BoundedLine::InvalidUtf8 => Some(rpc_error(
+                Value::Null,
+                -32700,
+                "parse error: request line is not valid UTF-8",
+            )),
+            BoundedLine::Line(line) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                handle_rpc_line(trimmed).await
+            }
+        };
+
         if let Some(resp) = response {
             let mut out = serde_json::to_string(&resp)?;
             out.push('\n');
-            stdout.write_all(out.as_bytes()).await?;
-            stdout.flush().await?;
+            writer.write_all(out.as_bytes()).await?;
+            writer.flush().await?;
         }
     }
     Ok(())
+}
+
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    let n = (&mut *reader)
+        .take(limit)
+        .read_until(b'\n', &mut buf)
+        .await?;
+    if n == 0 {
+        return Ok(BoundedLine::Eof);
+    }
+
+    let ended_with_newline = buf.last() == Some(&b'\n');
+    if !ended_with_newline && buf.len() > max_bytes {
+        drain_until_newline(reader).await?;
+        return Ok(BoundedLine::TooLong);
+    }
+
+    if buf.ends_with(b"\n") {
+        buf.pop();
+        if buf.ends_with(b"\r") {
+            buf.pop();
+        }
+    }
+    if buf.len() > max_bytes {
+        return Ok(BoundedLine::TooLong);
+    }
+
+    match String::from_utf8(buf) {
+        Ok(line) => Ok(BoundedLine::Line(line)),
+        Err(_) => Ok(BoundedLine::InvalidUtf8),
+    }
+}
+
+async fn drain_until_newline<R: AsyncBufRead + Unpin>(reader: &mut R) -> std::io::Result<()> {
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+            reader.consume(pos + 1);
+            return Ok(());
+        }
+        let len = chunk.len();
+        reader.consume(len);
+    }
 }
 
 /// Dispatches a single JSON-RPC 2.0 request line and returns an optional response object.
@@ -474,5 +559,31 @@ mod tests {
         let parsed: Value = serde_json::from_str(text).unwrap();
         assert_eq!(parsed["runs"].as_array().unwrap().len(), 2);
         assert!(parsed["diff"]["bytes_ratio"].as_f64().unwrap() > 1.0);
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_mcp_line_and_recovers_for_next_request() {
+        let mut input = vec![b'a'; MAX_MCP_LINE_BYTES + 256];
+        input.push(b'\n');
+        input.extend_from_slice(br#"{"jsonrpc":"2.0","id":99,"method":"ping"}"#);
+        input.push(b'\n');
+
+        let reader = BufReader::new(std::io::Cursor::new(input));
+        let mut output = Vec::new();
+        run_mcp_io(reader, &mut output, MAX_MCP_LINE_BYTES)
+            .await
+            .unwrap();
+
+        let text = String::from_utf8(output).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+
+        let err_resp: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(err_resp["id"], Value::Null);
+        assert_eq!(err_resp["error"]["code"], -32600);
+
+        let ok_resp: Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(ok_resp["id"], 99);
+        assert_eq!(ok_resp["result"], json!({}));
     }
 }

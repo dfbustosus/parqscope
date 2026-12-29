@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use bytes::Bytes;
-use http::{header, Method, Request, Response, StatusCode};
+use http::{header, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
@@ -14,7 +14,7 @@ use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Semaphore};
 
 use crate::doctor::run_doctor;
 use crate::engines::{detect_engines, EngineKind};
@@ -22,6 +22,12 @@ use crate::error::Result;
 use crate::report::{render_svg_card, CardTheme};
 use crate::runner::{run_demo, trace_query, TraceRunOptions};
 use crate::trace::{sha256_bytes, NetworkProfile, TraceReport};
+
+/// Maximum concurrent HTTP connections accepted by [`StudioServer`].
+pub const MAX_CONCURRENT_STUDIO_CONNECTIONS: usize = 64;
+
+/// Maximum number of in-memory [`TraceReport`] entries retained by [`StudioServer`].
+pub const MAX_STUDIO_TRACES: usize = 32;
 
 const INDEX_HTML: &str = include_str!("assets/index.html");
 const APP_JS: &str = include_str!("assets/app.js");
@@ -94,6 +100,9 @@ impl StudioServer {
         let token = sha256_bytes(seed.as_bytes())[..32].to_string();
         let rendered_index = INDEX_HTML.replace("__PARQSCOPE_TOKEN__", &token);
 
+        let mut initial_traces = initial_traces;
+        initial_traces.truncate(MAX_STUDIO_TRACES);
+
         let state = Arc::new(StudioState {
             traces: RwLock::new(initial_traces),
             token: token.clone(),
@@ -102,15 +111,24 @@ impl StudioServer {
 
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let state_loop = Arc::clone(&state);
+        let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_STUDIO_CONNECTIONS));
 
         let join_handle = tokio::spawn(async move {
             loop {
+                let permit = tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    res = Arc::clone(&conn_limit).acquire_owned() => match res {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    },
+                };
                 tokio::select! {
                     _ = &mut shutdown_rx => break,
                     accepted = listener.accept() => {
                         let Ok((stream, _)) = accepted else { continue };
                         let st = Arc::clone(&state_loop);
                         tokio::spawn(async move {
+                            let _permit = permit;
                             let io = TokioIo::new(stream);
                             let svc = service_fn(move |req| handle_studio_req(req, Arc::clone(&st)));
                             let _ = http1::Builder::new()
@@ -232,7 +250,9 @@ async fn handle_studio_req(
             match run_demo(rows, rg_rows, &[], NetworkProfile::local()).await {
                 Ok(reports) => {
                     if let Ok(mut guard) = state.traces.write() {
-                        *guard = reports.clone();
+                        let mut bounded = reports.clone();
+                        bounded.truncate(MAX_STUDIO_TRACES);
+                        *guard = bounded;
                     }
                     Ok(json_resp(StatusCode::OK, &json!({ "traces": reports })))
                 }
@@ -301,6 +321,7 @@ async fn handle_studio_req(
                 Ok(report) => {
                     if let Ok(mut guard) = state.traces.write() {
                         guard.insert(0, report.clone());
+                        guard.truncate(MAX_STUDIO_TRACES);
                     }
                     let val = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
                     Ok(json_resp(StatusCode::OK, &val))
@@ -359,16 +380,23 @@ async fn read_bounded_body(req: Request<Incoming>) -> std::result::Result<Bytes,
 }
 
 fn asset_resp(status: StatusCode, content_type: &'static str, body: Bytes) -> Response<StudioBody> {
-    Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, content_type)
-        .header(header::CONTENT_LENGTH, body.len().to_string())
-        .header(header::CONTENT_SECURITY_POLICY, CSP_HEADER)
-        .header("X-Content-Type-Options", "nosniff")
-        .header("X-Frame-Options", "DENY")
-        .header(header::CACHE_CONTROL, "no-store")
-        .body(Full::new(body))
-        .expect("static Studio response must build")
+    let content_len = body.len();
+    let mut resp = Response::new(Full::new(body));
+    *resp.status_mut() = status;
+    let headers = resp.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(content_len));
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(CSP_HEADER),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
 }
 
 fn json_resp(status: StatusCode, val: &serde_json::Value) -> Response<StudioBody> {

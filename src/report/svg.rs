@@ -102,17 +102,25 @@ fn palette(theme: CardTheme) -> Palette {
 
 /// Renders a shareable SVG card for one or multiple traces (comparison mode when `reports.len() > 1`).
 pub fn render_svg_card(reports: &[TraceReport], theme: CardTheme) -> String {
-    if reports.is_empty() {
+    let Some(first) = reports.first() else {
         return String::new();
-    }
+    };
     let p = palette(theme);
     let width = 960_usize;
 
     let is_compare = reports.len() > 1;
+    let best = reports
+        .iter()
+        .min_by_key(|r| r.analysis.total_bytes_downloaded)
+        .unwrap_or(first);
+    let worst = reports
+        .iter()
+        .max_by_key(|r| r.analysis.total_bytes_downloaded)
+        .unwrap_or(first);
     let rows_count = if is_compare {
         reports.len()
     } else {
-        reports[0]
+        first
             .analysis
             .files
             .first()
@@ -179,14 +187,6 @@ pub fn render_svg_card(reports: &[TraceReport], theme: CardTheme) -> String {
 
     // Right-aligned hero badge pill
     let pill_text = if is_compare {
-        let best = reports
-            .iter()
-            .min_by_key(|r| r.analysis.total_bytes_downloaded)
-            .unwrap();
-        let worst = reports
-            .iter()
-            .max_by_key(|r| r.analysis.total_bytes_downloaded)
-            .unwrap();
         let ratio = if best.analysis.total_bytes_downloaded > 0 {
             worst.analysis.total_bytes_downloaded as f64
                 / best.analysis.total_bytes_downloaded as f64
@@ -195,10 +195,7 @@ pub fn render_svg_card(reports: &[TraceReport], theme: CardTheme) -> String {
         };
         format!("{ratio:.1}x less HTTP I/O")
     } else {
-        format!(
-            "{:.1}% RG pruned",
-            reports[0].analysis.row_group_pruning_pct
-        )
+        format!("{:.1}% RG pruned", first.analysis.row_group_pruning_pct)
     };
     let pill_w = (pill_text.len() * 8 + 26).max(136);
     let pill_x = width - 28 - pill_w;
@@ -224,14 +221,6 @@ pub fn render_svg_card(reports: &[TraceReport], theme: CardTheme) -> String {
     let kpi_w = 216_usize;
     let kpi_gap = 13_usize;
     if is_compare {
-        let best = reports
-            .iter()
-            .min_by_key(|r| r.analysis.total_bytes_downloaded)
-            .unwrap();
-        let worst = reports
-            .iter()
-            .max_by_key(|r| r.analysis.total_bytes_downloaded)
-            .unwrap();
         let ratio = if best.analysis.total_bytes_downloaded > 0 {
             worst.analysis.total_bytes_downloaded as f64
                 / best.analysis.total_bytes_downloaded as f64
@@ -516,19 +505,11 @@ pub fn render_svg_card(reports: &[TraceReport], theme: CardTheme) -> String {
 
     // Structural Byte Breakdown panel (best/primary run)
     let bd_y = panel_y + heatmap_h + 10;
-    let bd_report = if is_compare {
-        reports
-            .iter()
-            .min_by_key(|r| r.analysis.total_bytes_downloaded)
-            .unwrap()
-    } else {
-        &reports[0]
-    };
+    let bd_report = if is_compare { best } else { first };
     draw_category_breakdown(&mut svg, &p, 28, bd_y, panel_w, bd_report);
 
     // Footer legend + provenance stamp
     let fy = height - 18;
-    let first = &reports[0];
     svg.push_str(&format!(
         r##"<rect x="28" y="{ly}" width="10" height="10" rx="2" fill="{c0}"/>
 <text x="43" y="{fy}" class="sans" font-size="11" fill="{muted}">0%</text>

@@ -1,4 +1,9 @@
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
+//! `parqscope` CLI binary entrypoint for tracing, comparing, optimizing, and CI-gating
+//! Parquet HTTP Range I/O.
 
 use std::process::ExitCode;
 

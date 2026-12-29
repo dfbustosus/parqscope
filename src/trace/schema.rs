@@ -360,6 +360,27 @@ const TRACE_REPORT_JSON_SCHEMA_STR: &str = r#"{
 
 /// Emits the formal Draft 2020-12 JSON Schema describing [`TraceReport`] v1.
 pub fn trace_report_json_schema() -> Value {
-    serde_json::from_str(TRACE_REPORT_JSON_SCHEMA_STR)
-        .expect("static TraceReport JSON schema must be valid JSON")
+    serde_json::from_str(TRACE_REPORT_JSON_SCHEMA_STR).unwrap_or_else(|_| serde_json::json!({}))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    #[test]
+    fn trace_report_schema_parses_and_matches_docs_schema() {
+        let schema = trace_report_json_schema();
+        assert!(schema.is_object());
+        assert_eq!(
+            schema.get("$schema").and_then(Value::as_str),
+            Some("https://json-schema.org/draft/2020-12/schema")
+        );
+
+        let docs_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/schema.json");
+        let docs_text = std::fs::read_to_string(&docs_path).unwrap();
+        let docs_schema: Value = serde_json::from_str(&docs_text).unwrap();
+        assert_eq!(schema, docs_schema);
+    }
 }

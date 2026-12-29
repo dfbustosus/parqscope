@@ -14,13 +14,19 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, oneshot, Semaphore};
 
 use crate::error::{Error, Result};
 use crate::parquet_map::{decode_parquet_file, ParquetFileMap};
 use crate::server::handler::{handle_request, ServedFile, ServerState};
 use crate::server::recorder::TraceRecorder;
 use crate::trace::events::{HttpRequestEvent, NetworkProfile};
+
+/// Maximum concurrent HTTP connections accepted by a [`ParquetServer`].
+pub const MAX_CONCURRENT_CONNECTIONS: usize = 128;
+
+/// Maximum directory recursion depth permitted when walking dataset directories.
+pub const MAX_WALK_DEPTH: usize = 32;
 
 /// Running loopback HTTP Range server handle.
 pub struct ParquetServer {
@@ -70,9 +76,17 @@ impl ParquetServer {
 
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let state_loop = Arc::clone(&state);
+        let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
 
         let join_handle = tokio::spawn(async move {
             loop {
+                let permit = tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    res = Arc::clone(&conn_limit).acquire_owned() => match res {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    },
+                };
                 tokio::select! {
                     _ = &mut shutdown_rx => break,
                     accept = listener.accept() => {
@@ -82,6 +96,7 @@ impl ParquetServer {
                         let conn_id = state_loop.recorder.next_connection_id();
                         let state_conn = Arc::clone(&state_loop);
                         tokio::spawn(async move {
+                            let _permit = permit;
                             let io = TokioIo::new(stream);
                             let svc = service_fn(move |req| {
                                 handle_request(req, Arc::clone(&state_conn), conn_id)
@@ -204,7 +219,7 @@ fn collect_served_files(path: &Path) -> Result<BTreeMap<String, ServedFile>> {
 
     if path.is_dir() {
         let mut found = Vec::new();
-        walk_dataset_files(path, path, &mut found)?;
+        walk_dataset_files(path, path, 0, &mut found)?;
         found.sort();
         for (rel, disk_path, is_parquet) in found {
             if is_parquet {
@@ -264,13 +279,17 @@ fn is_lakehouse_metadata_file(path: &Path) -> bool {
 fn walk_dataset_files(
     root: &Path,
     dir: &Path,
+    depth: usize,
     out: &mut Vec<(String, PathBuf, bool)>,
 ) -> Result<()> {
+    if depth > MAX_WALK_DEPTH {
+        return Ok(());
+    }
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let p = entry.path();
         if p.is_dir() {
-            walk_dataset_files(root, &p, out)?;
+            walk_dataset_files(root, &p, depth + 1, out)?;
         } else {
             let is_parquet = p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
                 e.eq_ignore_ascii_case("parquet") || e.eq_ignore_ascii_case("parq")
@@ -702,5 +721,24 @@ mod tests {
                 .any(|d| d.code == "ICEBERG_DELETE_AMPLIFICATION"),
             "should fire ICEBERG_DELETE_AMPLIFICATION when delete bytes >= 20%"
         );
+    }
+
+    #[test]
+    fn walk_dataset_files_enforces_max_walk_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cursor = dir.path().to_path_buf();
+        for i in 0..=(MAX_WALK_DEPTH + 2) {
+            cursor.push(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&cursor).unwrap();
+        // File deeper than MAX_WALK_DEPTH must be skipped safely.
+        std::fs::write(cursor.join("too_deep.parquet"), b"PAR1PAR1").unwrap();
+        // File at root (depth 0) must be discovered.
+        std::fs::write(dir.path().join("shallow.parquet"), b"PAR1PAR1").unwrap();
+
+        let mut found = Vec::new();
+        walk_dataset_files(dir.path(), dir.path(), 0, &mut found).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, "shallow.parquet");
     }
 }

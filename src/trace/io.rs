@@ -15,6 +15,9 @@ use crate::trace::schema::TraceReport;
 /// Prefix used by zero-backend Web Studio permalinks.
 pub const SHARE_PREFIX: &str = "v1.";
 
+/// Maximum accepted byte size of a trace JSON file loaded from disk (64 MiB).
+pub const MAX_TRACE_JSON_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Writes a [`TraceReport`] as pretty-printed JSON to `path`.
 pub fn save_trace_json(path: &Path, report: &TraceReport) -> Result<()> {
     let json = serde_json::to_string_pretty(report)?;
@@ -22,8 +25,17 @@ pub fn save_trace_json(path: &Path, report: &TraceReport) -> Result<()> {
     Ok(())
 }
 
-/// Loads a [`TraceReport`] from a JSON file on disk.
+/// Loads a [`TraceReport`] from a JSON file on disk, enforcing [`MAX_TRACE_JSON_BYTES`].
 pub fn load_trace_json(path: &Path) -> Result<TraceReport> {
+    let meta = std::fs::metadata(path)?;
+    if meta.len() > MAX_TRACE_JSON_BYTES {
+        return Err(Error::Config(format!(
+            "trace JSON file `{}` is {} bytes, exceeding maximum allowed size of {} bytes",
+            path.display(),
+            meta.len(),
+            MAX_TRACE_JSON_BYTES
+        )));
+    }
     let text = std::fs::read_to_string(path)?;
     let report: TraceReport = serde_json::from_str(&text)?;
     Ok(report)
@@ -60,4 +72,22 @@ pub fn decode_share_token(token: &str) -> Result<TraceReport> {
     limited.read_to_end(&mut raw)?;
     let report: TraceReport = serde_json::from_slice(&raw)?;
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_trace_json_rejects_files_exceeding_max_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oversized.json");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_TRACE_JSON_BYTES + 1).unwrap();
+        drop(file);
+
+        let err = load_trace_json(&path).unwrap_err();
+        assert!(matches!(err, Error::Config(_)));
+        assert!(err.to_string().contains("exceeding maximum allowed size"));
+    }
 }

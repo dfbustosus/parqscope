@@ -9,6 +9,9 @@ use tokio::sync::broadcast;
 
 use crate::trace::events::{ByteRange, HttpRequestEvent};
 
+/// Maximum number of HTTP request events retained in memory per [`TraceRecorder`].
+pub const MAX_RECORDED_EVENTS: usize = 100_000;
+
 /// Records every HTTP request served by a [`crate::server::ParquetServer`].
 #[derive(Debug, Clone)]
 pub struct TraceRecorder {
@@ -20,6 +23,7 @@ struct RecorderInner {
     origin: Instant,
     next_seq: AtomicU64,
     next_conn: AtomicU64,
+    dropped_events: AtomicU64,
     events: Mutex<Vec<HttpRequestEvent>>,
     live_tx: broadcast::Sender<HttpRequestEvent>,
 }
@@ -39,6 +43,7 @@ impl TraceRecorder {
                 origin: Instant::now(),
                 next_seq: AtomicU64::new(1),
                 next_conn: AtomicU64::new(1),
+                dropped_events: AtomicU64::new(0),
                 events: Mutex::new(Vec::new()),
                 live_tx,
             }),
@@ -60,12 +65,24 @@ impl TraceRecorder {
         u64::try_from(self.inner.origin.elapsed().as_micros()).unwrap_or(u64::MAX)
     }
 
-    /// Appends a completed request event and broadcasts it to live subscribers.
+    /// Appends a completed request event (up to [`MAX_RECORDED_EVENTS`]) and broadcasts it
+    /// to live subscribers.
     pub fn record(&self, event: HttpRequestEvent) {
-        let _ = self.inner.live_tx.send(event.clone());
-        if let Ok(mut guard) = self.inner.events.lock() {
-            guard.push(event);
+        if self.inner.live_tx.receiver_count() > 0 {
+            let _ = self.inner.live_tx.send(event.clone());
         }
+        if let Ok(mut guard) = self.inner.events.lock() {
+            if guard.len() < MAX_RECORDED_EVENTS {
+                guard.push(event);
+            } else {
+                self.inner.dropped_events.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Returns the number of events dropped after reaching [`MAX_RECORDED_EVENTS`].
+    pub fn dropped_events(&self) -> u64 {
+        self.inner.dropped_events.load(Ordering::Relaxed)
     }
 
     /// Subscribes to live request events as they finish.
@@ -85,11 +102,13 @@ impl TraceRecorder {
         events
     }
 
-    /// Clears recorded events (useful between warmup and measured runs).
+    /// Clears recorded events and resets the dropped-event counter (useful between warmup
+    /// and measured runs).
     pub fn clear(&self) {
         if let Ok(mut guard) = self.inner.events.lock() {
             guard.clear();
         }
+        self.inner.dropped_events.store(0, Ordering::Relaxed);
     }
 }
 
@@ -192,5 +211,43 @@ impl InFlightTracker {
 impl Drop for InFlightTracker {
     fn drop(&mut self) {
         self.finish();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_event(seq: u64) -> HttpRequestEvent {
+        HttpRequestEvent {
+            seq,
+            connection_id: 1,
+            method: String::new(),
+            path: String::new(),
+            status: 206,
+            range_header: None,
+            ranges: Vec::new(),
+            requested_bytes: 0,
+            delivered_bytes: 0,
+            aborted: false,
+            t_start_us: 0,
+            ttfb_us: 0,
+            duration_us: 0,
+            user_agent: None,
+        }
+    }
+
+    #[test]
+    fn caps_recorded_events_and_counts_drops() {
+        let recorder = TraceRecorder::new();
+        for seq in 1..=(MAX_RECORDED_EVENTS as u64 + 7) {
+            recorder.record(dummy_event(seq));
+        }
+        assert_eq!(recorder.snapshot().len(), MAX_RECORDED_EVENTS);
+        assert_eq!(recorder.dropped_events(), 7);
+
+        recorder.clear();
+        assert!(recorder.snapshot().is_empty());
+        assert_eq!(recorder.dropped_events(), 0);
     }
 }
