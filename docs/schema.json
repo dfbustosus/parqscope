@@ -9,6 +9,75 @@
           "minimum": 0,
           "type": "integer"
         },
+        "lakehouse": {
+          "description": "Optional multi-file, Apache Iceberg, or Delta Lake control-plane HTTP I/O attribution.",
+          "properties": {
+            "categories": {
+              "type": "array"
+            },
+            "data_files_total": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "data_files_touched": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "delete_file_bytes_downloaded": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "delete_file_request_count": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "file_pruning_pct": {
+              "type": "number"
+            },
+            "format": {
+              "enum": [
+                "iceberg",
+                "delta",
+                "hive_partitioned",
+                "parquet_dataset"
+              ],
+              "type": "string"
+            },
+            "metadata_bytes_downloaded": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "metadata_bytes_pct": {
+              "type": "number"
+            },
+            "metadata_request_count": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "metadata_request_pct": {
+              "type": "number"
+            },
+            "metadata_waves": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "format",
+            "data_files_total",
+            "data_files_touched",
+            "file_pruning_pct",
+            "metadata_request_count",
+            "metadata_bytes_downloaded",
+            "metadata_waves",
+            "metadata_request_pct",
+            "metadata_bytes_pct",
+            "delete_file_request_count",
+            "delete_file_bytes_downloaded",
+            "categories"
+          ],
+          "type": "object"
+        },
         "projected_s3_rtt_ms": {
           "minimum": 0,
           "type": "integer"
