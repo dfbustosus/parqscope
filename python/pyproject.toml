@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "parqscope"
-version = "0.1.0"
+version = "0.2.0"
 description = "Visualize, compare, and CI-gate what SQL and dataframe engines actually download from Parquet files over HTTP."
 readme = "README.md"
 license = "Apache-2.0"
