@@ -13,6 +13,7 @@ use crate::engines::{detect_engines, EngineKind};
 use crate::error::Result;
 use crate::gates::{evaluate_gate, SloPolicy};
 use crate::mcp::schema::tool_definitions;
+use crate::optimize::{run_optimize, CodecChoice, OptimizeOptions};
 use crate::parquet_map::{decode_parquet_file, ParquetFileMap};
 use crate::runner::{run_demo, trace_query, TraceRunOptions};
 use crate::trace::{load_trace_json, NetworkProfile, TraceReport};
@@ -246,6 +247,112 @@ async fn dispatch_tool(name: &str, args: &Value) -> Value {
             let verdict = evaluate_gate(&cand, Some(&base), &policy);
             tool_json(&json!({ "diff": diff, "verdict": verdict }))
         }
+        "parqscope_optimize" => {
+            let Some(path) = args.get("path").and_then(Value::as_str) else {
+                return tool_error("missing required argument `path`");
+            };
+            let Some(query) = args.get("query").and_then(Value::as_str) else {
+                return tool_error("missing required argument `query`");
+            };
+            let engine_str = args.get("engine").and_then(Value::as_str).unwrap_or("auto");
+            let engine = match resolve_mcp_engine(engine_str) {
+                Ok(e) => e,
+                Err(e) => return tool_error(&e),
+            };
+            let sort_by: Vec<String> = args
+                .get("sort_by")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let codecs: Vec<CodecChoice> = match args.get("codecs").and_then(Value::as_array) {
+                Some(arr) => {
+                    let mut parsed = Vec::new();
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            match CodecChoice::parse(s) {
+                                Ok(c) => parsed.push(c),
+                                Err(e) => return tool_error(&e.to_string()),
+                            }
+                        }
+                    }
+                    parsed
+                }
+                None => vec![CodecChoice::Snappy, CodecChoice::Gzip],
+            };
+            let row_group_rows = args
+                .get("row_group_rows")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize);
+            let test_bloom = args.get("bloom").and_then(Value::as_bool).unwrap_or(false);
+            let queries_per_day = args
+                .get("queries_per_day")
+                .and_then(Value::as_u64)
+                .unwrap_or(10_000);
+            let out_parquet = args.get("out").and_then(Value::as_str).map(PathBuf::from);
+
+            match run_optimize(&OptimizeOptions {
+                input_path: PathBuf::from(path),
+                query: query.to_string(),
+                engine,
+                custom_cmd: None,
+                sort_by,
+                codecs,
+                row_group_rows,
+                test_bloom,
+                queries_per_day,
+                network_profile: NetworkProfile::local(),
+                out_parquet,
+            })
+            .await
+            {
+                Ok(report) => {
+                    let compact_candidates: Vec<Value> = report
+                        .candidates
+                        .iter()
+                        .map(|c| {
+                            json!({
+                                "spec": c.spec,
+                                "file_size_bytes": c.file_size_bytes,
+                                "num_row_groups": c.num_row_groups,
+                                "bytes_downloaded": c.bytes_downloaded,
+                                "http_requests": c.http_requests,
+                                "serial_waves": c.serial_waves,
+                                "projected_s3_rtt_ms": c.projected_s3_rtt_ms,
+                                "row_group_pruning_pct": c.row_group_pruning_pct,
+                                "overlap_pct": c.overlap_pct,
+                                "bytes_saved": c.bytes_saved,
+                                "bytes_reduction_pct": c.bytes_reduction_pct,
+                                "speedup_factor": c.speedup_factor,
+                                "parity_verified": c.parity_verified
+                            })
+                        })
+                        .collect();
+                    tool_json(&json!({
+                        "input_file": report.input_file,
+                        "input_file_size_bytes": report.input_file_size_bytes,
+                        "engine": report.engine,
+                        "inferred_sort_columns": report.inferred_sort_columns,
+                        "baseline": {
+                            "bytes_downloaded": report.baseline.analysis.total_bytes_downloaded,
+                            "http_requests": report.baseline.analysis.http_request_count,
+                            "serial_waves": report.baseline.analysis.serial_waves,
+                            "row_group_pruning_pct": report.baseline.analysis.row_group_pruning_pct,
+                            "result_sha256": report.baseline.engine.result_sha256
+                        },
+                        "candidates": compact_candidates,
+                        "recommended_index": report.recommended_index,
+                        "written_output_path": report.written_output_path,
+                        "cost_projections": report.cost_projections
+                    }))
+                }
+                Err(e) => tool_error(&e.to_string()),
+            }
+        }
         other => tool_error(&format!("unknown tool `{other}`")),
     }
 }
@@ -348,7 +455,7 @@ mod tests {
         let list = handle_rpc_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
             .await
             .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 5);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 6);
 
         let doc = handle_rpc_line(
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"parqscope_doctor","arguments":{}}}"#,
