@@ -1,6 +1,24 @@
+# Pre-commit hook definitions for parqscope Parquet HTTP egress regression gates.
+#
+# Example .pre-commit-config.yaml:
+#   repos:
+#     - repo: https://github.com/dfbustosus/parqscope
+#       rev: v0.2.0
+#       hooks:
+#         - id: parqscope-gate
+#           args:
+#             - data/sales.parquet
+#             - --query
+#             - "SELECT COUNT(*), SUM(amount) FROM data WHERE event_date = 20250115"
+#             - --slo
+#             - "max_bytes_mib=1.0,max_overlap_pct=0,min_pruning_pct=85,max_full_scans=0"
+#             - --fail-on-overlap
+
 - id: parqscope-gate
-  name: parqscope Parquet I/O regression check
-  description: Run parqscope SLO / baseline checks before commit or push
-  entry: parqscope
+  name: parqscope Parquet egress regression gate
+  description: Run parqscope HTTP Range SLO and baseline regression checks on Parquet datasets before committing.
+  entry: parqscope run
   language: system
+  files: \.(parquet|sql|toml)$
   pass_filenames: false
+  require_serial: true

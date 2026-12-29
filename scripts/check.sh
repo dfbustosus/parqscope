@@ -18,9 +18,14 @@ fi
 
 cargo test --locked --doc --all-features
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --all-features --no-deps
+cargo check --locked --examples
 cargo run --locked --quiet -- --schema | diff -u docs/schema.json -
 cargo bench --locked --no-run
 cargo build --locked --all-features
+
+if [ -f python/tests/test_sdk.py ]; then
+    python3 -m unittest python/tests/test_sdk.py -v
+fi
 
 if [ -f tests/contracts.py ]; then
     python3 tests/contracts.py

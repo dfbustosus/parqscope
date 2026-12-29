@@ -8,6 +8,9 @@ $Version = if ($env:PARQSCOPE_VERSION) { $env:PARQSCOPE_VERSION } else {
 $Target = "x86_64-pc-windows-msvc"
 $Archive = "parqscope-$Version-$Target.zip"
 $BaseUrl = "https://github.com/$Repo/releases/download/$Version"
+$InstallDir = if ($env:PARQSCOPE_INSTALL_DIR) { $env:PARQSCOPE_INSTALL_DIR } else {
+    Join-Path $env:LOCALAPPDATA "parqscope\bin"
+}
 $Tmp = New-Item -ItemType Directory -Path (Join-Path ([System.IO.Path]::GetTempPath()) ("parqscope-" + [System.Guid]::NewGuid()))
 
 try {
@@ -20,10 +23,18 @@ try {
         throw "SHA-256 mismatch for $Archive"
     }
 
-    $Dest = Join-Path $env:LOCALAPPDATA "parqscope\bin"
-    New-Item -ItemType Directory -Force -Path $Dest | Out-Null
-    Expand-Archive -Path (Join-Path $Tmp $Archive) -DestinationPath $Dest -Force
-    Write-Host "Installed parqscope to $Dest\parqscope.exe"
+    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+    Expand-Archive -Path (Join-Path $Tmp $Archive) -DestinationPath $InstallDir -Force
+    Write-Host "Installed parqscope $Version to $InstallDir\parqscope.exe"
+
+    $PathEntries = ($env:PATH -split ';') | ForEach-Object { $_.Trim().TrimEnd('\') }
+    if ($PathEntries -notcontains $InstallDir.TrimEnd('\')) {
+        Write-Host ""
+        Write-Host "Add to PATH (current session):"
+        Write-Host "  `$env:PATH = `"$InstallDir;`$env:PATH`""
+        Write-Host "Add to PATH (persistent user PATH):"
+        Write-Host "  [Environment]::SetEnvironmentVariable('Path', `"$InstallDir;`$([Environment]::GetEnvironmentVariable('Path', 'User'))`", 'User')"
+    }
 } finally {
     Remove-Item -Recurse -Force $Tmp -ErrorAction SilentlyContinue
 }

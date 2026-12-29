@@ -1,0 +1,57 @@
+# parqscope.toml — Project-level defaults and named CI/cloud/optimizer profiles.
+#
+# Place this file as `parqscope.toml` at your repository root.
+# `parqscope` auto-discovers it in the current directory, and named profiles can
+# be selected with `--profile <name>`. Explicit CLI flags always override config.
+#
+# Supported keys (in `[defaults]` or `[profiles.<name>]`):
+#   engine                  : "auto" | "duckdb" | "polars" | "datafusion" | "pyarrow" | "clickhouse" | "probe"
+#   net_profile             : "local" | "s3-same-region" | "s3-cross-region" | "wan"
+#   slo                     : comma-separated SLO clauses (see docs/guide/ci-gates.md)
+#   repeat                  : cold measured iterations (reports median + dispersion)
+#   fail_on_overlap         : fail with exit code 2 if any overlapping bytes are fetched
+#   verify_results          : compute canonical result_sha256 for cross-engine/baseline parity
+#   max_bytes_regression    : max allowed downloaded-bytes regression % vs --baseline
+#   max_requests_regression : max allowed HTTP request count regression % vs --baseline
+#   queries_per_day         : daily query volume for monthly/annual S3/R2/GCS USD projections
+#   codecs                  : compression codecs benchmarked by `parqscope optimize`
+#   row_group_rows          : target rows per Parquet row group for `parqscope optimize`
+#   bloom                   : also benchmark split-block Bloom filters on sort keys
+
+[defaults]
+engine = "auto"
+net_profile = "local"
+repeat = 1
+fail_on_overlap = false
+verify_results = true
+
+# Strict pull-request regression gate for CI pipelines (`parqscope run ... --profile ci`)
+[profiles.ci]
+engine = "auto"
+net_profile = "s3-same-region"
+slo = "max_bytes_mib=1.0,max_http_requests=15,max_overlap_pct=0,min_pruning_pct=85,max_full_scans=0,max_serial_waves=6,max_coalescing_gap_pct=10"
+repeat = 3
+fail_on_overlap = true
+verify_results = true
+max_bytes_regression = 15.0
+max_requests_regression = 25.0
+
+# Production AWS S3 / cross-region latency simulation (`parqscope run ... --profile s3_prod`)
+[profiles.s3_prod]
+engine = "duckdb"
+net_profile = "s3-cross-region"
+slo = "max_bytes_mib=2.0,max_overlap_pct=0,min_pruning_pct=80,max_full_scans=0,max_serial_waves=8"
+repeat = 3
+fail_on_overlap = true
+verify_results = true
+queries_per_day = 50_000
+
+# Counterfactual layout optimization defaults (`parqscope optimize ... --profile optimize`)
+[profiles.optimize]
+engine = "auto"
+net_profile = "s3-same-region"
+queries_per_day = 10_000
+codecs = ["snappy", "lz4", "gzip"]
+row_group_rows = 32_768
+bloom = true
+verify_results = true

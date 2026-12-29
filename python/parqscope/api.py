@@ -15,7 +15,7 @@ import urllib.request
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Sequence, Union
 
 __version__ = "0.2.0"
 _REPO = "dfbustosus/parqscope"
@@ -52,6 +52,10 @@ class TraceResult:
         return int(self.raw["analysis"]["http_request_count"])
 
     @property
+    def full_get_count(self) -> int:
+        return int(self.raw["analysis"].get("full_get_count", 0))
+
+    @property
     def serial_waves(self) -> int:
         return int(self.raw["analysis"].get("serial_waves", 0))
 
@@ -70,6 +74,11 @@ class TraceResult:
     @property
     def diagnostics(self) -> List[Dict[str, Any]]:
         return list(self.raw["analysis"].get("diagnostics", []))
+
+    @property
+    def lakehouse(self) -> Optional[Dict[str, Any]]:
+        val = self.raw["analysis"].get("lakehouse")
+        return dict(val) if isinstance(val, dict) else None
 
     @property
     def wall_time_ms(self) -> int:
@@ -182,11 +191,23 @@ def find_binary() -> str:
         ) from exc
 
 
-def doctor() -> Dict[str, Any]:
+def _resolve_binary(binary: Optional[Union[str, Path]]) -> str:
+    if binary is not None:
+        return str(binary)
+    return find_binary()
+
+
+def _format_csv_arg(value: Union[str, Sequence[Any]]) -> str:
+    if isinstance(value, str):
+        return value
+    return ",".join(str(item) for item in value)
+
+
+def doctor(*, binary: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
     """Discovers locally installed query engines and versions."""
-    binary = find_binary()
+    exe = _resolve_binary(binary)
     proc = subprocess.run(
-        [binary, "doctor", "--json"],
+        [exe, "doctor", "--json"],
         capture_output=True,
         text=True,
         check=False,
@@ -196,11 +217,15 @@ def doctor() -> Dict[str, Any]:
     return json.loads(proc.stdout)
 
 
-def inspect(path: Union[str, Path]) -> Dict[str, Any]:
+def inspect(
+    path: Union[str, Path],
+    *,
+    binary: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
     """Decodes the structural Parquet byte-offset map of `path`."""
-    binary = find_binary()
+    exe = _resolve_binary(binary)
     proc = subprocess.run(
-        [binary, "inspect", str(path), "--json"],
+        [exe, "inspect", str(path), "--json"],
         capture_output=True,
         text=True,
         check=False,
@@ -221,13 +246,14 @@ def trace(
     fail_on_overlap: bool = False,
     repeat: int = 1,
     verify_results: bool = True,
+    binary: Optional[Union[str, Path]] = None,
 ) -> TraceResult:
     """Runs a traced SQL query over HTTP Range requests and returns a :class:`TraceResult`."""
-    binary = find_binary()
+    exe = _resolve_binary(binary)
     with tempfile.TemporaryDirectory(prefix="parqscope-py-") as tmpdir:
         out_json = Path(tmpdir) / "trace.json"
         cmd = [
-            binary,
+            exe,
             "run",
             str(path),
             "--query",
@@ -266,9 +292,10 @@ def compare(
     max_bytes_regression: Optional[float] = None,
     max_requests_regression: Optional[float] = None,
     fail_on_overlap: bool = False,
+    binary: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
     """Compares two traces (paths or :class:`TraceResult` objects) and evaluates optional gates."""
-    binary = find_binary()
+    exe = _resolve_binary(binary)
     with tempfile.TemporaryDirectory(prefix="parqscope-cmp-") as tmpdir:
         tmp = Path(tmpdir)
         if isinstance(baseline, TraceResult):
@@ -283,7 +310,7 @@ def compare(
             cand_path = Path(candidate)
 
         sarif_path = tmp / "compare.sarif"
-        cmd = [binary, "compare", str(base_path), str(cand_path), "--sarif", str(sarif_path)]
+        cmd = [exe, "compare", str(base_path), str(cand_path), "--sarif", str(sarif_path)]
         if slo:
             cmd.extend(["--slo", slo])
         if max_bytes_regression is not None:
@@ -305,3 +332,154 @@ def compare(
             "summary": proc.stdout,
             "sarif": sarif,
         }
+
+
+def optimize(
+    path: Union[str, Path],
+    query: str,
+    *,
+    engine: str = "auto",
+    cmd: Optional[str] = None,
+    sort_by: Optional[Union[str, Sequence[str]]] = None,
+    codecs: Optional[Union[str, Sequence[str]]] = None,
+    row_group_rows: Optional[Union[int, Sequence[int]]] = None,
+    bloom: bool = False,
+    queries_per_day: int = 10000,
+    net_profile: str = "s3-same-region",
+    out: Optional[Union[str, Path]] = None,
+    binary: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
+    """Counterfactually optimizes Parquet physical layout and returns the JSON report."""
+    exe = _resolve_binary(binary)
+    with tempfile.TemporaryDirectory(prefix="parqscope-opt-") as tmpdir:
+        out_json = Path(tmpdir) / "optimize.json"
+        cli_cmd = [
+            exe,
+            "optimize",
+            str(path),
+            "--query",
+            query,
+            "--engine",
+            engine,
+            "--queries-per-day",
+            str(int(queries_per_day)),
+            "--net-profile",
+            net_profile,
+            "--json",
+            str(out_json),
+        ]
+        if cmd:
+            cli_cmd.extend(["--cmd", cmd])
+        if sort_by:
+            formatted = _format_csv_arg(sort_by)
+            if formatted:
+                cli_cmd.extend(["--sort-by", formatted])
+        if codecs:
+            formatted = _format_csv_arg(codecs)
+            if formatted:
+                cli_cmd.extend(["--codecs", formatted])
+        if row_group_rows is not None:
+            if isinstance(row_group_rows, int):
+                cli_cmd.extend(["--row-group-rows", str(row_group_rows)])
+            else:
+                formatted = _format_csv_arg(row_group_rows)
+                if formatted:
+                    cli_cmd.extend(["--row-group-rows", formatted])
+        if bloom:
+            cli_cmd.append("--bloom")
+        if out is not None:
+            cli_cmd.extend(["--out", str(out)])
+
+        proc = subprocess.run(cli_cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise ParqscopeError(
+                proc.stderr.strip() or f"parqscope optimize exited {proc.returncode}"
+            )
+        return json.loads(out_json.read_text(encoding="utf-8"))
+
+
+def demo(
+    *,
+    rows: int = 65536,
+    row_group_rows: int = 4096,
+    engine: str = "auto",
+    binary: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
+    """Runs the built-in sorted-vs-shuffled Parquet HTTP Range demo and returns parsed JSON."""
+    exe = _resolve_binary(binary)
+    with tempfile.TemporaryDirectory(prefix="parqscope-demo-") as tmpdir:
+        out_json = Path(tmpdir) / "demo.json"
+        cli_cmd = [
+            exe,
+            "demo",
+            "--rows",
+            str(int(rows)),
+            "--row-group-rows",
+            str(int(row_group_rows)),
+            "--json",
+            str(out_json),
+        ]
+        if engine and engine.strip().lower() != "auto":
+            cli_cmd.extend(["--engines", engine.strip()])
+
+        proc = subprocess.run(cli_cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise ParqscopeError(proc.stderr.strip() or f"parqscope demo exited {proc.returncode}")
+        data = json.loads(out_json.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return {"runs": data}
+        return data
+
+
+def assert_gate_passes(verdict: Dict[str, Any]) -> None:
+    """Asserts that a CI gate verdict passed, raising a clear AssertionError for pytest."""
+    if verdict.get("passed", False):
+        return
+
+    bullets: List[str] = []
+
+    # 1. Structured GateVerdict `checks` list (from Rust/MCP JSON or custom fixtures)
+    checks = verdict.get("checks")
+    if isinstance(checks, list):
+        for chk in checks:
+            if isinstance(chk, dict) and not chk.get("passed", False):
+                rule = chk.get("rule", "gate.check")
+                msg = chk.get("message", "threshold violated")
+                bullets.append(f"  - {rule}: {msg}")
+
+    # 2. SARIF 2.1.0 gate violations emitted by `parqscope compare`
+    if not bullets:
+        sarif = verdict.get("sarif")
+        if isinstance(sarif, dict):
+            runs = sarif.get("runs") or []
+            results = runs[0].get("results", []) if runs and isinstance(runs[0], dict) else []
+            gate_errors = [
+                r
+                for r in results
+                if isinstance(r, dict)
+                and r.get("level") == "error"
+                and str(r.get("ruleId", "")).startswith(("slo.", "baseline."))
+            ]
+            selected = gate_errors or [
+                r for r in results if isinstance(r, dict) and r.get("level") == "error"
+            ]
+            for res in selected:
+                rule_id = res.get("ruleId", "gate.violation")
+                text = (res.get("message") or {}).get("text", "failed")
+                bullets.append(f"  - {rule_id}: {text}")
+
+    # 3. Terminal summary `[FAIL]` lines from `parqscope compare` stdout
+    if not bullets:
+        summary = str(verdict.get("summary", "") or "")
+        for line in summary.splitlines():
+            stripped = line.strip()
+            if "[FAIL]" in stripped:
+                bullets.append(f"  - {stripped}")
+        if not bullets and summary.strip():
+            bullets.append(f"  - {summary.strip().splitlines()[-1]}")
+
+    if not bullets:
+        exit_code = verdict.get("exit_code", "unknown")
+        bullets.append(f"  - gate returned passed=False (exit_code={exit_code})")
+
+    raise AssertionError("parqscope CI gate failed:\n" + "\n".join(bullets))
