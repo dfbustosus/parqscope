@@ -4,10 +4,17 @@
 //! Streams upstream response bodies directly in constant O(1) memory using
 //! `reqwest`'s byte stream + [`InFlightTracker`], preserving exact upstream TTFB
 //! and mid-stream client abort accounting.
+//!
+//! While streaming, passively captures a bounded tail window (up to 4 MiB per
+//! object, max 64 objects) of intercepted Parquet responses so `parqscope proxy`
+//! decodes full `[0, file_size)` [`ParquetFileMap`]s (Thrift footer + optional
+//! Page Indexes) with **zero extra upstream egress** and produces complete
+//! [`TraceReport`] heatmaps, causal RTT waves, and 12 diagnostics.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
@@ -23,15 +30,184 @@ use tokio::net::TcpListener;
 use tokio::sync::{broadcast, oneshot};
 
 use crate::error::{Error, Result};
+use crate::parquet_map::{decode_parquet_from_segments, ParquetFileMap};
 use crate::server::recorder::{InFlightTracker, TraceRecorder};
-use crate::trace::events::{ByteRange, HttpRequestEvent};
+use crate::trace::events::{ByteRange, EngineMetadata, HttpRequestEvent, NetworkProfile};
+use crate::trace::schema::TraceReport;
 
 type ProxyBody = http_body_util::combinators::UnsyncBoxBody<Bytes, std::io::Error>;
+
+/// Maximum trailing window per remote object captured passively for footer + Page Index decoding.
+const MAX_TAIL_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum total captured tail bytes retained per object (hard O(1) memory cap).
+const MAX_CAPTURED_BYTES_PER_OBJECT: usize = 4 * 1024 * 1024;
+/// Maximum distinct remote objects tracked simultaneously in the passive footer store.
+const MAX_TRACKED_OBJECTS: usize = 64;
+
+#[derive(Default)]
+struct ObjectTailBuffer {
+    file_size: u64,
+    etag: Option<String>,
+    segments: Vec<(u64, Bytes)>,
+    stored_bytes: usize,
+}
+
+#[derive(Default)]
+struct TailCaptureStore {
+    objects: Mutex<BTreeMap<String, ObjectTailBuffer>>,
+}
+
+impl TailCaptureStore {
+    fn record_segments(
+        &self,
+        path: &str,
+        file_size: u64,
+        etag: Option<String>,
+        new_segments: Vec<(u64, Bytes)>,
+    ) {
+        if new_segments.is_empty() || file_size < 12 {
+            return;
+        }
+        let mut guard = self
+            .objects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard.contains_key(path) && guard.len() >= MAX_TRACKED_OBJECTS {
+            return;
+        }
+        let entry = guard.entry(path.to_string()).or_default();
+        // Reset buffer if the remote object size or ETag changed (overwrite).
+        let version_changed = (entry.file_size != 0 && entry.file_size != file_size)
+            || (entry.etag.is_some() && etag.is_some() && entry.etag != etag);
+        if version_changed {
+            entry.segments.clear();
+            entry.stored_bytes = 0;
+        }
+        entry.file_size = file_size;
+        if etag.is_some() {
+            entry.etag = etag;
+        }
+
+        for (offset, bytes) in new_segments {
+            if bytes.is_empty() {
+                continue;
+            }
+            if entry.stored_bytes.saturating_add(bytes.len()) > MAX_CAPTURED_BYTES_PER_OBJECT {
+                // Keep the highest-offset segments closest to EOF (footer + trailer).
+                entry.segments.push((offset, bytes));
+                entry.segments.sort_by_key(|(off, _)| *off);
+                let mut total: usize = entry.segments.iter().map(|(_, b)| b.len()).sum();
+                while total > MAX_CAPTURED_BYTES_PER_OBJECT && entry.segments.len() > 1 {
+                    let removed = entry.segments.remove(0);
+                    total = total.saturating_sub(removed.1.len());
+                }
+                entry.stored_bytes = total;
+            } else {
+                entry.stored_bytes += bytes.len();
+                entry.segments.push((offset, bytes));
+            }
+        }
+    }
+
+    fn decode_all_maps(&self) -> Vec<ParquetFileMap> {
+        let guard = self
+            .objects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut maps = Vec::new();
+        for (path, buf) in guard.iter() {
+            if let Ok(map) = decode_parquet_from_segments(
+                path,
+                buf.file_size,
+                buf.etag.as_deref(),
+                &buf.segments,
+            ) {
+                maps.push(map);
+            }
+        }
+        maps
+    }
+}
+
+struct StreamTailCapture {
+    store: Arc<TailCaptureStore>,
+    path: String,
+    file_size: u64,
+    etag: Option<String>,
+    tail_window_start: u64,
+    cursor: u64,
+    collected: Vec<(u64, Bytes)>,
+    collected_bytes: usize,
+    committed: bool,
+}
+
+impl StreamTailCapture {
+    fn new(
+        store: Arc<TailCaptureStore>,
+        path: String,
+        range_start: u64,
+        file_size: u64,
+        etag: Option<String>,
+    ) -> Self {
+        let tail_window_start = file_size.saturating_sub(MAX_TAIL_WINDOW_BYTES);
+        Self {
+            store,
+            path,
+            file_size,
+            etag,
+            tail_window_start,
+            cursor: range_start,
+            collected: Vec::new(),
+            collected_bytes: 0,
+            committed: false,
+        }
+    }
+
+    fn observe_chunk(&mut self, chunk: &Bytes) {
+        let chunk_start = self.cursor;
+        let chunk_end = chunk_start.saturating_add(chunk.len() as u64);
+        self.cursor = chunk_end;
+
+        if chunk_end <= self.tail_window_start || chunk_start >= self.file_size {
+            return;
+        }
+        let lo = self.tail_window_start.saturating_sub(chunk_start) as usize;
+        let hi = (self.file_size.min(chunk_end) - chunk_start) as usize;
+        if hi <= lo {
+            return;
+        }
+        let slice = chunk.slice(lo..hi);
+        let slice_len = slice.len();
+        if self.collected_bytes.saturating_add(slice_len) <= MAX_CAPTURED_BYTES_PER_OBJECT {
+            self.collected_bytes += slice_len;
+            self.collected.push((chunk_start + lo as u64, slice));
+        }
+    }
+
+    fn commit(&mut self) {
+        if self.committed {
+            return;
+        }
+        self.committed = true;
+        let segs = std::mem::take(&mut self.collected);
+        if !segs.is_empty() {
+            self.store
+                .record_segments(&self.path, self.file_size, self.etag.take(), segs);
+        }
+    }
+}
+
+impl Drop for StreamTailCapture {
+    fn drop(&mut self) {
+        self.commit();
+    }
+}
 
 struct ProxyState {
     upstream_base: String,
     client: reqwest::Client,
     recorder: TraceRecorder,
+    tail_store: Arc<TailCaptureStore>,
 }
 
 /// Running loopback reverse-proxy server tracing upstream HTTP/S3 Range requests.
@@ -64,6 +240,7 @@ impl ReverseProxy {
             upstream_base: trimmed,
             client,
             recorder: TraceRecorder::new(),
+            tail_store: Arc::new(TailCaptureStore::default()),
         });
 
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
@@ -115,16 +292,114 @@ impl ReverseProxy {
         self.state.recorder.snapshot()
     }
 
+    /// Passively decodes all Parquet files whose footers have been observed
+    /// through the proxy so far (zero extra upstream requests).
+    pub fn snapshot_maps(&self) -> Vec<ParquetFileMap> {
+        self.state.tail_store.decode_all_maps()
+    }
+
     /// Stops the proxy and returns all recorded events.
-    pub async fn shutdown(mut self) -> Vec<HttpRequestEvent> {
+    pub async fn shutdown(self) -> Vec<HttpRequestEvent> {
+        self.shutdown_with_maps().await.1
+    }
+
+    /// Stops the proxy and returns both passively decoded [`ParquetFileMap`]s
+    /// and all recorded [`HttpRequestEvent`]s.
+    pub async fn shutdown_with_maps(mut self) -> (Vec<ParquetFileMap>, Vec<HttpRequestEvent>) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
         if let Some(handle) = self.join_handle.take() {
             let _ = handle.await;
         }
-        self.state.recorder.snapshot()
+        let maps = self.state.tail_store.decode_all_maps();
+        let events = self.state.recorder.snapshot();
+        (maps, events)
     }
+}
+
+/// Builds a canonical schema-v1 [`TraceReport`] from passively decoded proxy
+/// [`ParquetFileMap`]s and recorded [`HttpRequestEvent`]s.
+pub fn build_proxy_trace_report(
+    upstream: &str,
+    label: Option<String>,
+    files: Vec<ParquetFileMap>,
+    events: Vec<HttpRequestEvent>,
+) -> TraceReport {
+    let wall_time_ms = compute_wall_time_ms(&events);
+    let client_hint = infer_client_label(&events);
+    let host_label = extract_upstream_host(upstream);
+    let version = match client_hint {
+        Some(client) => Some(format!("{host_label} ({client})")),
+        None => Some(host_label),
+    };
+    let engine = EngineMetadata {
+        name: "proxy".to_string(),
+        version,
+        command: Some(format!("parqscope proxy {upstream}")),
+        result_rows: None,
+        result_sha256: None,
+        exit_code: 0,
+        wall_time_ms,
+    };
+    let network_profile = NetworkProfile {
+        name: "remote-proxy".to_string(),
+        latency_ms: 0,
+        bandwidth_mbps: None,
+    };
+    TraceReport::build(
+        label,
+        Some(format!("live proxy ({upstream})")),
+        network_profile,
+        engine,
+        files,
+        events,
+    )
+}
+
+fn compute_wall_time_ms(events: &[HttpRequestEvent]) -> u64 {
+    let Some(min_start) = events.iter().map(|e| e.t_start_us).min() else {
+        return 0;
+    };
+    let max_end = events
+        .iter()
+        .map(|e| e.t_start_us.saturating_add(e.duration_us))
+        .max()
+        .unwrap_or(min_start);
+    max_end.saturating_sub(min_start).div_ceil(1000)
+}
+
+fn extract_upstream_host(upstream: &str) -> String {
+    let stripped = upstream
+        .strip_prefix("https://")
+        .or_else(|| upstream.strip_prefix("http://"))
+        .unwrap_or(upstream);
+    stripped.split('/').next().unwrap_or(upstream).to_string()
+}
+
+fn infer_client_label(events: &[HttpRequestEvent]) -> Option<String> {
+    let ua = events
+        .iter()
+        .filter_map(|e| e.user_agent.as_deref())
+        .find(|s| !s.trim().is_empty())?;
+    let lower = ua.to_ascii_lowercase();
+    for (needle, label) in [
+        ("duckdb", "duckdb"),
+        ("polars", "polars"),
+        ("datafusion", "datafusion"),
+        ("object_store", "rust-object-store"),
+        ("pyarrow", "pyarrow"),
+        ("clickhouse", "clickhouse"),
+        ("trino", "trino"),
+        ("spark", "spark"),
+        ("aws-sdk", "aws-sdk"),
+    ] {
+        if lower.contains(needle) {
+            return Some(label.to_string());
+        }
+    }
+    let short: String = ua.chars().take(24).collect();
+    Some(short)
 }
 
 impl Drop for ReverseProxy {
@@ -216,6 +491,21 @@ async fn forward_request(
         .get(header::CONTENT_RANGE)
         .and_then(|v| v.to_str().ok())
         .map(ToOwned::to_owned);
+    let content_encoding = up_resp
+        .headers()
+        .get(header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase());
+    let content_type = up_resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase());
+    let etag = up_resp
+        .headers()
+        .get(header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
     let content_length = up_resp.content_length();
 
     let mut resp_builder = Response::builder().status(status);
@@ -266,7 +556,39 @@ async fn forward_request(
     }
 
     let expected_bytes = content_length.unwrap_or(0);
-    let ranges = resolve_proxied_ranges(content_range.as_deref(), expected_bytes, status);
+    let parsed_cr = content_range.as_deref().and_then(parse_content_range);
+    let ranges = resolve_proxied_ranges(parsed_cr, expected_bytes, status);
+
+    let is_identity_encoding = content_encoding
+        .as_deref()
+        .is_none_or(|e| e.is_empty() || e == "identity");
+    let is_text_or_structured_doc = content_type.as_deref().is_some_and(|ct| {
+        ct.starts_with("text/")
+            || ct.starts_with("application/json")
+            || ct.starts_with("application/xml")
+            || ct.starts_with("application/xhtml")
+    });
+    let tail_capture = if is_identity_encoding && !is_text_or_structured_doc {
+        let capture_bounds = if status == 206 {
+            parsed_cr.and_then(|(start, _end, total)| total.map(|t| (start, t)))
+        } else if status == 200 && expected_bytes >= 12 {
+            Some((0, expected_bytes))
+        } else {
+            None
+        };
+        capture_bounds.map(|(range_start, total_size)| {
+            StreamTailCapture::new(
+                Arc::clone(&state.tail_store),
+                logical_path.clone(),
+                range_start,
+                total_size,
+                etag,
+            )
+        })
+    } else {
+        None
+    };
+
     let tracker = InFlightTracker::start(
         state.recorder.clone(),
         seq,
@@ -283,33 +605,43 @@ async fn forward_request(
     );
 
     let upstream_stream = up_resp.bytes_stream();
-    let body = stream_upstream_body(upstream_stream, tracker);
+    let body = stream_upstream_body(upstream_stream, tracker, tail_capture);
 
     Ok(resp_builder
         .body(body)
         .unwrap_or_else(|_| simple_err(StatusCode::INTERNAL_SERVER_ERROR, "response build error")))
 }
 
-fn stream_upstream_body<S>(upstream: S, tracker: InFlightTracker) -> ProxyBody
+fn stream_upstream_body<S>(
+    upstream: S,
+    tracker: InFlightTracker,
+    tail_capture: Option<StreamTailCapture>,
+) -> ProxyBody
 where
     S: Stream<Item = std::result::Result<Bytes, reqwest::Error>> + Send + 'static,
 {
     let stream = futures_util::stream::unfold(
-        (Box::pin(upstream), Some(tracker)),
-        |(mut upstream, mut tracker)| async move {
+        (Box::pin(upstream), Some(tracker), tail_capture),
+        |(mut upstream, mut tracker, mut tail_capture)| async move {
             match upstream.next().await {
                 Some(Ok(chunk)) => {
                     if let Some(t) = tracker.as_mut() {
                         t.add_delivered(chunk.len() as u64);
                     }
-                    Some((Ok(chunk), (upstream, tracker)))
+                    if let Some(cap) = tail_capture.as_mut() {
+                        cap.observe_chunk(&chunk);
+                    }
+                    Some((Ok(chunk), (upstream, tracker, tail_capture)))
                 }
                 Some(Err(e)) => {
                     // Upstream error: tracker drops and records exact delivered_bytes + aborted=true.
                     let io_err = std::io::Error::other(e.to_string());
-                    Some((Err(io_err), (upstream, tracker)))
+                    Some((Err(io_err), (upstream, tracker, tail_capture)))
                 }
                 None => {
+                    if let Some(mut cap) = tail_capture.take() {
+                        cap.commit();
+                    }
                     if let Some(mut t) = tracker.take() {
                         t.finish();
                     }
@@ -336,24 +668,25 @@ impl Stream for ProxyFrameStream {
     }
 }
 
+/// Parses an HTTP `Content-Range: bytes start-end/total` header into
+/// `(start, end_exclusive, total_size)`.
+fn parse_content_range(cr: &str) -> Option<(u64, u64, Option<u64>)> {
+    let rest = cr.trim().strip_prefix("bytes ")?;
+    let (span, total_str) = rest.split_once('/')?;
+    let (s, e) = span.split_once('-')?;
+    let start = s.trim().parse::<u64>().ok()?;
+    let end_incl = e.trim().parse::<u64>().ok()?;
+    let total = total_str.trim().parse::<u64>().ok();
+    Some((start, end_incl.saturating_add(1), total))
+}
+
 fn resolve_proxied_ranges(
-    content_range: Option<&str>,
+    parsed_cr: Option<(u64, u64, Option<u64>)>,
     expected_bytes: u64,
     status: u16,
 ) -> Vec<ByteRange> {
-    if let Some(cr) = content_range {
-        // Parse `bytes start-end/total`
-        if let Some(rest) = cr.trim().strip_prefix("bytes ") {
-            if let Some((span, _total)) = rest.split_once('/') {
-                if let Some((s, e)) = span.split_once('-') {
-                    if let (Ok(start), Ok(end_incl)) =
-                        (s.trim().parse::<u64>(), e.trim().parse::<u64>())
-                    {
-                        return vec![ByteRange::new(start, end_incl.saturating_add(1))];
-                    }
-                }
-            }
-        }
+    if let Some((start, end_excl, _total)) = parsed_cr {
+        return vec![ByteRange::new(start, end_excl)];
     }
     if status == 200 && expected_bytes > 0 {
         return vec![ByteRange::new(0, expected_bytes)];
@@ -426,5 +759,170 @@ mod tests {
         assert_eq!(events[1].delivered_bytes, 4);
         assert_eq!(events[1].ranges, vec![ByteRange::new(0, 4)]);
         assert!(!events[1].aborted);
+    }
+
+    #[tokio::test]
+    async fn reverse_proxy_passively_decodes_parquet_and_builds_full_xray_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let pq = dir.path().join("events.parquet");
+        generate_parquet(
+            &pq,
+            &SynthConfig {
+                rows: 4_000,
+                row_group_rows: 1_000,
+                layout: SynthLayout::Sorted,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let local_map = crate::parquet_map::decode_parquet_file(&pq).unwrap();
+        let file_size = local_map.file_size;
+
+        let upstream = ParquetServer::bind_path(&pq, NetworkProfile::local())
+            .await
+            .unwrap();
+        let upstream_url = upstream.base_url();
+        let proxy = ReverseProxy::bind(&upstream_url, 0).await.unwrap();
+
+        let client = reqwest::Client::builder()
+            .user_agent("duckdb/2.0.1")
+            .build()
+            .unwrap();
+        let proxied_url = format!("{}/data/events.parquet", proxy.base_url());
+
+        // Simulate real 2-part footer read + 1 selective column-chunk read (RG 0, col 0).
+        let r1 = client
+            .get(&proxied_url)
+            .header(
+                "Range",
+                format!("bytes={}-{}", file_size - 8, file_size - 1),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), 206);
+        let tail = r1.bytes().await.unwrap();
+        assert_eq!(&tail[4..8], b"PAR1");
+        let footer_len = u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]) as u64;
+        let footer_off = file_size - 8 - footer_len;
+
+        let r2 = client
+            .get(&proxied_url)
+            .header("Range", format!("bytes={footer_off}-{}", file_size - 9))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), 206);
+        let _ = r2.bytes().await.unwrap();
+
+        // Read just column chunk 0 of row group 0 so RG pruning is 75% (1 of 4 RGs touched).
+        let chunk0 = &local_map.chunks[0];
+        let r3 = client
+            .get(&proxied_url)
+            .header(
+                "Range",
+                format!("bytes={}-{}", chunk0.start_offset, chunk0.end_offset - 1),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), 206);
+        let _ = r3.bytes().await.unwrap();
+
+        let (maps, events) = proxy.shutdown_with_maps().await;
+        let _ = upstream.shutdown().await;
+
+        assert_eq!(maps.len(), 1, "proxy must passively decode Parquet footer");
+        assert_eq!(maps[0].file_name, "data/events.parquet");
+        assert_eq!(maps[0].num_row_groups, 4);
+        assert_eq!(maps[0].num_rows, 4_000);
+
+        let report = build_proxy_trace_report(&upstream_url, Some("S3 live".into()), maps, events);
+        assert_eq!(report.schema_version, "1");
+        assert_eq!(report.analysis.files.len(), 1);
+        assert_eq!(report.analysis.row_groups_touched, 1);
+        assert_eq!(report.analysis.total_row_groups, 4);
+        assert!((report.analysis.row_group_pruning_pct - 75.0).abs() < 0.01);
+        assert_eq!(report.analysis.overlap_bytes, 0);
+        // Exact byte conservation across every Parquet structural category.
+        assert_eq!(
+            report.analysis.category_breakdown.total(),
+            report.analysis.total_bytes_downloaded
+        );
+        assert!(report.analysis.category_breakdown.footer_bytes > 0);
+        assert!(report.analysis.category_breakdown.data_page_bytes > 0);
+        assert!(
+            report
+                .engine
+                .version
+                .as_deref()
+                .unwrap_or("")
+                .contains("duckdb"),
+            "engine version should note observed client UA"
+        );
+    }
+
+    #[tokio::test]
+    async fn reverse_proxy_handles_speculative_tail_and_ignores_non_parquet() {
+        let dir = tempfile::tempdir().unwrap();
+        let pq = dir.path().join("tail.parquet");
+        generate_parquet(
+            &pq,
+            &SynthConfig {
+                rows: 1_200,
+                row_group_rows: 400,
+                layout: SynthLayout::Sorted,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let upstream = ParquetServer::bind_path(&pq, NetworkProfile::local())
+            .await
+            .unwrap();
+        let upstream_url = upstream.base_url();
+        let proxy = ReverseProxy::bind(&upstream_url, 0).await.unwrap();
+
+        let client = reqwest::Client::builder()
+            .user_agent("polars/2.2.0")
+            .build()
+            .unwrap();
+        // Speculative 64 KiB suffix Range read (like Polars / DataFusion) + non-Parquet S3 ListObjectsV2 XML.
+        let list_resp = client
+            .get(format!("{}/?list-type=2", proxy.base_url()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), 200);
+        let _ = list_resp.bytes().await.unwrap();
+
+        let tail_resp = client
+            .get(format!("{}/data/tail.parquet", proxy.base_url()))
+            .header("Range", "bytes=-65536")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tail_resp.status(), 206);
+        let _ = tail_resp.bytes().await.unwrap();
+
+        let (maps, events) = proxy.shutdown_with_maps().await;
+        let _ = upstream.shutdown().await;
+
+        assert_eq!(events.len(), 2);
+        assert_eq!(maps.len(), 1);
+        assert_eq!(maps[0].num_row_groups, 3);
+        assert!(maps[0].has_page_index);
+        let report = build_proxy_trace_report(&upstream_url, None, maps, events);
+        assert_eq!(
+            report.analysis.category_breakdown.total(),
+            report.analysis.total_bytes_downloaded
+        );
+        assert!(report
+            .engine
+            .version
+            .as_deref()
+            .unwrap_or("")
+            .contains("polars"));
     }
 }
