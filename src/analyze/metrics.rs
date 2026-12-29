@@ -4,11 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::analyze::diagnostics::{evaluate_diagnostics, Diagnostic};
+use crate::analyze::diagnostics::{
+    evaluate_diagnostics, evaluate_lakehouse_diagnostics, Diagnostic,
+};
 use crate::analyze::intervals::{
     analyze_overlaps, attribute_to_regions, causal_serial_waves, effective_delivered_ranges,
     max_concurrency, OverlapSegment,
 };
+use crate::analyze::lakehouse::{analyze_lakehouse, LakehouseSummary};
 use crate::parquet_map::{ParquetFileMap, RegionKind};
 use crate::trace::events::{ByteRange, HttpRequestEvent};
 
@@ -224,6 +227,9 @@ pub struct TraceAnalysis {
     pub projected_s3_rtt_ms: u64,
     /// Per-file detailed analyses.
     pub files: Vec<FileTraceAnalysis>,
+    /// Table-level multi-file, Apache Iceberg, or Delta Lake HTTP I/O attribution (when present).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lakehouse: Option<LakehouseSummary>,
     /// Automated diagnostic findings and remediation hints.
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -283,8 +289,17 @@ pub fn analyze_trace(files: &[ParquetFileMap], requests: &[HttpRequestEvent]) ->
     let serial_waves = causal_serial_waves(requests);
     let coalescing_gap_bytes: u64 = file_analyses.iter().map(|f| f.coalescing_gap_bytes).sum();
     let projected_s3_rtt_ms = (serial_waves as u64).saturating_mul(20);
+    let lakehouse = analyze_lakehouse(files, requests);
 
-    let diagnostics = evaluate_diagnostics(files, &file_analyses);
+    let mut diagnostics = evaluate_diagnostics(files, &file_analyses);
+    if let Some(ref lh) = lakehouse {
+        diagnostics.extend(evaluate_lakehouse_diagnostics(lh));
+        diagnostics.sort_by(|a, b| {
+            b.severity
+                .cmp(&a.severity)
+                .then_with(|| a.code.cmp(&b.code))
+        });
+    }
 
     TraceAnalysis {
         total_file_bytes,
@@ -304,6 +319,7 @@ pub fn analyze_trace(files: &[ParquetFileMap], requests: &[HttpRequestEvent]) ->
         coalescing_gap_bytes,
         projected_s3_rtt_ms,
         files: file_analyses,
+        lakehouse,
         diagnostics,
     }
 }
@@ -557,58 +573,94 @@ fn analyze_single_file(file_map: &ParquetFileMap, reqs: &[&HttpRequestEvent]) ->
 fn compute_coalescing_gap_bytes(
     file_map: &ParquetFileMap,
     reqs: &[&HttpRequestEvent],
-    col_rg_unique: &[Vec<u64>],
+    _col_rg_unique: &[Vec<u64>],
 ) -> u64 {
-    let touched_rgs: Vec<usize> = (0..file_map.num_row_groups)
-        .filter(|&rg| (0..file_map.num_columns).any(|c| col_rg_unique[c][rg] > 0))
+    // Track which (column, row_group) chunks were touched by *non-tail* data Range reads
+    // so speculative footer tail overreads (e.g. Polars' 256 KiB tail read grazing RG N-1's
+    // final column) never pollute the set of proven unprojected columns!
+    let mut non_tail_col_rg = vec![vec![0_u64; file_map.num_row_groups]; file_map.num_columns];
+    let mut non_tail_ranges: Vec<(u64, ByteRange)> = Vec::new();
+
+    for req in reqs {
+        if req.status != 206 || req.method.eq_ignore_ascii_case("HEAD") {
+            continue;
+        }
+        for r in effective_delivered_ranges(req) {
+            // Skip speculative tail reads touching the footer; accounted under tail_overread_bytes.
+            if r.end >= file_map.file_size.saturating_sub(8) {
+                continue;
+            }
+            non_tail_ranges.push((req.seq, r));
+            let (hits, _) = attribute_to_regions(&file_map.regions, &[(req.seq, r)]);
+            for h in hits {
+                if let Some(reg) = file_map.regions.get(h.region_index) {
+                    if reg.kind.is_column_data() {
+                        if let (Some(c), Some(rg)) = (reg.column_index, reg.row_group) {
+                            if c < file_map.num_columns && rg < file_map.num_row_groups {
+                                non_tail_col_rg[c][rg] =
+                                    non_tail_col_rg[c][rg].saturating_add(h.bytes_downloaded);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let data_rgs: Vec<usize> = (0..file_map.num_row_groups)
+        .filter(|&rg| (0..file_map.num_columns).any(|c| non_tail_col_rg[c][rg] > 0))
         .collect();
-    let proven_unprojected_cols: BTreeSet<usize> = if touched_rgs.len() >= 2 {
+    let proven_unprojected_cols: BTreeSet<usize> = if data_rgs.len() >= 2 {
         (0..file_map.num_columns)
-            .filter(|&c| touched_rgs.iter().any(|&rg| col_rg_unique[c][rg] == 0))
+            .filter(|&c| data_rgs.iter().any(|&rg| non_tail_col_rg[c][rg] == 0))
             .collect()
     } else {
         BTreeSet::new()
     };
 
     let mut gap_bytes = 0_u64;
-    for req in reqs {
-        if req.status != 206 || req.method.eq_ignore_ascii_case("HEAD") {
+    for (seq, r) in non_tail_ranges {
+        let (hits, _) = attribute_to_regions(&file_map.regions, &[(seq, r)]);
+        let first_data = hits.iter().position(|h| {
+            file_map
+                .regions
+                .get(h.region_index)
+                .is_some_and(|reg| reg.kind.is_column_data())
+        });
+        let last_data = hits.iter().rposition(|h| {
+            file_map
+                .regions
+                .get(h.region_index)
+                .is_some_and(|reg| reg.kind.is_column_data())
+        });
+        let (Some(lo), Some(hi)) = (first_data, last_data) else {
+            continue;
+        };
+        if hi <= lo + 1 {
             continue;
         }
-        for r in effective_delivered_ranges(req) {
-            // Skip speculative tail reads that touch the footer; those are accounted under tail_overread_bytes.
-            if r.end >= file_map.file_size.saturating_sub(8) {
-                continue;
-            }
-            let (hits, _) = attribute_to_regions(&file_map.regions, &[(req.seq, r)]);
-            let first_data = hits.iter().position(|h| {
-                file_map
-                    .regions
-                    .get(h.region_index)
-                    .is_some_and(|reg| reg.kind.is_column_data())
-            });
-            let last_data = hits.iter().rposition(|h| {
-                file_map
-                    .regions
-                    .get(h.region_index)
-                    .is_some_and(|reg| reg.kind.is_column_data())
-            });
-            let (Some(lo), Some(hi)) = (first_data, last_data) else {
+        let lo_col = file_map
+            .regions
+            .get(hits[lo].region_index)
+            .and_then(|reg| reg.column_index);
+        let hi_col = file_map
+            .regions
+            .get(hits[hi].region_index)
+            .and_then(|reg| reg.column_index);
+
+        for h in &hits[(lo + 1)..hi] {
+            let Some(reg) = file_map.regions.get(h.region_index) else {
                 continue;
             };
-            if hi <= lo + 1 {
-                continue;
-            }
-            for h in &hits[(lo + 1)..hi] {
-                let Some(reg) = file_map.regions.get(h.region_index) else {
-                    continue;
-                };
-                if !reg.kind.is_column_data() {
+            if !reg.kind.is_column_data() {
+                gap_bytes = gap_bytes.saturating_add(h.bytes_downloaded);
+            } else if let Some(col) = reg.column_index {
+                // Never treat interior pages of the range's own start/end projected columns as gap waste!
+                if Some(col) != lo_col
+                    && Some(col) != hi_col
+                    && proven_unprojected_cols.contains(&col)
+                {
                     gap_bytes = gap_bytes.saturating_add(h.bytes_downloaded);
-                } else if let Some(col) = reg.column_index {
-                    if proven_unprojected_cols.contains(&col) {
-                        gap_bytes = gap_bytes.saturating_add(h.bytes_downloaded);
-                    }
                 }
             }
         }
