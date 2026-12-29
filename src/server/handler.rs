@@ -37,8 +37,8 @@ pub struct ServedFile {
     pub file_size: u64,
     /// ETag derived from file SHA-256.
     pub etag: String,
-    /// Decoded structural byte map.
-    pub map: ParquetFileMap,
+    /// Decoded structural byte map (`Some` for Parquet files, `None` for Iceberg/Delta metadata).
+    pub map: Option<ParquetFileMap>,
 }
 
 /// Shared immutable catalog of served Parquet files and recording state.
