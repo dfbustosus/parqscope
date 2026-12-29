@@ -9,14 +9,14 @@
 //! object, max 64 objects) of intercepted Parquet responses so `parqscope proxy`
 //! decodes full `[0, file_size)` [`ParquetFileMap`]s (Thrift footer + optional
 //! Page Indexes) with **zero extra upstream egress** and produces complete
-//! [`TraceReport`] heatmaps, causal RTT waves, and 12 diagnostics.
+//! [`TraceReport`] heatmaps, causal RTT waves, and 14 diagnostics.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
@@ -27,22 +27,27 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, oneshot, Semaphore};
 
 use crate::error::{Error, Result};
 use crate::parquet_map::{decode_parquet_from_segments, ParquetFileMap};
+use crate::server::range::{parse_range_header, RangeParseResult};
 use crate::server::recorder::{InFlightTracker, TraceRecorder};
 use crate::trace::events::{ByteRange, EngineMetadata, HttpRequestEvent, NetworkProfile};
 use crate::trace::schema::TraceReport;
 
 type ProxyBody = http_body_util::combinators::UnsyncBoxBody<Bytes, std::io::Error>;
 
+/// Maximum simultaneous client TCP connections accepted by the reverse proxy.
+const MAX_PROXY_CONNECTIONS: usize = 128;
 /// Maximum trailing window per remote object captured passively for footer + Page Index decoding.
 const MAX_TAIL_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
 /// Maximum total captured tail bytes retained per object (hard O(1) memory cap).
 const MAX_CAPTURED_BYTES_PER_OBJECT: usize = 4 * 1024 * 1024;
 /// Maximum distinct remote objects tracked simultaneously in the passive footer store.
 const MAX_TRACKED_OBJECTS: usize = 64;
+/// Maximum distinct remote object sizes cached from `HEAD` / `200` / `Content-Range` responses.
+const MAX_TRACKED_SIZES: usize = 1024;
 
 #[derive(Default)]
 struct ObjectTailBuffer {
@@ -55,9 +60,46 @@ struct ObjectTailBuffer {
 #[derive(Default)]
 struct TailCaptureStore {
     objects: Mutex<BTreeMap<String, ObjectTailBuffer>>,
+    known_sizes: Mutex<BTreeMap<String, u64>>,
 }
 
 impl TailCaptureStore {
+    fn record_known_size(&self, path: &str, file_size: u64) {
+        if path.is_empty() || file_size == 0 {
+            return;
+        }
+        let mut guard = self
+            .known_sizes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard.contains_key(path) && guard.len() >= MAX_TRACKED_SIZES {
+            return;
+        }
+        guard.insert(path.to_string(), file_size);
+    }
+
+    fn known_size(&self, path: &str) -> Option<u64> {
+        if path.is_empty() {
+            return None;
+        }
+        {
+            let guard = self
+                .objects
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(buf) = guard.get(path) {
+                if buf.file_size > 0 {
+                    return Some(buf.file_size);
+                }
+            }
+        }
+        let guard = self
+            .known_sizes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.get(path).copied()
+    }
+
     fn record_segments(
         &self,
         path: &str,
@@ -230,6 +272,9 @@ impl ReverseProxy {
         }
 
         let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .pool_idle_timeout(Duration::from_secs(60))
+            .timeout(Duration::from_secs(300))
             .build()
             .map_err(|e| Error::Http(e.to_string()))?;
 
@@ -245,9 +290,17 @@ impl ReverseProxy {
 
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let state_loop = Arc::clone(&state);
+        let conn_sem = Arc::new(Semaphore::new(MAX_PROXY_CONNECTIONS));
 
         let join_handle = tokio::spawn(async move {
             loop {
+                let permit = tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    acquired = Arc::clone(&conn_sem).acquire_owned() => {
+                        let Ok(permit) = acquired else { break };
+                        permit
+                    }
+                };
                 tokio::select! {
                     _ = &mut shutdown_rx => break,
                     accepted = listener.accept() => {
@@ -255,6 +308,7 @@ impl ReverseProxy {
                         let conn_id = state_loop.recorder.next_connection_id();
                         let st = Arc::clone(&state_loop);
                         tokio::spawn(async move {
+                            let _permit = permit;
                             let io = TokioIo::new(stream);
                             let svc = service_fn(move |req| {
                                 forward_request(req, Arc::clone(&st), conn_id)
@@ -323,9 +377,15 @@ impl ReverseProxy {
 pub fn build_proxy_trace_report(
     upstream: &str,
     label: Option<String>,
-    files: Vec<ParquetFileMap>,
-    events: Vec<HttpRequestEvent>,
+    mut files: Vec<ParquetFileMap>,
+    mut events: Vec<HttpRequestEvent>,
 ) -> TraceReport {
+    for file in &mut files {
+        file.file_name = normalize_proxy_path(&file.file_name);
+    }
+    for event in &mut events {
+        event.path = normalize_proxy_path(&event.path);
+    }
     let wall_time_ms = compute_wall_time_ms(&events);
     let client_hint = infer_client_label(&events);
     let host_label = extract_upstream_host(upstream);
@@ -433,7 +493,8 @@ async fn forward_request(
         .path_and_query()
         .map(|pq| pq.as_str())
         .unwrap_or("/");
-    let logical_path = req.uri().path().trim_start_matches('/').to_string();
+    let (logical_key, recorded_path) = build_proxy_paths(req.uri());
+    let is_listing_req = req.uri().query().is_some_and(is_s3_listing_query);
     let target_url = format!("{}{}", state.upstream_base, path_and_query);
 
     let range_header = req
@@ -506,7 +567,12 @@ async fn forward_request(
         .get(header::ETAG)
         .and_then(|v| v.to_str().ok())
         .map(ToOwned::to_owned);
-    let content_length = up_resp.content_length();
+    let header_content_length = up_resp
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let content_length = up_resp.content_length().or(header_content_length);
 
     let mut resp_builder = Response::builder().status(status);
     for (k, v) in up_resp.headers() {
@@ -533,12 +599,19 @@ async fn forward_request(
     }
 
     if method == Method::HEAD {
+        if status == 200 {
+            if let Some(len) = header_content_length {
+                if !is_listing_req && len > 0 {
+                    state.tail_store.record_known_size(&logical_key, len);
+                }
+            }
+        }
         let duration_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         state.recorder.record(HttpRequestEvent {
             seq,
             connection_id,
             method: method_str,
-            path: logical_path,
+            path: recorded_path,
             status,
             range_header,
             ranges: Vec::new(),
@@ -557,7 +630,31 @@ async fn forward_request(
 
     let expected_bytes = content_length.unwrap_or(0);
     let parsed_cr = content_range.as_deref().and_then(parse_content_range);
-    let ranges = resolve_proxied_ranges(parsed_cr, expected_bytes, status);
+    let is_multipart = content_type
+        .as_deref()
+        .is_some_and(|ct| ct.starts_with("multipart/byteranges"));
+
+    if status == 206 {
+        if let Some((_, _, Some(total))) = parsed_cr {
+            state.tail_store.record_known_size(&logical_key, total);
+        }
+    } else if status == 200 && !is_listing_req && expected_bytes > 0 {
+        state
+            .tail_store
+            .record_known_size(&logical_key, expected_bytes);
+    }
+
+    let known_total = parsed_cr
+        .and_then(|(_, _, total)| total)
+        .or_else(|| state.tail_store.known_size(&logical_key));
+    let ranges = resolve_proxied_ranges(
+        parsed_cr,
+        range_header.as_deref(),
+        known_total,
+        is_multipart,
+        expected_bytes,
+        status,
+    );
 
     let is_identity_encoding = content_encoding
         .as_deref()
@@ -568,9 +665,17 @@ async fn forward_request(
             || ct.starts_with("application/xml")
             || ct.starts_with("application/xhtml")
     });
-    let tail_capture = if is_identity_encoding && !is_text_or_structured_doc {
+    let tail_capture = if is_identity_encoding && !is_text_or_structured_doc && !is_multipart {
         let capture_bounds = if status == 206 {
-            parsed_cr.and_then(|(start, _end, total)| total.map(|t| (start, t)))
+            parsed_cr
+                .and_then(|(start, _end, total)| total.or(known_total).map(|t| (start, t)))
+                .or_else(|| {
+                    if ranges.len() == 1 {
+                        known_total.map(|t| (ranges[0].start, t))
+                    } else {
+                        None
+                    }
+                })
         } else if status == 200 && expected_bytes >= 12 {
             Some((0, expected_bytes))
         } else {
@@ -579,7 +684,7 @@ async fn forward_request(
         capture_bounds.map(|(range_start, total_size)| {
             StreamTailCapture::new(
                 Arc::clone(&state.tail_store),
-                logical_path.clone(),
+                logical_key.clone(),
                 range_start,
                 total_size,
                 etag,
@@ -594,7 +699,7 @@ async fn forward_request(
         seq,
         connection_id,
         method_str,
-        logical_path,
+        recorded_path,
         status,
         range_header,
         ranges,
@@ -668,23 +773,72 @@ impl Stream for ProxyFrameStream {
     }
 }
 
-/// Parses an HTTP `Content-Range: bytes start-end/total` header into
-/// `(start, end_exclusive, total_size)`.
+fn normalize_proxy_path(path: &str) -> String {
+    path.trim_start_matches('/').to_string()
+}
+
+fn is_s3_listing_query(query: &str) -> bool {
+    let lower = query.to_ascii_lowercase();
+    lower.contains("list-type=") || lower.contains("prefix=") || lower.contains("delimiter=")
+}
+
+fn build_proxy_paths(uri: &http::Uri) -> (String, String) {
+    let logical_key = normalize_proxy_path(uri.path());
+    let recorded_path = match uri.query() {
+        Some(q) if !q.is_empty() && is_s3_listing_query(q) => format!("{logical_key}?{q}"),
+        _ => logical_key.clone(),
+    };
+    (logical_key, recorded_path)
+}
+
+/// Parses an HTTP `Content-Range: bytes start-end/total` (or `bytes start-end/*`)
+/// header into `(start, end_exclusive, total_size)`.
 fn parse_content_range(cr: &str) -> Option<(u64, u64, Option<u64>)> {
-    let rest = cr.trim().strip_prefix("bytes ")?;
-    let (span, total_str) = rest.split_once('/')?;
+    let (unit, rest) = cr.trim().split_once(char::is_whitespace)?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (span, total_str) = rest.trim().split_once('/')?;
     let (s, e) = span.split_once('-')?;
     let start = s.trim().parse::<u64>().ok()?;
     let end_incl = e.trim().parse::<u64>().ok()?;
-    let total = total_str.trim().parse::<u64>().ok();
+    if start > end_incl {
+        return None;
+    }
+    let total_trim = total_str.trim();
+    let total = if total_trim == "*" {
+        None
+    } else {
+        let parsed = total_trim.parse::<u64>().ok()?;
+        if end_incl >= parsed {
+            return None;
+        }
+        Some(parsed)
+    };
     Some((start, end_incl.saturating_add(1), total))
 }
 
 fn resolve_proxied_ranges(
     parsed_cr: Option<(u64, u64, Option<u64>)>,
+    range_header: Option<&str>,
+    known_total: Option<u64>,
+    is_multipart: bool,
     expected_bytes: u64,
     status: u16,
 ) -> Vec<ByteRange> {
+    if status == 206 {
+        if !is_multipart {
+            if let Some((start, end_excl, _total)) = parsed_cr {
+                return vec![ByteRange::new(start, end_excl)];
+            }
+        }
+        if let (Some(range_hdr), Some(total)) = (range_header, known_total) {
+            if let RangeParseResult::Satisfiable(ranges) = parse_range_header(range_hdr, total) {
+                return ranges;
+            }
+        }
+        return Vec::new();
+    }
     if let Some((start, end_excl, _total)) = parsed_cr {
         return vec![ByteRange::new(start, end_excl)];
     }
@@ -701,15 +855,17 @@ fn empty_body() -> ProxyBody {
 }
 
 fn simple_err(status: StatusCode, msg: &str) -> Response<ProxyBody> {
-    Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-        .body(
-            Full::new(Bytes::from(msg.to_string()))
-                .map_err(|never| match never {})
-                .boxed_unsync(),
-        )
-        .expect("static proxy error response must build")
+    let mut resp = Response::new(
+        Full::new(Bytes::from(msg.to_string()))
+            .map_err(|never| match never {})
+            .boxed_unsync(),
+    );
+    *resp.status_mut() = status;
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    resp
 }
 
 #[cfg(test)]
@@ -910,6 +1066,10 @@ mod tests {
         let _ = upstream.shutdown().await;
 
         assert_eq!(events.len(), 2);
+        assert!(
+            events[0].path.contains("list-type=2"),
+            "S3 ListObjectsV2 query must be preserved in recorded path"
+        );
         assert_eq!(maps.len(), 1);
         assert_eq!(maps[0].num_row_groups, 3);
         assert!(maps[0].has_page_index);
@@ -918,11 +1078,152 @@ mod tests {
             report.analysis.category_breakdown.total(),
             report.analysis.total_bytes_downloaded
         );
+        let lh = report
+            .analysis
+            .lakehouse
+            .as_ref()
+            .expect("proxied ListObjectsV2 must trigger lakehouse attribution");
+        assert_eq!(lh.metadata_request_count, 1);
+        assert_eq!(lh.data_files_total, 1);
+        assert_eq!(lh.data_files_touched, 1);
         assert!(report
             .engine
             .version
             .as_deref()
             .unwrap_or("")
             .contains("polars"));
+    }
+
+    #[test]
+    fn resolve_proxied_ranges_handles_unknown_total_and_client_range_fallback() {
+        // Content-Range with unknown total (`bytes 0-99/*`) resolves cleanly to [0, 100).
+        let cr_unknown = parse_content_range("bytes 0-99/*");
+        assert_eq!(cr_unknown, Some((0, 100, None)));
+        assert_eq!(
+            resolve_proxied_ranges(cr_unknown, Some("bytes=0-99"), None, false, 100, 206),
+            vec![ByteRange::new(0, 100)]
+        );
+
+        // Invalid Content-Range headers are rejected cleanly.
+        assert_eq!(parse_content_range("bytes 99-10/1000"), None);
+        assert_eq!(parse_content_range("bytes */1000"), None);
+        assert_eq!(parse_content_range("bytes 0-99/50"), None);
+        assert_eq!(parse_content_range("bytes 0-99/bogus"), None);
+
+        // 206 without Content-Range falls back to parsing the client Range header using known_total.
+        assert_eq!(
+            resolve_proxied_ranges(None, Some("bytes=-64"), Some(1_000), false, 64, 206),
+            vec![ByteRange::new(936, 1_000)]
+        );
+
+        // 206 with multipart/byteranges falls back to client multi-range parsing via known_total.
+        assert_eq!(
+            resolve_proxied_ranges(
+                None,
+                Some("bytes=0-3, 100-199, -16"),
+                Some(1_000),
+                true,
+                0,
+                206,
+            ),
+            vec![
+                ByteRange::new(0, 4),
+                ByteRange::new(100, 200),
+                ByteRange::new(984, 1_000),
+            ]
+        );
+
+        // Without Content-Range or known_total, 206 yields empty ranges rather than guessing.
+        assert_eq!(
+            resolve_proxied_ranges(None, Some("bytes=0-99"), None, false, 100, 206),
+            Vec::<ByteRange>::new()
+        );
+    }
+
+    #[tokio::test]
+    async fn reverse_proxy_resolves_multipart_ranges_using_prior_head_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let pq = dir.path().join("multi.parquet");
+        generate_parquet(
+            &pq,
+            &SynthConfig {
+                rows: 1_000,
+                row_group_rows: 500,
+                layout: SynthLayout::Sorted,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let upstream = ParquetServer::bind_path(&pq, NetworkProfile::local())
+            .await
+            .unwrap();
+        let proxy = ReverseProxy::bind(&upstream.base_url(), 0).await.unwrap();
+        let client = reqwest::Client::new();
+        let url = format!("{}/data/multi.parquet", proxy.base_url());
+
+        // Prior HEAD populates known_sizes in the proxy store.
+        let head = client.head(&url).send().await.unwrap();
+        assert_eq!(head.status(), 200);
+
+        // Multi-range GET receives 206 multipart/byteranges (no top-level Content-Range).
+        let multi = client
+            .get(&url)
+            .header("Range", "bytes=0-3, 4-19")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(multi.status(), 206);
+        let _ = multi.bytes().await.unwrap();
+
+        let events = proxy.shutdown().await;
+        let _ = upstream.shutdown().await;
+
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[1].ranges,
+            vec![ByteRange::new(0, 4), ByteRange::new(4, 20)]
+        );
+    }
+
+    #[test]
+    fn build_proxy_trace_report_normalizes_leading_slashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let pq = dir.path().join("norm.parquet");
+        generate_parquet(
+            &pq,
+            &SynthConfig {
+                rows: 400,
+                row_group_rows: 200,
+                layout: SynthLayout::Sorted,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut map = crate::parquet_map::decode_parquet_file(&pq).unwrap();
+        map.file_name = "/data/norm.parquet".into();
+
+        let ev = HttpRequestEvent {
+            seq: 1,
+            connection_id: 1,
+            method: "GET".into(),
+            path: "data/norm.parquet".into(),
+            status: 206,
+            range_header: Some(format!("bytes={}-{}", map.footer_offset, map.file_size - 1)),
+            ranges: vec![ByteRange::new(map.footer_offset, map.file_size)],
+            requested_bytes: map.file_size - map.footer_offset,
+            delivered_bytes: map.file_size - map.footer_offset,
+            aborted: false,
+            t_start_us: 0,
+            ttfb_us: 100,
+            duration_us: 200,
+            user_agent: None,
+        };
+
+        let report = build_proxy_trace_report("https://s3.example.com", None, vec![map], vec![ev]);
+        assert_eq!(report.files[0].file_name, "data/norm.parquet");
+        assert_eq!(report.requests[0].path, "data/norm.parquet");
+        assert_eq!(report.analysis.http_request_count, 1);
+        assert!(report.analysis.category_breakdown.footer_bytes > 0);
     }
 }

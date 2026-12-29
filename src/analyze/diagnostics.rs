@@ -1,9 +1,10 @@
 //! Automated rule-based I/O diagnostic linter with actionable remediation advice.
 //!
-//! Evaluates 12 deterministic Parquet-over-HTTP pathology rules covering full scans,
-//! request amplification, overlap/duplication, row-group pruning, PageIndex presence,
-//! speculative tail reads, keep-alive pooling, stream aborts, coalescing gap waste,
-//! uncompressed columns, tiny row groups, and footer bloat.
+//! Evaluates 14 rules (12 Parquet file rules + 2 Lakehouse table rules) covering
+//! full scans, request amplification, overlap/duplication, row-group pruning,
+//! PageIndex presence, speculative tail reads, keep-alive pooling, stream aborts,
+//! coalescing gap waste, uncompressed columns, tiny row groups, footer bloat,
+//! excessive lakehouse metadata I/O, and Iceberg Merge-on-Read delete amplification.
 
 use serde::{Deserialize, Serialize};
 
@@ -41,7 +42,9 @@ pub struct Diagnostic {
     pub file_name: Option<String>,
 }
 
-/// Evaluates all 12 diagnostic rules across the analyzed files in a trace.
+/// Evaluates all 12 Parquet file diagnostic rules across the analyzed files in a trace
+/// (paired with [`evaluate_lakehouse_diagnostics`] for all 14 rules: 12 Parquet file
+/// rules + 2 Lakehouse table rules).
 pub fn evaluate_diagnostics(
     maps: &[ParquetFileMap],
     analyses: &[FileTraceAnalysis],
@@ -323,7 +326,8 @@ pub fn evaluate_diagnostics(
     out
 }
 
-/// Evaluates table-level Apache Iceberg / Delta Lake HTTP I/O diagnostic rules.
+/// Evaluates the 2 table-level Apache Iceberg / Delta Lake HTTP I/O diagnostic rules
+/// (completing the 14 rules: 12 Parquet file rules + 2 Lakehouse table rules).
 pub fn evaluate_lakehouse_diagnostics(summary: &LakehouseSummary) -> Vec<Diagnostic> {
     let mut out = Vec::new();
 

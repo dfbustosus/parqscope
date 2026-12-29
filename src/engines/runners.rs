@@ -242,15 +242,23 @@ async fn run_datafusion_python(
     version: Option<String>,
     spec: &RunSpec,
 ) -> Result<EngineMetadata> {
-    let py_script = r#"
+    let py_script = r##"
 import sys, urllib.parse, datafusion
 from datafusion.object_store import AmazonS3
 url, query = sys.argv[1], sys.argv[2]
 parsed = urllib.parse.urlparse(url)
 origin = f"{parsed.scheme}://{parsed.netloc}"
-parts = parsed.path.lstrip("/").split("/", 1)
-bucket = parts[0] if parts and parts[0] else "data"
-key = parts[1] if len(parts) > 1 else ""
+raw_path = parsed.path + (f"#{parsed.fragment}" if parsed.fragment else "")
+parts = raw_path.lstrip("/").split("/", 1)
+if len(parts) == 2 and parts[0]:
+    bucket, raw_key = parts[0], parts[1].lstrip("/")
+else:
+    bucket, raw_key = "data", (parts[0] if parts else "")
+key = "/".join(
+    urllib.parse.quote(urllib.parse.unquote(seg), safe="=@:+-._~")
+    for seg in raw_key.split("/")
+    if seg
+)
 s3_url = f"s3://{bucket}/{key}"
 store = AmazonS3(
     bucket_name=bucket,
@@ -267,7 +275,7 @@ batches = ctx.sql(query).collect()
 for b in batches:
     for row in b.to_pylist():
         print(",".join("" if v is None else str(v) for v in row.values()))
-"#;
+"##;
     let query = resolve_sql_url(&spec.query, &spec.url);
     let started = Instant::now();
     let out = Command::new(py)

@@ -143,7 +143,21 @@ pub fn classify_request_path(path: &str) -> LakehouseRequestCategory {
         return LakehouseRequestCategory::ListObjects;
     }
 
-    let clean = lower.split('?').next().unwrap_or(&lower);
+    let (clean, query) = match lower.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (lower.as_str(), None),
+    };
+    if let Some(q) = query {
+        let is_listing_query =
+            q.contains("list-type=") || q.contains("prefix=") || q.contains("delimiter=");
+        let looks_like_data_file = clean.ends_with(".parquet")
+            || clean.ends_with(".parq")
+            || clean.ends_with(".json")
+            || clean.ends_with(".avro");
+        if is_listing_query && !looks_like_data_file {
+            return LakehouseRequestCategory::ListObjects;
+        }
+    }
 
     // Delta Lake transaction log and checkpoints.
     if clean.contains("_delta_log/") {
@@ -176,14 +190,21 @@ pub fn classify_request_path(path: &str) -> LakehouseRequestCategory {
     }
 
     // Iceberg Merge-on-Read delete files (positional or equality deletes).
+    // Tightly scoped patterns avoid false positives on benign names like `user_deleted_events.parquet`.
     if clean.ends_with(".parquet") || clean.ends_with(".parq") {
         let fname = clean.rsplit('/').next().unwrap_or(clean);
-        if fname.contains("-deletes")
-            || fname.contains("pos-delete")
-            || fname.contains("eq-delete")
-            || fname.contains("_delete")
+        if clean.contains("/delete/")
             || clean.contains("/deletes/")
-            || clean.contains("/delete/")
+            || clean.starts_with("delete/")
+            || clean.starts_with("deletes/")
+            || fname.contains("-deletes.")
+            || fname.contains("-pos-delete")
+            || fname.contains("-eq-delete")
+            || fname.contains("_pos_delete")
+            || fname.contains("_eq_delete")
+            || fname.contains("pos-deletes")
+            || fname.contains("eq-deletes")
+            || fname.contains("deletes-")
         {
             return LakehouseRequestCategory::IcebergDeleteFile;
         }
@@ -191,6 +212,60 @@ pub fn classify_request_path(path: &str) -> LakehouseRequestCategory {
     }
 
     LakehouseRequestCategory::Other
+}
+
+fn canonicalize_lakehouse_path(path: &str) -> String {
+    let no_query = path.split('?').next().unwrap_or(path);
+    no_query.trim_start_matches('/').to_string()
+}
+
+fn path_has_segment_suffix(full: &str, suffix: &str) -> bool {
+    !suffix.is_empty()
+        && full
+            .strip_suffix(suffix)
+            .is_some_and(|prefix| prefix.ends_with('/'))
+}
+
+/// Resolves a request path against known Parquet data files using:
+/// 1. Exact canonical match (leading `/` and `?query` stripped),
+/// 2. Path-segment suffix match (handling bucket prefixes such as
+///    `my-bucket/data/a.parquet` <-> `data/a.parquet`),
+/// 3. Unambiguous basename match (only when a single data file shares that basename).
+fn match_known_data_file<'a>(req_path: &str, data_files: &[(&'a str, String)]) -> Option<&'a str> {
+    let req_clean = canonicalize_lakehouse_path(req_path);
+    if req_clean.is_empty() {
+        return None;
+    }
+
+    // 1. Exact canonical match.
+    if let Some((orig, _)) = data_files.iter().find(|(_, clean)| clean == &req_clean) {
+        return Some(*orig);
+    }
+
+    // 2. Path-segment suffix match (prefer most specific / longest path match).
+    let suffix_match = data_files
+        .iter()
+        .filter(|(_, clean)| {
+            path_has_segment_suffix(&req_clean, clean) || path_has_segment_suffix(clean, &req_clean)
+        })
+        .max_by_key(|(_, clean)| clean.len())
+        .map(|(orig, _)| *orig);
+    if suffix_match.is_some() {
+        return suffix_match;
+    }
+
+    // 3. Unique basename fallback.
+    let req_base = req_clean.rsplit('/').next().unwrap_or(&req_clean);
+    let mut base_matches = data_files.iter().filter_map(|(orig, clean)| {
+        let base = clean.rsplit('/').next().unwrap_or(clean);
+        (base == req_base).then_some(*orig)
+    });
+    let first = base_matches.next()?;
+    if base_matches.next().is_none() {
+        Some(first)
+    } else {
+        None
+    }
 }
 
 /// Computes table-level multi-file & Iceberg/Delta HTTP I/O attribution.
@@ -237,10 +312,13 @@ pub fn analyze_lakehouse(
         .map(|f| f.file_name.as_str())
         .filter(|name| classify_request_path(name) == LakehouseRequestCategory::ParquetData)
         .collect();
+    let canonical_data_files: Vec<(&str, String)> = data_file_names
+        .iter()
+        .map(|&name| (name, canonicalize_lakehouse_path(name)))
+        .collect();
     let touched_data_files: BTreeSet<&str> = requests
         .iter()
-        .filter(|r| data_file_names.contains(r.path.as_str()))
-        .map(|r| r.path.as_str())
+        .filter_map(|r| match_known_data_file(&r.path, &canonical_data_files))
         .collect();
 
     let data_files_total = data_file_names.len();
@@ -394,5 +472,98 @@ mod tests {
         assert_eq!(summary.delete_file_request_count, 1);
         assert_eq!(summary.delete_file_bytes_downloaded, 32_768);
         assert!((summary.metadata_request_pct - 60.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn delete_file_heuristic_avoids_benign_names_and_catches_iceberg_patterns() {
+        // Benign table/file names containing "delete" must remain ParquetData.
+        for benign in [
+            "data/user_deleted_events.parquet",
+            "warehouse/soft_delete_audit.parquet",
+            "tables/account_deletions_2025.parquet",
+        ] {
+            assert_eq!(
+                classify_request_path(benign),
+                LakehouseRequestCategory::ParquetData,
+                "benign path `{benign}` must not be misclassified as Iceberg delete file"
+            );
+        }
+
+        // Real Iceberg Merge-on-Read positional & equality delete naming conventions.
+        for delete_path in [
+            "warehouse/db/orders/delete/00001.parquet",
+            "warehouse/db/orders/deletes/00002.parquet",
+            "data/00001-deletes.parquet",
+            "data/00001-pos-delete-0.parquet",
+            "data/00001-eq-delete-0.parquet",
+            "data/00001_pos_delete.parquet",
+            "data/00001_eq_delete.parquet",
+            "data/pos-deletes-0001.parquet",
+            "data/eq-deletes-0001.parquet",
+            "data/deletes-0001.parquet",
+        ] {
+            assert_eq!(
+                classify_request_path(delete_path),
+                LakehouseRequestCategory::IcebergDeleteFile,
+                "delete path `{delete_path}` must classify as IcebergDeleteFile"
+            );
+        }
+
+        // S3 ListObjects v1 (`prefix=` / `delimiter=`) on bucket path classifies as ListObjects.
+        assert_eq!(
+            classify_request_path("my-bucket?prefix=tables/&delimiter=/"),
+            LakehouseRequestCategory::ListObjects
+        );
+    }
+
+    fn mk_dummy_file_map(file_name: &str) -> ParquetFileMap {
+        ParquetFileMap {
+            file_name: file_name.into(),
+            file_size: 1_024,
+            sha256: "0".repeat(64),
+            num_rows: 100,
+            num_row_groups: 1,
+            num_columns: 1,
+            created_by: None,
+            format_version: 2,
+            footer_offset: 900,
+            footer_len: 116,
+            has_page_index: false,
+            has_bloom_filters: false,
+            columns: Vec::new(),
+            row_groups: Vec::new(),
+            chunks: Vec::new(),
+            regions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn canonicalizes_data_files_touched_across_bucket_prefixes_and_queries() {
+        let files = vec![
+            mk_dummy_file_map("data/a.parquet"),
+            mk_dummy_file_map("data/b.parquet"),
+            mk_dummy_file_map("year=2025/month=01/part-0.parquet"),
+            mk_dummy_file_map("year=2025/month=02/part-0.parquet"),
+        ];
+        let events = vec![
+            // Bucket-prefixed proxy path + query string matching `data/a.parquet`.
+            mk_event(1, "my-bucket/data/a.parquet?versionId=v1", 512, 0, 100),
+            // Exact path with leading slash for the same file (must not double-count!).
+            mk_event(2, "/data/a.parquet", 256, 120, 100),
+            // Bucket-prefixed Hive partition path matching ONLY month=01 (not month=02).
+            mk_event(
+                3,
+                "my-bucket/year=2025/month=01/part-0.parquet",
+                512,
+                250,
+                100,
+            ),
+        ];
+
+        let summary = analyze_lakehouse(&files, &events).unwrap();
+        assert_eq!(summary.format, LakehouseFormat::HivePartitioned);
+        assert_eq!(summary.data_files_total, 4);
+        assert_eq!(summary.data_files_touched, 2);
+        assert!((summary.file_pruning_pct - 50.0).abs() < 0.01);
     }
 }

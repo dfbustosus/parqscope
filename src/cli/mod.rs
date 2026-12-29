@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use clap::{Args, CommandFactory, Parser, Subcommand};
 
 use crate::analyze::diff_analyses;
+use crate::config::{ParqscopeConfig, ProfileConfig};
 use crate::doctor::{format_doctor_report, run_doctor};
 use crate::engines::{detect_engines, EngineKind};
 use crate::error::{Error, Result};
@@ -52,6 +53,14 @@ pub struct Cli {
     #[arg(long)]
     pub no_open: bool,
 
+    /// Path to a `parqscope.toml` configuration file (auto-discovered in CWD if omitted).
+    #[arg(long, global = true)]
+    pub config: Option<PathBuf>,
+
+    /// Named profile from `parqscope.toml` (`[profiles.<name>]`).
+    #[arg(long, global = true)]
+    pub profile: Option<String>,
+
     /// Subcommand to execute.
     #[command(subcommand)]
     pub command: Option<Commands>,
@@ -69,9 +78,9 @@ pub struct RunArgs {
     /// Pass multiple times (`--engine duckdb --engine polars`) or comma-separated to compare side by side.
     #[arg(short, long, value_delimiter = ',')]
     pub engine: Vec<String>,
-    /// Number of cold iterations to execute per engine (reports median-bytes run when > 1).
-    #[arg(long, default_value_t = 1)]
-    pub repeat: usize,
+    /// Number of cold iterations to execute per engine (reports median-bytes run + IQR/p95/CV when > 1).
+    #[arg(long)]
+    pub repeat: Option<usize>,
     /// Custom shell command when `--engine custom` (receives `$PARQSCOPE_URL` and `{{url}}`).
     #[arg(long)]
     pub cmd: Option<String>,
@@ -79,8 +88,8 @@ pub struct RunArgs {
     #[arg(long)]
     pub label: Option<String>,
     /// Simulated network profile (`local`, `s3-same-region`, `s3-cross-region`, `wan`).
-    #[arg(long, default_value = "local")]
-    pub net_profile: String,
+    #[arg(long)]
+    pub net_profile: Option<String>,
     /// Override per-request simulated RTT latency in milliseconds.
     #[arg(long)]
     pub latency_ms: Option<u64>,
@@ -354,8 +363,8 @@ pub enum Commands {
         #[arg(short, long)]
         query: String,
         /// Query engine (`auto`, `duckdb`, `polars`, `datafusion`, `pyarrow`, `clickhouse`, `probe`).
-        #[arg(short, long, default_value = "auto")]
-        engine: String,
+        #[arg(short, long)]
+        engine: Option<String>,
         /// Custom command template containing `{{url}}` (implies `--engine custom`).
         #[arg(long)]
         cmd: Option<String>,
@@ -363,7 +372,7 @@ pub enum Commands {
         #[arg(long, value_delimiter = ',')]
         sort_by: Vec<String>,
         /// Compression codecs to test (`snappy`, `lz4`, `gzip`, `brotli`, `uncompressed`).
-        #[arg(long, value_delimiter = ',', default_values_t = vec!["snappy".to_string(), "gzip".to_string()])]
+        #[arg(long, value_delimiter = ',')]
         codecs: Vec<String>,
         /// Target maximum rows per row group (auto-tuned from dataset size when omitted).
         #[arg(long)]
@@ -372,11 +381,11 @@ pub enum Commands {
         #[arg(long)]
         bloom: bool,
         /// Daily query volume used for monthly/annual S3/R2/GCS cost projections.
-        #[arg(long, default_value_t = 10_000)]
-        queries_per_day: u64,
+        #[arg(long)]
+        queries_per_day: Option<u64>,
         /// Network profile (`local`, `s3-same-region`, `s3-cross-region`, `wan`).
-        #[arg(long, default_value = "local")]
-        net_profile: String,
+        #[arg(long)]
+        net_profile: Option<String>,
         /// Write the winning optimized Parquet file to this path.
         #[arg(short, long)]
         out: Option<PathBuf>,
@@ -446,7 +455,37 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
         return Ok(());
     };
 
-    Box::pin(dispatch_command(cmd, cli.ui, cli.ui_port, cli.no_open)).await
+    let profile_cfg = resolve_cli_profile(cli.config.as_deref(), cli.profile.as_deref())?;
+
+    Box::pin(dispatch_command(
+        cmd,
+        cli.ui,
+        cli.ui_port,
+        cli.no_open,
+        profile_cfg,
+    ))
+    .await
+}
+
+fn resolve_cli_profile(
+    config_path: Option<&std::path::Path>,
+    profile_name: Option<&str>,
+) -> Result<ProfileConfig> {
+    if let Some(path) = config_path {
+        let cfg = ParqscopeConfig::load(path)?;
+        return cfg.resolve_profile(profile_name);
+    }
+    let cwd = std::env::current_dir()?;
+    if let Some((_, cfg)) = ParqscopeConfig::discover(&cwd)? {
+        return cfg.resolve_profile(profile_name);
+    }
+    if let Some(name) = profile_name {
+        return Err(Error::Config(format!(
+            "profile `{name}` requested via --profile, but no parqscope.toml was found in {}",
+            cwd.display()
+        )));
+    }
+    Ok(ProfileConfig::default())
 }
 
 async fn dispatch_command(
@@ -454,6 +493,7 @@ async fn dispatch_command(
     global_ui: bool,
     global_ui_port: u16,
     global_no_open: bool,
+    profile_cfg: ProfileConfig,
 ) -> Result<()> {
     match cmd {
         Commands::Doctor { json } => {
@@ -543,9 +583,33 @@ async fn dispatch_command(
                 no_open,
             } = *boxed;
             let sql = resolve_query_arg(&query)?;
-            let engine_kinds = resolve_engine_args(&engine, cmd.is_some())?;
-            let repeats = repeat.clamp(1, 20);
-            let mut profile = NetworkProfile::from_preset(&net_profile)?;
+            let effective_engines: Vec<String> = if !engine.is_empty() {
+                engine
+            } else if let Some(ref cfg_engine) = profile_cfg.engine {
+                cfg_engine
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let engine_kinds = resolve_engine_args(&effective_engines, cmd.is_some())?;
+            let repeats = repeat
+                .or_else(|| profile_cfg.repeat.map(|r| r as usize))
+                .unwrap_or(1)
+                .clamp(1, 20);
+            let effective_net = net_profile
+                .or_else(|| profile_cfg.net_profile.clone())
+                .unwrap_or_else(|| "local".to_string());
+            let effective_verify = verify_results || profile_cfg.verify_results.unwrap_or(false);
+            let effective_fail_overlap =
+                fail_on_overlap || profile_cfg.fail_on_overlap.unwrap_or(false);
+            let effective_slo = slo.or_else(|| profile_cfg.slo.clone());
+            let effective_max_bytes_reg = max_bytes_regression.or(profile_cfg.max_bytes_regression);
+            let effective_max_reqs_reg =
+                max_requests_regression.or(profile_cfg.max_requests_regression);
+            let mut profile = NetworkProfile::from_preset(&effective_net)?;
             if let Some(ms) = latency_ms {
                 profile.latency_ms = ms;
                 profile.name = "custom".into();
@@ -573,24 +637,36 @@ async fn dispatch_command(
                         custom_cmd: cmd.clone(),
                         label: run_label.clone(),
                         net_profile: profile.clone(),
-                        verify_results,
+                        verify_results: effective_verify,
                     })
                     .await?;
                     runs.push(rep);
                 }
                 if runs.len() > 1 {
                     runs.sort_by_key(|r| r.analysis.total_bytes_downloaded);
-                    let min_b = runs
-                        .first()
-                        .map_or(0, |r| r.analysis.total_bytes_downloaded);
-                    let max_b = runs.last().map_or(0, |r| r.analysis.total_bytes_downloaded);
+                    let bytes_samples: Vec<f64> = runs
+                        .iter()
+                        .map(|r| r.analysis.total_bytes_downloaded as f64)
+                        .collect();
+                    let wave_samples: Vec<f64> = runs
+                        .iter()
+                        .map(|r| r.analysis.serial_waves as f64)
+                        .collect();
+                    let bytes_disp = compute_repeat_dispersion(&bytes_samples);
+                    let waves_disp = compute_repeat_dispersion(&wave_samples);
                     let med = runs[runs.len() / 2].clone();
                     eprintln!(
-                        "[repeat={repeats}] {}: min={} median={} max={} ({} reqs)",
+                        "[repeat={repeats} · {}] {}: bytes min={} med={} p95={} max={} IQR={} CV={:.1}% | waves med={:.0} p95={:.0} ({} reqs)",
+                        bytes_disp.stability_label(),
                         med.display_label(),
-                        crate::report::format_bytes(min_b),
-                        crate::report::format_bytes(med.analysis.total_bytes_downloaded),
-                        crate::report::format_bytes(max_b),
+                        crate::report::format_bytes(bytes_disp.min as u64),
+                        crate::report::format_bytes(bytes_disp.median as u64),
+                        crate::report::format_bytes(bytes_disp.p95 as u64),
+                        crate::report::format_bytes(bytes_disp.max as u64),
+                        crate::report::format_bytes(bytes_disp.iqr as u64),
+                        bytes_disp.cv_pct,
+                        waves_disp.median,
+                        waves_disp.p95,
                         med.analysis.http_request_count
                     );
                     reports.push(med);
@@ -607,7 +683,7 @@ async fn dispatch_command(
 
             // Cross-engine result checksum parity check when --verify-results is active.
             let mut parity_failed = false;
-            if verify_results && reports.len() > 1 {
+            if effective_verify && reports.len() > 1 {
                 let hashes: Vec<(String, &str)> = reports
                     .iter()
                     .filter_map(|r| {
@@ -641,17 +717,17 @@ async fn dispatch_command(
                 Some(ref bp) => Some(load_trace_json(bp)?),
                 None => None,
             };
-            let mut policy = match slo {
+            let mut policy = match effective_slo {
                 Some(ref expr) => SloPolicy::parse(expr)?,
                 None => SloPolicy::default(),
             };
-            if fail_on_overlap {
+            if effective_fail_overlap {
                 policy.max_overlap_pct = Some(0.0);
             }
-            if let Some(v) = max_bytes_regression {
+            if let Some(v) = effective_max_bytes_reg {
                 policy.max_bytes_regression_pct = Some(v);
             }
-            if let Some(v) = max_requests_regression {
+            if let Some(v) = effective_max_reqs_reg {
                 policy.max_requests_regression_pct = Some(v);
             }
 
@@ -736,7 +812,7 @@ async fn dispatch_command(
                     "result parity mismatch across compared engines".into(),
                 ));
             }
-            if fail_on_overlap {
+            if effective_fail_overlap {
                 if let Some(offender) = reports.iter().find(|r| r.analysis.overlap_bytes > 0) {
                     return Err(Error::GateFailed(format!(
                         "`{}` downloaded {} overlapping bytes ({:.2}%)",
@@ -829,6 +905,15 @@ async fn dispatch_command(
             }
             let mut reports = Vec::with_capacity(files.len());
             for f in files {
+                let meta_len = std::fs::metadata(&f)?.len();
+                if meta_len > crate::trace::io::MAX_TRACE_JSON_BYTES {
+                    return Err(Error::Config(format!(
+                        "trace JSON `{}` is {} bytes, exceeding maximum allowed size of {} bytes",
+                        f.display(),
+                        meta_len,
+                        crate::trace::io::MAX_TRACE_JSON_BYTES
+                    )));
+                }
                 let text = std::fs::read_to_string(&f)?;
                 let trimmed = text.trim_start();
                 if trimmed.starts_with('[') {
@@ -848,8 +933,11 @@ async fn dispatch_command(
                 std::fs::write(&p, render_html_report(&reports))?;
                 println!("Wrote HTML report to {}", p.display());
             }
-            if ui {
-                launch_studio(reports, ui_port, !no_open).await
+            let effective_ui = ui || global_ui;
+            let effective_port = if ui { ui_port } else { global_ui_port };
+            let effective_open = !(no_open || global_no_open);
+            if effective_ui {
+                launch_studio(reports, effective_port, effective_open).await
             } else if !exported {
                 run_tui(reports)
             } else {
@@ -1028,17 +1116,35 @@ async fn dispatch_command(
             html,
             ui,
         } => {
+            let effective_engine = engine
+                .or_else(|| profile_cfg.engine.clone())
+                .unwrap_or_else(|| "auto".to_string());
+            let effective_codecs = if !codecs.is_empty() {
+                codecs
+            } else if let Some(ref cfg_codecs) = profile_cfg.codecs {
+                cfg_codecs.clone()
+            } else {
+                vec!["snappy".to_string(), "gzip".to_string()]
+            };
+            let effective_rg = row_group_rows.or(profile_cfg.row_group_rows);
+            let effective_bloom = bloom || profile_cfg.bloom.unwrap_or(false);
+            let effective_qpd = queries_per_day
+                .or(profile_cfg.queries_per_day)
+                .unwrap_or(10_000);
+            let effective_net = net_profile
+                .or_else(|| profile_cfg.net_profile.clone())
+                .unwrap_or_else(|| "local".to_string());
             Box::pin(run_optimize_cmd(OptimizeCmdArgs {
                 path,
                 query,
-                engine,
+                engine: effective_engine,
                 cmd,
                 sort_by,
-                codecs,
-                row_group_rows,
-                bloom,
-                queries_per_day,
-                net_profile,
+                codecs: effective_codecs,
+                row_group_rows: effective_rg,
+                bloom: effective_bloom,
+                queries_per_day: effective_qpd,
+                net_profile: effective_net,
                 out,
                 json,
                 card,
@@ -1332,6 +1438,82 @@ fn resolve_single_engine_arg(engine: &str) -> Result<EngineKind> {
     EngineKind::parse(engine)
 }
 
+/// Across-run statistical dispersion summary for `--repeat N` traces.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RepeatDispersion {
+    min: f64,
+    median: f64,
+    p95: f64,
+    max: f64,
+    iqr: f64,
+    cv_pct: f64,
+}
+
+impl RepeatDispersion {
+    fn stability_label(self) -> &'static str {
+        if self.cv_pct <= 2.0 {
+            "STABLE"
+        } else if self.cv_pct <= 10.0 {
+            "MODERATE"
+        } else {
+            "NOISY"
+        }
+    }
+}
+
+fn compute_repeat_dispersion(samples: &[f64]) -> RepeatDispersion {
+    if samples.is_empty() {
+        return RepeatDispersion {
+            min: 0.0,
+            median: 0.0,
+            p95: 0.0,
+            max: 0.0,
+            iqr: 0.0,
+            cv_pct: 0.0,
+        };
+    }
+    let mut sorted: Vec<f64> = samples.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let n = sorted.len();
+    let pct = |p: f64| -> f64 {
+        let idx = ((p / 100.0) * (n.saturating_sub(1) as f64)).round() as usize;
+        sorted[idx.min(n - 1)]
+    };
+    let min = sorted[0];
+    let max = sorted[n - 1];
+    let median = if n % 2 == 1 {
+        sorted[n / 2]
+    } else {
+        (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0
+    };
+    let q25 = pct(25.0);
+    let q75 = pct(75.0);
+    let p95 = pct(95.0);
+    let iqr = (q75 - q25).max(0.0);
+    let mean = sorted.iter().sum::<f64>() / (n as f64);
+    let cv_pct = if n > 1 && mean > 0.0 {
+        let var = sorted
+            .iter()
+            .map(|x| {
+                let d = *x - mean;
+                d * d
+            })
+            .sum::<f64>()
+            / ((n - 1) as f64);
+        (var.sqrt() / mean) * 100.0
+    } else {
+        0.0
+    };
+    RepeatDispersion {
+        min,
+        median,
+        p95,
+        max,
+        iqr,
+        cv_pct,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1344,6 +1526,8 @@ mod tests {
             ui_port: 0,
             no_open: true,
             mcp: false,
+            config: None,
+            profile: None,
             command: None,
         };
         let fut = run_cli(cli);
@@ -1352,5 +1536,19 @@ mod tests {
             size < 8192,
             "run_cli future is too large ({size} bytes) — box heavy subcommand futures"
         );
+    }
+
+    #[test]
+    fn repeat_dispersion_classifies_stable_and_noisy_runs() {
+        let stable = compute_repeat_dispersion(&[1000.0, 1000.0, 1005.0, 1000.0, 1000.0]);
+        assert_eq!(stable.stability_label(), "STABLE");
+        assert!((stable.median - 1000.0).abs() < 1e-6);
+        assert!(stable.cv_pct < 1.0);
+
+        let noisy = compute_repeat_dispersion(&[100.0, 200.0, 400.0, 800.0, 1600.0]);
+        assert_eq!(noisy.stability_label(), "NOISY");
+        assert!((noisy.median - 400.0).abs() < 1e-6);
+        assert!(noisy.iqr > 0.0);
+        assert!(noisy.p95 >= 800.0);
     }
 }

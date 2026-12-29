@@ -12,6 +12,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
 use arrow_array::types::{
@@ -215,6 +216,9 @@ pub struct EvaluatedCandidate {
     pub serial_waves: usize,
     /// Projected S3 RTT overhead (`serial_waves * 20 ms`).
     pub projected_s3_rtt_ms: u64,
+    /// Signed projected S3 RTT delta relative to baseline (`candidate - baseline`; negative means faster).
+    #[serde(default)]
+    pub rtt_delta_ms: i64,
     /// Row-group pruning percentage achieved by this candidate.
     pub row_group_pruning_pct: f64,
     /// Overlap waste percentage.
@@ -295,77 +299,179 @@ impl OptimizeReport {
 
 /// Extracts likely sort-key columns from SQL `WHERE` predicates that exist in
 /// `schema_columns`, ordering equality (`=` / `IN`) predicates before range
-/// (`BETWEEN` / `<` / `<=` / `>` / `>=`) predicates.
+/// (`BETWEEN` / `<` / `<=` / `>` / `>=`) predicates, with support for
+/// table-qualified names (`t.col`), reversed comparisons (`20250115 = col`),
+/// and fallback to `ORDER BY` columns when `WHERE` yields no matches.
 pub fn infer_sort_columns_from_sql(query: &str, schema_columns: &[String]) -> Vec<String> {
     let lower = query.to_ascii_lowercase();
-    let Some(where_pos) = find_keyword(&lower, "where") else {
-        return Vec::new();
-    };
-    let after_where = &query[where_pos + 5..];
-    let lower_after = &lower[where_pos + 5..];
-    let end_pos = ["group by", "order by", "having", "limit", "offset", ";"]
+    if let Some((where_pos, where_len)) = find_phrase(&lower, &["where"]) {
+        let after_where = &query[where_pos + where_len..];
+        let lower_after = &lower[where_pos + where_len..];
+        let end_pos = [
+            &["group", "by"][..],
+            &["order", "by"][..],
+            &["having"][..],
+            &["limit"][..],
+            &["offset"][..],
+            &[";"][..],
+        ]
         .iter()
-        .filter_map(|kw| find_keyword(lower_after, kw))
+        .filter_map(|kw| find_phrase(lower_after, kw).map(|(p, _)| p))
         .min()
         .unwrap_or(after_where.len());
-    let clause = &after_where[..end_pos];
+        let clause = &after_where[..end_pos];
 
-    let mut eq_cols: Vec<String> = Vec::new();
-    let mut range_cols: Vec<String> = Vec::new();
-    let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut eq_cols: Vec<String> = Vec::new();
+        let mut range_cols: Vec<String> = Vec::new();
+        let mut eq_seen: BTreeSet<String> = BTreeSet::new();
+        let mut range_seen: BTreeSet<String> = BTreeSet::new();
 
-    // Tokenize into identifiers & operators.
-    let tokens = tokenize_sql_clause(clause);
-    for i in 0..tokens.len() {
-        let tok = tokens[i].trim_matches(|c| c == '"' || c == '`' || c == '[' || c == ']');
-        let Some(canonical) = schema_columns.iter().find(|c| c.eq_ignore_ascii_case(tok)) else {
-            continue;
-        };
-        let next_op = tokens
-            .get(i + 1)
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_default();
-        let prev_op = i
-            .checked_sub(1)
-            .and_then(|p| tokens.get(p))
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_default();
+        // Tokenize into identifiers & operators.
+        let tokens = tokenize_sql_clause(clause);
+        for i in 0..tokens.len() {
+            let Some(canonical) = resolve_schema_column(&tokens[i], schema_columns) else {
+                continue;
+            };
+            let next_op = tokens
+                .get(i + 1)
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            let prev_op = i
+                .checked_sub(1)
+                .and_then(|p| tokens.get(p))
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
 
-        let is_eq = matches!(next_op.as_str(), "=" | "in") || prev_op == "=";
-        let is_range = matches!(next_op.as_str(), "<" | "<=" | ">" | ">=" | "between")
-            || matches!(prev_op.as_str(), "<" | "<=" | ">" | ">=");
+            let is_eq = matches!(next_op.as_str(), "=" | "in") || prev_op == "=";
+            let is_range = matches!(next_op.as_str(), "<" | "<=" | ">" | ">=" | "between")
+                || matches!(prev_op.as_str(), "<" | "<=" | ">" | ">=");
 
-        if !is_eq && !is_range {
-            continue;
-        }
-        if seen.insert(canonical.clone()) {
             if is_eq {
-                eq_cols.push(canonical.clone());
-            } else {
-                range_cols.push(canonical.clone());
+                if eq_seen.insert(canonical.clone()) {
+                    eq_cols.push(canonical);
+                }
+            } else if is_range && range_seen.insert(canonical.clone()) {
+                range_cols.push(canonical);
             }
+        }
+
+        for col in range_cols {
+            if eq_seen.insert(col.clone()) {
+                eq_cols.push(col);
+            }
+        }
+
+        if !eq_cols.is_empty() {
+            return eq_cols;
         }
     }
 
-    eq_cols.extend(range_cols);
-    eq_cols
+    // Fallback: extract schema-matching sort keys from `ORDER BY` when `WHERE`
+    // is absent or references no schema columns.
+    infer_order_by_columns(query, &lower, schema_columns)
 }
 
-fn find_keyword(lower_sql: &str, keyword: &str) -> Option<usize> {
-    let bytes = lower_sql.as_bytes();
-    let kw_len = keyword.len();
-    let mut offset = 0;
-    while let Some(pos) = lower_sql[offset..].find(keyword) {
-        let abs = offset + pos;
-        let before_ok =
-            abs == 0 || !(bytes[abs - 1].is_ascii_alphanumeric() || bytes[abs - 1] == b'_');
-        let after = abs + kw_len;
-        let after_ok =
-            after >= bytes.len() || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_');
-        if before_ok && after_ok {
-            return Some(abs);
+fn infer_order_by_columns(query: &str, lower: &str, schema_columns: &[String]) -> Vec<String> {
+    let Some((order_pos, order_len)) = find_phrase(lower, &["order", "by"]) else {
+        return Vec::new();
+    };
+    let after_order = &query[order_pos + order_len..];
+    let lower_after = &lower[order_pos + order_len..];
+    let end_pos = [&["limit"][..], &["offset"][..], &["fetch"][..], &[";"][..]]
+        .iter()
+        .filter_map(|kw| find_phrase(lower_after, kw).map(|(p, _)| p))
+        .min()
+        .unwrap_or(after_order.len());
+    let clause = &after_order[..end_pos];
+
+    let mut cols: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for item in clause.split(',') {
+        for tok in tokenize_sql_clause(item) {
+            let lower_tok = tok.to_ascii_lowercase();
+            if matches!(
+                lower_tok.as_str(),
+                "asc" | "desc" | "nulls" | "first" | "last"
+            ) {
+                continue;
+            }
+            if let Some(canonical) = resolve_schema_column(&tok, schema_columns) {
+                if seen.insert(canonical.clone()) {
+                    cols.push(canonical);
+                }
+            }
         }
-        offset = abs + 1;
+    }
+    cols
+}
+
+fn resolve_schema_column(raw_tok: &str, schema_columns: &[String]) -> Option<String> {
+    if raw_tok.starts_with('\'') {
+        return None;
+    }
+    let cleaned = strip_ident_quotes(raw_tok);
+    if let Some(found) = schema_columns
+        .iter()
+        .find(|c| c.eq_ignore_ascii_case(cleaned))
+    {
+        return Some(found.clone());
+    }
+    if let Some((_, col_part)) = raw_tok.rsplit_once('.') {
+        let col_clean = strip_ident_quotes(col_part);
+        if !col_clean.is_empty() {
+            if let Some(found) = schema_columns
+                .iter()
+                .find(|c| c.eq_ignore_ascii_case(col_clean))
+            {
+                return Some(found.clone());
+            }
+        }
+    }
+    None
+}
+
+fn strip_ident_quotes(tok: &str) -> &str {
+    tok.trim_matches(|c| matches!(c, '"' | '`' | '[' | ']'))
+}
+
+fn find_phrase(lower_sql: &str, words: &[&str]) -> Option<(usize, usize)> {
+    let first = *words.first()?;
+    if first == ";" {
+        return lower_sql.find(';').map(|pos| (pos, 1));
+    }
+    let bytes = lower_sql.as_bytes();
+    let mut offset = 0;
+    while let Some(rel) = lower_sql[offset..].find(first) {
+        let start = offset + rel;
+        let before_ok =
+            start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        let mut cursor = start + first.len();
+        let mut after_ok = cursor >= bytes.len()
+            || !(bytes[cursor].is_ascii_alphanumeric() || bytes[cursor] == b'_');
+        if before_ok && after_ok {
+            let mut matched_all = true;
+            for &word in &words[1..] {
+                let ws_start = cursor;
+                while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                    cursor += 1;
+                }
+                if cursor == ws_start || !lower_sql[cursor..].starts_with(word) {
+                    matched_all = false;
+                    break;
+                }
+                cursor += word.len();
+                after_ok = cursor >= bytes.len()
+                    || !(bytes[cursor].is_ascii_alphanumeric() || bytes[cursor] == b'_');
+                if !after_ok {
+                    matched_all = false;
+                    break;
+                }
+            }
+            if matched_all {
+                return Some((start, cursor - start));
+            }
+        }
+        offset = start + 1;
     }
     None
 }
@@ -432,6 +538,18 @@ fn auto_tune_row_group_rows(total_rows: u64) -> usize {
     }
     let target = (total_rows / 32).clamp(1_000, 131_072);
     target as usize
+}
+
+/// Computes a finer-grained counterfactual row-group size (`target_rg / 2`,
+/// clamped to `>= 4_096` for large datasets and `>= 512` for medium datasets)
+/// to test pruning precision vs. Thrift footer overhead.
+fn finer_row_group_rows(target_rg: usize) -> Option<usize> {
+    let fine = if target_rg >= 8_192 {
+        (target_rg / 2).max(4_096)
+    } else {
+        (target_rg / 2).max(512)
+    };
+    (fine < target_rg).then_some(fine)
 }
 
 /// Runs counterfactual physical layout optimization:
@@ -513,23 +631,46 @@ pub async fn run_optimize(opts: &OptimizeOptions) -> Result<OptimizeReport> {
         });
     }
 
-    if opts.test_bloom && !sort_columns.is_empty() {
-        let primary_codec = codecs[0];
-        specs.push(LayoutCandidateSpec {
-            name: format!(
-                "sorted({})+bloom+{}",
-                sort_columns.join(","),
-                primary_codec.as_str()
-            ),
-            sort_columns: sort_columns.clone(),
-            compression: primary_codec,
-            row_group_rows: target_rg,
-            page_index: true,
-            bloom_filter_on_sort_keys: true,
-        });
+    if opts.row_group_rows.is_none() && input_map.num_rows >= 16_384 && !sort_columns.is_empty() {
+        let reserved_for_bloom = usize::from(opts.test_bloom);
+        if specs.len() + reserved_for_bloom < 6 {
+            if let (Some(&primary_codec), Some(fine_rg)) =
+                (codecs.first(), finer_row_group_rows(target_rg))
+            {
+                specs.push(LayoutCandidateSpec {
+                    name: format!(
+                        "sorted({})+rg{fine_rg}+{}",
+                        sort_columns.join(","),
+                        primary_codec.as_str()
+                    ),
+                    sort_columns: sort_columns.clone(),
+                    compression: primary_codec,
+                    row_group_rows: fine_rg,
+                    page_index: true,
+                    bloom_filter_on_sort_keys: false,
+                });
+            }
+        }
     }
 
-    // 4. Materialize candidates into a temp workspace and trace each with identical engine & query.
+    if opts.test_bloom && !sort_columns.is_empty() {
+        if let Some(&primary_codec) = codecs.first() {
+            specs.push(LayoutCandidateSpec {
+                name: format!(
+                    "sorted({})+bloom+{}",
+                    sort_columns.join(","),
+                    primary_codec.as_str()
+                ),
+                sort_columns: sort_columns.clone(),
+                compression: primary_codec,
+                row_group_rows: target_rg,
+                page_index: true,
+                bloom_filter_on_sort_keys: true,
+            });
+        }
+    }
+
+    // 4. Materialize candidates into a drop-guarded temp workspace and trace each with identical engine & query.
     let work_dir = create_temp_work_dir()?;
     let mut candidate_paths: Vec<(LayoutCandidateSpec, PathBuf)> = Vec::with_capacity(specs.len());
 
@@ -541,7 +682,7 @@ pub async fn run_optimize(opts: &OptimizeOptions) -> Result<OptimizeReport> {
     };
 
     for (idx, spec) in specs.into_iter().enumerate() {
-        let out_path = work_dir.join(format!("candidate_{idx}.parquet"));
+        let out_path = work_dir.path().join(format!("candidate_{idx}.parquet"));
         let batch_ref = if spec.sort_columns == sort_columns {
             &sorted_batch
         } else {
@@ -552,6 +693,7 @@ pub async fn run_optimize(opts: &OptimizeOptions) -> Result<OptimizeReport> {
     }
 
     let baseline_bytes = baseline.analysis.total_bytes_downloaded;
+    let baseline_rtt_ms = baseline.analysis.projected_s3_rtt_ms;
     let baseline_hash = baseline.engine.result_sha256.as_deref();
 
     let mut evaluated: Vec<(EvaluatedCandidate, PathBuf)> =
@@ -569,6 +711,8 @@ pub async fn run_optimize(opts: &OptimizeOptions) -> Result<OptimizeReport> {
         };
         let report = trace_query(&trace_opts).await?;
         let cand_bytes = report.analysis.total_bytes_downloaded;
+        let cand_rtt_ms = report.analysis.projected_s3_rtt_ms;
+        let rtt_delta_ms = cand_rtt_ms as i64 - baseline_rtt_ms as i64;
         let bytes_saved = baseline_bytes as i64 - cand_bytes as i64;
         let bytes_reduction_pct = if baseline_bytes == 0 {
             0.0
@@ -593,7 +737,8 @@ pub async fn run_optimize(opts: &OptimizeOptions) -> Result<OptimizeReport> {
                 bytes_downloaded: cand_bytes,
                 http_requests: report.analysis.http_request_count,
                 serial_waves: report.analysis.serial_waves,
-                projected_s3_rtt_ms: report.analysis.projected_s3_rtt_ms,
+                projected_s3_rtt_ms: cand_rtt_ms,
+                rtt_delta_ms,
                 row_group_pruning_pct: report.analysis.row_group_pruning_pct,
                 overlap_pct: report.analysis.overlap_pct,
                 bytes_saved,
@@ -629,8 +774,8 @@ pub async fn run_optimize(opts: &OptimizeOptions) -> Result<OptimizeReport> {
         written_output_path = Some(dest.display().to_string());
     }
 
-    // Clean up temporary candidate files best-effort.
-    let _ = std::fs::remove_dir_all(&work_dir);
+    // Release temporary candidate directory immediately via RAII drop guard.
+    drop(work_dir);
 
     let candidates: Vec<EvaluatedCandidate> = evaluated.into_iter().map(|(c, _)| c).collect();
     let recommended_index = if candidates.is_empty() { None } else { Some(0) };
@@ -868,14 +1013,36 @@ fn write_parquet_candidate(
     Ok(())
 }
 
-fn create_temp_work_dir() -> Result<PathBuf> {
+static NEXT_TEMP_DIR_ID: AtomicU64 = AtomicU64::new(0);
+
+/// RAII guard that removes its temporary candidate workspace on drop (including
+/// early error returns or panics).
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn create_temp_work_dir() -> Result<TempDirGuard> {
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("parqscope-optimize-{}-{ts}", std::process::id()));
+    let seq = NEXT_TEMP_DIR_ID.fetch_add(1, AtomicOrdering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "parqscope-optimize-{}-{ts}-{seq}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&dir)?;
-    Ok(dir)
+    Ok(TempDirGuard(dir))
 }
 
 /// Renders a rich terminal summary comparing baseline vs all counterfactual
@@ -911,19 +1078,20 @@ pub fn render_optimize_terminal(report: &OptimizeReport) -> String {
     let _ = writeln!(out);
     let _ = writeln!(
         out,
-        "  {:<36} {:>11} {:>6} {:>6} {:>8} {:>9} {:>15} {:>7}",
-        "LAYOUT", "DOWNLOADED", "REQS", "WAVES", "PRUNED", "FILE SIZE", "DELTA", "PARITY"
+        "  {:<36} {:>11} {:>5} {:>5} {:>8} {:>8} {:>9} {:>15} {:>6}",
+        "LAYOUT", "DOWNLOADED", "REQS", "WAVES", "RTT", "PRUNED", "FILE SIZE", "DELTA", "PARITY"
     );
-    let _ = writeln!(out, "  {}", "-".repeat(105));
+    let _ = writeln!(out, "  {}", "-".repeat(111));
 
     let base_a = &report.baseline.analysis;
     let _ = writeln!(
         out,
-        "  {:<36} {:>11} {:>6} {:>6} {:>7.1}% {:>9} {:>15} {:>7}",
+        "  {:<36} {:>11} {:>5} {:>5} {:>8} {:>7.1}% {:>9} {:>15} {:>6}",
         "baseline (original)",
         format_bytes(base_a.total_bytes_downloaded),
         base_a.http_request_count,
         base_a.serial_waves,
+        format!("~{}ms", base_a.projected_s3_rtt_ms),
         base_a.row_group_pruning_pct,
         format_bytes(report.input_file_size_bytes),
         "—",
@@ -954,11 +1122,12 @@ pub fn render_optimize_terminal(report: &OptimizeReport) -> String {
         };
         let _ = writeln!(
             out,
-            "  {:<36} {:>11} {:>6} {:>6} {:>7.1}% {:>9} {:>15} {:>7}",
+            "  {:<36} {:>11} {:>5} {:>5} {:>8} {:>7.1}% {:>9} {:>15} {:>6}",
             truncate_str(&label, 36),
             format_bytes(cand.bytes_downloaded),
             cand.http_requests,
             cand.serial_waves,
+            format!("~{}ms", cand.projected_s3_rtt_ms),
             cand.row_group_pruning_pct,
             format_bytes(cand.file_size_bytes),
             delta,
@@ -969,9 +1138,14 @@ pub fn render_optimize_terminal(report: &OptimizeReport) -> String {
     if let Some(best) = report.winner() {
         let _ = writeln!(out);
         if best.bytes_saved > 0 {
+            let rtt_note = if best.rtt_delta_ms < 0 {
+                format!(", ~{}ms faster S3 RTT", -best.rtt_delta_ms)
+            } else {
+                String::new()
+            };
             let _ = writeln!(
                 out,
-                "Recommended Layout: {} — saves {} / query ({:.1}% smaller, {:.1}x less egress, {} -> {} causal waves).",
+                "Recommended Layout: {} — saves {} / query ({:.1}% smaller, {:.1}x less egress, {} -> {} causal waves{rtt_note}).",
                 best.spec.name,
                 format_bytes(best.bytes_saved as u64),
                 best.bytes_reduction_pct,
@@ -1006,14 +1180,14 @@ pub fn render_optimize_terminal(report: &OptimizeReport) -> String {
         );
         let _ = writeln!(out, "  {}", "-".repeat(94));
         for p in &report.cost_projections {
+            let base = format!("${:.2}", p.baseline_monthly_usd);
+            let opt = format!("${:.2}", p.optimized_monthly_usd);
+            let save_mo = format!("${:.2}", p.monthly_savings_usd);
+            let save_yr = format!("${:.2}", p.annual_savings_usd);
             let _ = writeln!(
                 out,
-                "  {:<38} {:>11.2}$ {:>11.2}$ {:>12.2}$ {:>12.2}$",
-                p.label,
-                p.baseline_monthly_usd,
-                p.optimized_monthly_usd,
-                p.monthly_savings_usd,
-                p.annual_savings_usd
+                "  {:<38} {:>12} {:>12} {:>13} {:>13}",
+                p.label, base, opt, save_mo, save_yr
             );
         }
     }
@@ -1128,5 +1302,118 @@ mod tests {
         let rendered = render_optimize_terminal(&report);
         assert!(rendered.contains("Counterfactual Physical Layout Advisor"));
         assert!(rendered.contains("Cloud Egress & API Cost Projections"));
+        assert!(rendered.contains("RTT"));
+        assert!(rendered.contains("ms"));
+    }
+
+    #[test]
+    fn infers_qualified_reversed_in_and_order_by_fallback() {
+        let schema = vec![
+            "id".to_string(),
+            "event_date".to_string(),
+            "region".to_string(),
+            "amount".to_string(),
+        ];
+
+        // Table-qualified columns (`t.col`), reversed equality (`20250115 = t.event_date`),
+        // `IN (...)` treated as equality, and range predicates (`BETWEEN`, `<`) after equalities.
+        let cols = infer_sort_columns_from_sql(
+            "SELECT t.id, SUM(t.amount) FROM data t WHERE t.amount BETWEEN 10 AND 500 AND 20250115 = t.event_date AND \"t\".\"region\" IN ('us-east', 'eu-west')",
+            &schema,
+        );
+        assert_eq!(cols, vec!["event_date", "region", "amount"]);
+
+        // Reversed range (`100 < amount`) + deduplication when same column has both range and equality.
+        let dedup = infer_sort_columns_from_sql(
+            "SELECT * FROM data WHERE 100 < amount AND event_date >= 20250101 AND event_date = 20250115",
+            &schema,
+        );
+        assert_eq!(dedup, vec!["event_date", "amount"]);
+
+        // ORDER BY fallback when WHERE clause is absent.
+        let order_no_where = infer_sort_columns_from_sql(
+            "SELECT id, amount FROM data t ORDER BY t.event_date DESC NULLS LAST, region ASC LIMIT 100",
+            &schema,
+        );
+        assert_eq!(order_no_where, vec!["event_date", "region"]);
+
+        // ORDER BY fallback when WHERE yields no schema-matching columns.
+        let order_nonmatching_where = infer_sort_columns_from_sql(
+            "SELECT * FROM data WHERE 1 = 1 ORDER BY amount DESC, event_date ASC",
+            &schema,
+        );
+        assert_eq!(order_nonmatching_where, vec!["amount", "event_date"]);
+
+        // Non-empty WHERE match takes priority over ORDER BY.
+        let where_wins = infer_sort_columns_from_sql(
+            "SELECT * FROM data WHERE region IN ('us-east') ORDER BY amount DESC",
+            &schema,
+        );
+        assert_eq!(where_wins, vec!["region"]);
+    }
+
+    #[tokio::test]
+    async fn multi_row_group_grid_tests_finer_rg_and_tracks_rtt_delta() {
+        let dir = tempfile::tempdir().unwrap();
+        let shuffled = dir.path().join("shuffled_16k.parquet");
+        generate_parquet(
+            &shuffled,
+            &SynthConfig {
+                rows: 16_384,
+                row_group_rows: 1_024,
+                layout: SynthLayout::Shuffled,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let report = run_optimize(&OptimizeOptions {
+            input_path: shuffled,
+            query: DEFAULT_DEMO_QUERY.to_string(),
+            engine: EngineKind::BuiltinProbe,
+            custom_cmd: None,
+            sort_by: Vec::new(),
+            codecs: vec![CodecChoice::Snappy, CodecChoice::Gzip],
+            row_group_rows: None, // Auto-tuned multi-RG grid
+            test_bloom: false,
+            queries_per_day: 5_000,
+            network_profile: NetworkProfile::local(),
+            out_parquet: None,
+        })
+        .await
+        .unwrap();
+
+        // Expect 2 base-RG codecs + 1 finer-RG candidate (<= 6 total).
+        assert_eq!(report.candidates.len(), 3);
+        let distinct_rgs: BTreeSet<usize> = report
+            .candidates
+            .iter()
+            .map(|c| c.spec.row_group_rows)
+            .collect();
+        assert_eq!(
+            distinct_rgs.len(),
+            2,
+            "multi-RG grid must evaluate both auto-tuned and finer RG sizes, got {distinct_rgs:?}"
+        );
+        for c in &report.candidates {
+            assert_eq!(
+                c.rtt_delta_ms,
+                c.projected_s3_rtt_ms as i64 - report.baseline.analysis.projected_s3_rtt_ms as i64
+            );
+        }
+        let winner = report.winner().unwrap();
+        assert!(winner.rtt_delta_ms <= 0);
+        let rendered = render_optimize_terminal(&report);
+        assert!(rendered.contains(&format!("~{}ms", winner.projected_s3_rtt_ms)));
+    }
+
+    #[test]
+    fn temp_dir_guard_cleans_up_on_drop() {
+        let guard = create_temp_work_dir().unwrap();
+        let path = guard.path().to_path_buf();
+        std::fs::write(path.join("probe.tmp"), b"ok").unwrap();
+        assert!(path.is_dir());
+        drop(guard);
+        assert!(!path.exists(), "TempDirGuard must remove workspace on drop");
     }
 }
