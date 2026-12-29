@@ -47,10 +47,18 @@ export function buildShareSvg(reports: TraceReport[], theme: 'dark' | 'light'): 
     ? `${firstFile.num_rows.toLocaleString('en-US')} rows · ${firstFile.num_row_groups} row groups · ${formatBytes(firstFile.file_size)}`
     : 'Parquet HTTP Range Trace';
 
+  const qLower = (reports[0].query ?? '').toLowerCase();
+  const allCols = reports.flatMap((r) => r.analysis.files[0]?.columns ?? []);
+  const queriedCols = qLower
+    ? allCols.filter((c) => {
+        const re = new RegExp(`\\b${c.column_name.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`);
+        return c.bytes_downloaded > 0 && re.test(qLower);
+      })
+    : [];
   const focusCol =
-    reports
-      .flatMap((r) => r.analysis.files[0]?.columns ?? [])
-      .sort((a, b) => b.bytes_downloaded - a.bytes_downloaded)[0]?.column_name ?? 'event_date';
+    (queriedCols.length > 0 ? queriedCols : allCols).sort(
+      (a, b) => b.bytes_downloaded - a.bytes_downloaded,
+    )[0]?.column_name ?? 'event_date';
 
   const firstCov =
     reports[0].analysis.files[0]?.columns.find((c) => c.column_name === focusCol)
