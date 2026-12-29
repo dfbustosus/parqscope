@@ -993,77 +993,23 @@ async fn dispatch_command(
             markdown,
             tui,
             ui,
-        } => Box::pin(async move {
-            let proxy = ReverseProxy::bind(&upstream, port).await?;
-            println!("parqscope reverse proxy listening at {}", proxy.base_url());
-            println!("Forwarding to upstream: {upstream}");
-            println!(
-                "Passive Parquet X-Ray enabled (zero extra egress — decodes intercepted footers)."
-            );
-            println!(
-                "Tip: export AWS_ENDPOINT_URL={} for S3 clients",
-                proxy.base_url()
-            );
-            println!("Press Ctrl+C to stop and print full X-Ray report...");
-
-            let mut rx = proxy.subscribe();
-            let log_task = tokio::spawn(async move {
-                while let Ok(ev) = rx.recv().await {
-                    println!(
-                        "  [#{:>3}] {:<4} {} {} {} ({:.2} ms)",
-                        ev.seq,
-                        ev.method,
-                        ev.status,
-                        ev.path,
-                        crate::report::format_bytes(ev.delivered_bytes),
-                        ev.duration_us as f64 / 1000.0
-                    );
-                }
-            });
-
-            tokio::signal::ctrl_c().await?;
-            log_task.abort();
-            let (maps, events) = proxy.shutdown_with_maps().await;
-            let total_bytes: u64 = events.iter().map(|e| e.delivered_bytes).sum();
-            println!(
-                "\nProxy captured {} HTTP request(s), {} delivered, {} Parquet file(s) decoded.",
-                events.len(),
-                crate::report::format_bytes(total_bytes),
-                maps.len()
-            );
-
-            let report = build_proxy_trace_report(&upstream, label, maps, events);
-            if !report.files.is_empty() {
-                println!("\n{}", render_trace_terminal(&report));
-            }
-            if let Some(p) = json {
-                save_trace_json(&p, &report)?;
-            }
-            if let Some(p) = card {
-                let card_theme = CardTheme::parse(&theme)?;
-                std::fs::write(
-                    &p,
-                    render_svg_card(std::slice::from_ref(&report), card_theme),
-                )?;
-            }
-            if let Some(p) = html {
-                std::fs::write(&p, render_html_report(std::slice::from_ref(&report)))?;
-            }
-            if let Some(p) = markdown {
-                std::fs::write(
-                    &p,
-                    render_markdown_report(std::slice::from_ref(&report), None),
-                )?;
-            }
-            if tui {
-                run_tui(vec![report.clone()])?;
-            }
-            if ui || global_ui {
-                launch_studio(vec![report], global_ui_port, !global_no_open).await?;
-            }
-            Ok(())
-        })
-        .await,
+        } => {
+            Box::pin(run_proxy_cmd(ProxyCmdArgs {
+                upstream,
+                port,
+                label,
+                json,
+                card,
+                theme,
+                html,
+                markdown,
+                tui,
+                ui: ui || global_ui,
+                ui_port: global_ui_port,
+                auto_open: !global_no_open,
+            }))
+            .await
+        }
         Commands::Optimize {
             path,
             query,
@@ -1082,58 +1028,26 @@ async fn dispatch_command(
             html,
             ui,
         } => {
-            Box::pin(async move {
-                let resolved_query = resolve_query_arg(&query)?;
-                let engine_kind = if cmd.is_some() {
-                    EngineKind::Custom
-                } else {
-                    resolve_single_engine_arg(&engine)?
-                };
-                let parsed_codecs: Vec<CodecChoice> = codecs
-                    .iter()
-                    .map(|c| CodecChoice::parse(c))
-                    .collect::<Result<_>>()?;
-                let profile = NetworkProfile::from_preset(&net_profile)?;
-
-                let opt_report = run_optimize(&OptimizeOptions {
-                    input_path: path,
-                    query: resolved_query,
-                    engine: engine_kind,
-                    custom_cmd: cmd,
-                    sort_by,
-                    codecs: parsed_codecs,
-                    row_group_rows,
-                    test_bloom: bloom,
-                    queries_per_day,
-                    network_profile: profile,
-                    out_parquet: out,
-                })
-                .await?;
-
-                println!("{}", render_optimize_terminal(&opt_report));
-
-                if let Some(p) = json {
-                    std::fs::write(&p, serde_json::to_string_pretty(&opt_report)?)?;
-                }
-
-                let mut compare_reports = vec![opt_report.baseline.clone()];
-                if let Some(best) = opt_report.winner() {
-                    compare_reports.push(best.report.clone());
-                }
-                if let Some(p) = card {
-                    let card_theme = CardTheme::parse(&theme)?;
-                    std::fs::write(&p, render_svg_card(&compare_reports, card_theme))?;
-                }
-                if let Some(p) = html {
-                    std::fs::write(&p, render_html_report(&compare_reports))?;
-                }
-                if ui || global_ui {
-                    let mut all = vec![opt_report.baseline];
-                    all.extend(opt_report.candidates.into_iter().map(|c| c.report));
-                    launch_studio(all, global_ui_port, !global_no_open).await?;
-                }
-                Ok(())
-            })
+            Box::pin(run_optimize_cmd(OptimizeCmdArgs {
+                path,
+                query,
+                engine,
+                cmd,
+                sort_by,
+                codecs,
+                row_group_rows,
+                bloom,
+                queries_per_day,
+                net_profile,
+                out,
+                json,
+                card,
+                theme,
+                html,
+                ui: ui || global_ui,
+                ui_port: global_ui_port,
+                auto_open: !global_no_open,
+            }))
             .await
         }
         Commands::InitCi { file, query } => {
@@ -1154,6 +1068,165 @@ async fn dispatch_command(
             Ok(())
         }
     }
+}
+
+struct ProxyCmdArgs {
+    upstream: String,
+    port: u16,
+    label: Option<String>,
+    json: Option<PathBuf>,
+    card: Option<PathBuf>,
+    theme: String,
+    html: Option<PathBuf>,
+    markdown: Option<PathBuf>,
+    tui: bool,
+    ui: bool,
+    ui_port: u16,
+    auto_open: bool,
+}
+
+async fn run_proxy_cmd(args: ProxyCmdArgs) -> Result<()> {
+    let proxy = ReverseProxy::bind(&args.upstream, args.port).await?;
+    println!("parqscope reverse proxy listening at {}", proxy.base_url());
+    println!("Forwarding to upstream: {}", args.upstream);
+    println!("Passive Parquet X-Ray enabled (zero extra egress — decodes intercepted footers).");
+    println!(
+        "Tip: export AWS_ENDPOINT_URL={} for S3 clients",
+        proxy.base_url()
+    );
+    println!("Press Ctrl+C to stop and print full X-Ray report...");
+
+    let mut rx = proxy.subscribe();
+    let log_task = tokio::spawn(async move {
+        while let Ok(ev) = rx.recv().await {
+            println!(
+                "  [#{:>3}] {:<4} {} {} {} ({:.2} ms)",
+                ev.seq,
+                ev.method,
+                ev.status,
+                ev.path,
+                crate::report::format_bytes(ev.delivered_bytes),
+                ev.duration_us as f64 / 1000.0
+            );
+        }
+    });
+
+    tokio::signal::ctrl_c().await?;
+    log_task.abort();
+    let (maps, events) = proxy.shutdown_with_maps().await;
+    let total_bytes: u64 = events.iter().map(|e| e.delivered_bytes).sum();
+    println!(
+        "\nProxy captured {} HTTP request(s), {} delivered, {} Parquet file(s) decoded.",
+        events.len(),
+        crate::report::format_bytes(total_bytes),
+        maps.len()
+    );
+
+    let report = build_proxy_trace_report(&args.upstream, args.label, maps, events);
+    if !report.files.is_empty() {
+        println!("\n{}", render_trace_terminal(&report));
+    }
+    if let Some(p) = args.json {
+        save_trace_json(&p, &report)?;
+    }
+    if let Some(p) = args.card {
+        let card_theme = CardTheme::parse(&args.theme)?;
+        std::fs::write(
+            &p,
+            render_svg_card(std::slice::from_ref(&report), card_theme),
+        )?;
+    }
+    if let Some(p) = args.html {
+        std::fs::write(&p, render_html_report(std::slice::from_ref(&report)))?;
+    }
+    if let Some(p) = args.markdown {
+        std::fs::write(
+            &p,
+            render_markdown_report(std::slice::from_ref(&report), None),
+        )?;
+    }
+    if args.tui {
+        run_tui(vec![report.clone()])?;
+    }
+    if args.ui {
+        launch_studio(vec![report], args.ui_port, args.auto_open).await?;
+    }
+    Ok(())
+}
+
+struct OptimizeCmdArgs {
+    path: PathBuf,
+    query: String,
+    engine: String,
+    cmd: Option<String>,
+    sort_by: Vec<String>,
+    codecs: Vec<String>,
+    row_group_rows: Option<usize>,
+    bloom: bool,
+    queries_per_day: u64,
+    net_profile: String,
+    out: Option<PathBuf>,
+    json: Option<PathBuf>,
+    card: Option<PathBuf>,
+    theme: String,
+    html: Option<PathBuf>,
+    ui: bool,
+    ui_port: u16,
+    auto_open: bool,
+}
+
+async fn run_optimize_cmd(args: OptimizeCmdArgs) -> Result<()> {
+    let resolved_query = resolve_query_arg(&args.query)?;
+    let engine_kind = if args.cmd.is_some() {
+        EngineKind::Custom
+    } else {
+        resolve_single_engine_arg(&args.engine)?
+    };
+    let parsed_codecs: Vec<CodecChoice> = args
+        .codecs
+        .iter()
+        .map(|c| CodecChoice::parse(c))
+        .collect::<Result<_>>()?;
+    let profile = NetworkProfile::from_preset(&args.net_profile)?;
+
+    let opt_report = run_optimize(&OptimizeOptions {
+        input_path: args.path,
+        query: resolved_query,
+        engine: engine_kind,
+        custom_cmd: args.cmd,
+        sort_by: args.sort_by,
+        codecs: parsed_codecs,
+        row_group_rows: args.row_group_rows,
+        test_bloom: args.bloom,
+        queries_per_day: args.queries_per_day,
+        network_profile: profile,
+        out_parquet: args.out,
+    })
+    .await?;
+
+    println!("{}", render_optimize_terminal(&opt_report));
+
+    if let Some(p) = args.json {
+        std::fs::write(&p, serde_json::to_string_pretty(&opt_report)?)?;
+    }
+
+    let mut compare_reports = vec![opt_report.baseline.clone()];
+    if let Some(best) = opt_report.winner() {
+        compare_reports.push(best.report.clone());
+    }
+    if let Some(p) = args.card {
+        let card_theme = CardTheme::parse(&args.theme)?;
+        std::fs::write(&p, render_svg_card(&compare_reports, card_theme))?;
+    }
+    if let Some(p) = args.html {
+        std::fs::write(&p, render_html_report(&compare_reports))?;
+    }
+    if args.ui {
+        let mut all = vec![opt_report.baseline];
+        all.extend(opt_report.candidates.into_iter().map(|c| c.report));
+        launch_studio(all, args.ui_port, args.auto_open).await?;
+    }
+    Ok(())
 }
 
 async fn launch_studio(traces: Vec<TraceReport>, port: u16, auto_open: bool) -> Result<()> {
