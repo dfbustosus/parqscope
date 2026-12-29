@@ -108,6 +108,48 @@ pub fn render_trace_terminal(report: &TraceReport) -> String {
         format_bytes(b.bloom_filter_bytes),
         format_bytes(b.padding_bytes),
     ));
+    if let Some(lh) = &a.lakehouse {
+        out.push_str(&format!(
+            "  Lakehouse  : {} | files {}/{} touched ({:.1}% pruned)",
+            lh.format.label(),
+            lh.data_files_touched,
+            lh.data_files_total,
+            lh.file_pruning_pct
+        ));
+        if lh.metadata_request_count > 0 {
+            out.push_str(&format!(
+                " | meta {} reqs ({}, {}w, {:.1}%)",
+                lh.metadata_request_count,
+                format_bytes(lh.metadata_bytes_downloaded),
+                lh.metadata_waves,
+                lh.metadata_request_pct
+            ));
+        }
+        if lh.delete_file_request_count > 0 {
+            out.push_str(&format!(
+                " | deletes {} reqs ({})",
+                lh.delete_file_request_count,
+                format_bytes(lh.delete_file_bytes_downloaded)
+            ));
+        }
+        out.push('\n');
+        if lh.metadata_request_count > 0 || lh.delete_file_request_count > 0 {
+            let parts: Vec<String> = lh
+                .categories
+                .iter()
+                .map(|c| {
+                    format!(
+                        "{}: {} reqs ({}, {}w)",
+                        c.category.label(),
+                        c.request_count,
+                        format_bytes(c.bytes_downloaded),
+                        c.causal_waves
+                    )
+                })
+                .collect();
+            out.push_str(&format!("  Control-Pl : {}\n", parts.join(" | ")));
+        }
+    }
 
     for fa in &a.files {
         out.push_str(&format!(
@@ -212,14 +254,9 @@ pub fn render_comparison_terminal(reports: &[TraceReport], focus_column: Option<
     }
 
     // Choose focus column (explicit, or most-downloaded column in the heaviest trace).
-    let col_name = focus_column.map(ToOwned::to_owned).or_else(|| {
-        reports
-            .iter()
-            .filter_map(|r| r.analysis.files.first())
-            .flat_map(|f| f.columns.iter())
-            .max_by_key(|c| c.bytes_downloaded)
-            .map(|c| c.column_name.clone())
-    });
+    let col_name = focus_column
+        .map(ToOwned::to_owned)
+        .or_else(|| pick_focus_column(reports));
 
     if let Some(col_name) = col_name {
         out.push_str(&format!("\nRequested portions of column `{col_name}`:\n"));
@@ -422,4 +459,56 @@ fn truncate_label(s: &str, max_len: usize) -> String {
     }
     let cut: String = s.chars().take(max_len.saturating_sub(1)).collect();
     format!("{cut}…")
+}
+
+/// Picks the best focus column for multi-run comparison strips: prefers the
+/// highest-downloaded column that is explicitly referenced in the SQL query
+/// (so speculative footer tail overreads into trailing unprojected columns like
+/// `payload` never hijack the comparison heatmap).
+pub(crate) fn pick_focus_column(reports: &[TraceReport]) -> Option<String> {
+    let query_lower = reports
+        .iter()
+        .find_map(|r| r.query.as_deref())
+        .map(str::to_ascii_lowercase);
+
+    let all_cols = || {
+        reports
+            .iter()
+            .filter_map(|r| r.analysis.files.first())
+            .flat_map(|f| f.columns.iter())
+    };
+
+    if let Some(q) = &query_lower {
+        if let Some(best_queried) = all_cols()
+            .filter(|c| {
+                c.bytes_downloaded > 0 && contains_word(q, &c.column_name.to_ascii_lowercase())
+            })
+            .max_by_key(|c| c.bytes_downloaded)
+        {
+            return Some(best_queried.column_name.clone());
+        }
+    }
+
+    all_cols()
+        .max_by_key(|c| c.bytes_downloaded)
+        .map(|c| c.column_name.clone())
+}
+
+fn contains_word(haystack: &str, word: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let wb = word.as_bytes();
+    if wb.is_empty() || wb.len() > hb.len() {
+        return false;
+    }
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    for i in 0..=(hb.len() - wb.len()) {
+        if &hb[i..i + wb.len()] == wb {
+            let before_ok = i == 0 || !is_id(hb[i - 1]);
+            let after_ok = i + wb.len() == hb.len() || !is_id(hb[i + wb.len()]);
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+    }
+    false
 }
