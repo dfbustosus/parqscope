@@ -8,7 +8,7 @@
 pub mod decode;
 pub mod regions;
 
-pub use decode::{decode_parquet_bytes, decode_parquet_file};
+pub use decode::{decode_parquet_bytes, decode_parquet_file, decode_parquet_from_segments};
 pub use regions::{
     ByteRegion, ColumnChunkSummary, ColumnInfo, ParquetFileMap, RegionKind, RowGroupInfo,
 };
@@ -132,5 +132,64 @@ mod tests {
         assert!(decode_parquet_bytes("short.parquet", b"PAR1PAR1").is_err());
         assert!(decode_parquet_bytes("bad.parquet", b"NOPE12345678PAR1").is_err());
         assert!(decode_parquet_bytes("badlen.parquet", b"PAR1\xff\xff\xff\xffPAR1").is_err());
+    }
+
+    #[test]
+    fn decodes_from_sparse_two_part_footer_and_tail_segments() {
+        let full_bytes = build_sample_parquet(true, true);
+        let full_map = decode_parquet_bytes("bucket/sample.parquet", &full_bytes).unwrap();
+        let file_size = full_bytes.len() as u64;
+
+        // Pattern A: 2-part footer read (8-byte trailer + Thrift footer only, no Page Index bytes).
+        let trailer = bytes::Bytes::copy_from_slice(&full_bytes[full_bytes.len() - 8..]);
+        let footer_off = full_map.footer_offset as usize;
+        let footer = bytes::Bytes::copy_from_slice(&full_bytes[footer_off..full_bytes.len() - 8]);
+        let sparse_map = decode_parquet_from_segments(
+            "bucket/sample.parquet",
+            file_size,
+            Some("\"etag-1\""),
+            &[(file_size - 8, trailer), (full_map.footer_offset, footer)],
+        )
+        .unwrap();
+
+        assert_eq!(sparse_map.file_size, full_map.file_size);
+        assert_eq!(sparse_map.num_rows, full_map.num_rows);
+        assert_eq!(sparse_map.num_row_groups, full_map.num_row_groups);
+        assert_eq!(sparse_map.num_columns, full_map.num_columns);
+        assert!(sparse_map.has_page_index);
+        assert!(sparse_map.has_bloom_filters);
+        let sparse_total: u64 = sparse_map.regions.iter().map(ByteRegion::len).sum();
+        assert_eq!(sparse_total, file_size);
+
+        // Pattern B: speculative tail read covering Page Index + Footer + Trailer.
+        let earliest_idx = full_map
+            .regions
+            .iter()
+            .filter(|r| matches!(r.kind, RegionKind::ColumnIndex | RegionKind::OffsetIndex))
+            .map(|r| r.start)
+            .min()
+            .unwrap();
+        let tail_seg = bytes::Bytes::copy_from_slice(&full_bytes[earliest_idx as usize..]);
+        let tail_map = decode_parquet_from_segments(
+            "bucket/sample.parquet",
+            file_size,
+            Some("\"etag-1\""),
+            &[(earliest_idx, tail_seg)],
+        )
+        .unwrap();
+
+        // Both Page Index regions AND individual DataPage regions match the full-file decode!
+        let full_data_pages = full_map
+            .regions
+            .iter()
+            .filter(|r| r.kind == RegionKind::DataPage)
+            .count();
+        let tail_data_pages = tail_map
+            .regions
+            .iter()
+            .filter(|r| r.kind == RegionKind::DataPage)
+            .count();
+        assert_eq!(tail_data_pages, full_data_pages);
+        assert_eq!(tail_map.sha256, sparse_map.sha256);
     }
 }
