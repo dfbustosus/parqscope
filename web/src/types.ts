@@ -159,6 +159,37 @@ export interface Diagnostic {
   file_name?: string;
 }
 
+export interface LakehouseCategoryStats {
+  category:
+    | 'iceberg_metadata_json'
+    | 'iceberg_manifest_list'
+    | 'iceberg_manifest'
+    | 'iceberg_delete_file'
+    | 'delta_log_json'
+    | 'delta_checkpoint'
+    | 'parquet_data'
+    | 'list_objects'
+    | 'other';
+  request_count: number;
+  bytes_downloaded: number;
+  causal_waves: number;
+}
+
+export interface LakehouseSummary {
+  format: 'iceberg' | 'delta' | 'hive_partitioned' | 'parquet_dataset';
+  data_files_total: number;
+  data_files_touched: number;
+  file_pruning_pct: number;
+  metadata_request_count: number;
+  metadata_bytes_downloaded: number;
+  metadata_waves: number;
+  metadata_request_pct: number;
+  metadata_bytes_pct: number;
+  delete_file_request_count: number;
+  delete_file_bytes_downloaded: number;
+  categories: LakehouseCategoryStats[];
+}
+
 export interface TraceAnalysis {
   total_file_bytes: number;
   total_bytes_downloaded: number;
@@ -177,6 +208,7 @@ export interface TraceAnalysis {
   coalescing_gap_bytes?: number;
   projected_s3_rtt_ms: number;
   files: FileTraceAnalysis[];
+  lakehouse?: LakehouseSummary;
   diagnostics: Diagnostic[];
 }
 
