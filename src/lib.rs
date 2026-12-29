@@ -23,6 +23,7 @@ pub mod engines;
 pub mod error;
 pub mod gates;
 pub mod mcp;
+pub mod optimize;
 pub mod parquet_map;
 pub mod proxy;
 pub mod report;
