@@ -289,6 +289,12 @@ pub fn render_svg_card(reports: &[TraceReport], theme: CardTheme) -> String {
                 color: p.accent,
             },
         );
+        let total_rows: u64 = best.files.iter().map(|f| f.num_rows).sum();
+        let file_note = if best.files.len() > 1 {
+            format!(" · {} files", best.files.len())
+        } else {
+            String::new()
+        };
         draw_kpi(
             &mut svg,
             &p,
@@ -299,8 +305,8 @@ pub fn render_svg_card(reports: &[TraceReport], theme: CardTheme) -> String {
                 label: "DATASET LAYOUT",
                 value: &dataset_sz,
                 sub: &format!(
-                    "{total_rgs} row groups · {} rows",
-                    format_thousands(best.files.first().map_or(0, |f| f.num_rows))
+                    "{total_rgs} RGs · {} rows{file_note}",
+                    format_thousands(total_rows)
                 ),
                 color: p.text,
             },
@@ -309,6 +315,27 @@ pub fn render_svg_card(reports: &[TraceReport], theme: CardTheme) -> String {
         let r = &reports[0];
         let a = &r.analysis;
         let ov_color = if a.overlap_pct > 5.0 { p.warn } else { p.good };
+        let sub_dl = if let Some(lh) = &a.lakehouse {
+            if lh.metadata_request_count > 0 {
+                format!(
+                    "{:.2}% · {} ({} meta reqs)",
+                    a.dataset_coverage_pct,
+                    lh.format.label(),
+                    lh.metadata_request_count
+                )
+            } else {
+                format!(
+                    "{:.2}% · {}/{} files touched",
+                    a.dataset_coverage_pct, lh.data_files_touched, lh.data_files_total
+                )
+            }
+        } else {
+            format!(
+                "{:.2}% of {}",
+                a.dataset_coverage_pct,
+                format_bytes(a.total_file_bytes)
+            )
+        };
         draw_kpi(
             &mut svg,
             &p,
@@ -318,11 +345,7 @@ pub fn render_svg_card(reports: &[TraceReport], theme: CardTheme) -> String {
                 w: kpi_w,
                 label: "DOWNLOADED",
                 value: &format_bytes(a.total_bytes_downloaded),
-                sub: &format!(
-                    "{:.2}% of {}",
-                    a.dataset_coverage_pct,
-                    format_bytes(a.total_file_bytes)
-                ),
+                sub: &sub_dl,
                 color: p.accent,
             },
         );
@@ -388,12 +411,7 @@ pub fn render_svg_card(reports: &[TraceReport], theme: CardTheme) -> String {
     let total_rgs = reports[0].analysis.total_row_groups;
 
     if is_compare {
-        let focus_col = reports
-            .iter()
-            .filter_map(|r| r.analysis.files.first())
-            .flat_map(|f| f.columns.iter())
-            .max_by_key(|c| c.bytes_downloaded)
-            .map(|c| c.column_name.clone())
+        let focus_col = crate::report::terminal::pick_focus_column(reports)
             .unwrap_or_else(|| "event_date".into());
 
         svg.push_str(&format!(
