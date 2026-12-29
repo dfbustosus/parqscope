@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-29
+
 ### Added
 - **Production Rust Core Hardening & DoS Bounds:** Enabled `#![deny(missing_docs)]` and `#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]` across the crate; added `parqscope::prelude`, `assert_gate_passes`, `max_serial_waves` & `max_coalescing_gap_pct` SLO predicates, and bounded payloads/connections across MCP stdio (4 MiB line cap), trace JSON loading (64 MiB), event recording (100k events with drop counter), loopback server/proxy (128 concurrent connections, 32-level directory depth), and Web Studio (64 connections, 32 traces).
 - **Project Configuration Profiles (`parqscope.toml`) & Statistical `--repeat` Dispersion:** Added zero-dependency `parqscope.toml` auto-discovery (`[defaults]` + `[profiles.<name>]`, `--config` / `--profile`) and statistical dispersion reporting (`min / median / p95 / max / IQR / CV%` + `STABLE / MODERATE / NOISY` verdict) for `--repeat N`.
