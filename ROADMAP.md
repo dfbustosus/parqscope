@@ -26,8 +26,13 @@ This roadmap tracks the evolution of `parqscope` from v0.1 MVP through v1.0 and 
 - `cargo-fuzz` targets, Criterion benchmarks, `cargo-semver-checks`, and Codecov configuration.
 - GitHub Pages Playground (`/studio/`) + Verified Open Engine I/O Leaderboard (`/leaderboard/`).
 
+## v0.2 — Live Proxy X-Ray, Counterfactual Optimizer & Lakehouse Profiling (Delivered)
+- Real 4-engine 1M-row verified benchmarks (`DuckDB 2.0.1`, `Polars 2.2.0`, `Apache DataFusion 56.0.0`, `PyArrow 27.0.0`) + automated weekly Leaderboard CI workflow.
+- Passive zero-extra-egress Parquet footer & Page Index decoding inside `parqscope proxy` (`--card`, `--html`, `--tui`, `--ui`, `--json` full `TraceReport`).
+- Counterfactual physical layout optimizer & cloud egress cost calculator (`parqscope optimize` / `advise` + `parqscope_optimize` MCP tool) with AWS S3, Cloudflare R2, and GCS USD projections.
+- Multi-file dataset profiling in TUI (`[`/`]`), Web Studio, and SVG cards + Apache Iceberg (`metadata.json`, manifests, delete files) & Delta Lake (`_delta_log`, checkpoints) HTTP I/O attribution and 14 diagnostic rules.
+
 ## Post-v1.0 Ideas (Community Driven)
-- Apache Iceberg & Delta Lake manifest/delete-file HTTP I/O attribution.
 - First-class adapters for Spark, Trino, Velox, and Apache Arrow C++/Go readers.
-- Live S3 reverse-proxy local disk cache and multi-file trace aggregation UI.
+- Live S3 reverse-proxy local disk cache and cross-bucket cost dashboards.
 - Engine version timeline charts on the Open Engine I/O Leaderboard.
