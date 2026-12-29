@@ -101,7 +101,6 @@ hex = "0.4"
 base64 = "0.23"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 thiserror = "2"
-anyhow = "1"
 clap = { version = "4", features = ["derive"], optional = true }
 clap_complete = { version = "4", optional = true }
 clap_mangen = { version = "0.3", optional = true }
