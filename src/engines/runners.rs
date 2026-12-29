@@ -139,12 +139,17 @@ async fn run_duckdb_python(
 import sys, duckdb
 url, query = sys.argv[1], sys.argv[2]
 con = duckdb.connect()
-for pragma in ("SET enable_object_cache=false", "SET enable_http_metadata_cache=false"):
+for pragma in ("LOAD httpfs", "SET enable_object_cache=false", "SET enable_http_metadata_cache=false"):
     try:
         con.execute(pragma)
     except Exception:
-        pass
-con.execute("CREATE VIEW data AS SELECT * FROM read_parquet(?)", [url])
+        if pragma == "LOAD httpfs":
+            try:
+                con.execute("INSTALL httpfs; LOAD httpfs;")
+            except Exception:
+                pass
+escaped = url.replace("'", "''")
+con.execute(f"CREATE VIEW data AS SELECT * FROM read_parquet('{escaped}')")
 rows = con.execute(query).fetchall()
 for r in rows:
     print(",".join("" if v is None else str(v) for v in r))
@@ -238,10 +243,26 @@ async fn run_datafusion_python(
     spec: &RunSpec,
 ) -> Result<EngineMetadata> {
     let py_script = r#"
-import sys, datafusion
+import sys, urllib.parse, datafusion
+from datafusion.object_store import AmazonS3
 url, query = sys.argv[1], sys.argv[2]
+parsed = urllib.parse.urlparse(url)
+origin = f"{parsed.scheme}://{parsed.netloc}"
+parts = parsed.path.lstrip("/").split("/", 1)
+bucket = parts[0] if parts and parts[0] else "data"
+key = parts[1] if len(parts) > 1 else ""
+s3_url = f"s3://{bucket}/{key}"
+store = AmazonS3(
+    bucket_name=bucket,
+    region="us-east-1",
+    access_key_id="parqscope",
+    secret_access_key="parqscope",
+    endpoint=origin,
+    allow_http=True,
+)
 ctx = datafusion.SessionContext()
-ctx.register_parquet("data", url)
+ctx.register_object_store("s3://", store, bucket)
+ctx.register_parquet("data", s3_url)
 batches = ctx.sql(query).collect()
 for b in batches:
     for row in b.to_pylist():
@@ -272,10 +293,12 @@ async fn run_pyarrow_python(
     version: Option<String>,
     spec: &RunSpec,
 ) -> Result<EngineMetadata> {
-    // Persistent HTTP/1.1 keep-alive seekable reader + real column projection &
-    // row-group filter pushdown via `pyarrow.parquet.read_table`.
+    // Persistent HTTP/1.1 keep-alive seekable reader with single ParquetFile metadata open
+    // (zero duplicate footer downloads), row-group min/max pruning, column projection,
+    // and row-level pyarrow.compute evaluation for COUNT(*)/SUM/MIN/MAX parity.
     let py_script = r#"
 import http.client, io, re, sys, urllib.parse
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 url, sql = sys.argv[1], sys.argv[2]
@@ -345,10 +368,22 @@ class KeepAliveHttpRangeFile(io.RawIOBase):
             pass
         super().close()
 
+def stats_may_match(lo, hi, op, val):
+    if lo is None or hi is None:
+        return True
+    if op == "=": return lo <= val <= hi
+    if op == "!=": return not (lo == hi == val)
+    if op == "<": return lo < val
+    if op == "<=": return lo <= val
+    if op == ">": return hi > val
+    if op == ">=": return hi >= val
+    return True
+
 f = KeepAliveHttpRangeFile(parsed, path_q)
 try:
     pf = pq.ParquetFile(f)
     schema_cols = [pf.schema_arrow.field(i).name for i in range(len(pf.schema_arrow))]
+    col_to_idx = {c: i for i, c in enumerate(schema_cols)}
     sql_low = sql.lower()
     if "select *" in sql_low:
         cols = schema_cols
@@ -364,22 +399,63 @@ try:
             mb = re.search(r"\b([A-Za-z_][A-Za-z0-9_]*)\s+between\s+(-?\d+)\s+and\s+(-?\d+)", clause, re.I)
             if mb:
                 c, lo, hi = mb.group(1), int(mb.group(2)), int(mb.group(3))
-                if c in schema_cols:
+                if c in col_to_idx:
                     filters.append((c, ">=", lo))
                     filters.append((c, "<=", hi))
                 continue
             mc = re.search(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*(=|!=|<=|>=|<|>)\s*(?:'([^']*)'|(-?\d+(?:\.\d+)?))", clause)
             if mc:
                 c, op, sval, nval = mc.group(1), mc.group(2), mc.group(3), mc.group(4)
-                if c in schema_cols:
+                if c in col_to_idx:
                     val = sval if sval is not None else (float(nval) if "." in nval else int(nval))
                     filters.append((c, op, val))
 
     if cols is None and not filters and "count(" in sql_low:
         print(pf.metadata.num_rows)
     else:
-        tbl = pq.read_table(f, columns=cols, filters=filters or None)
-        print(tbl.num_rows)
+        surviving_rgs = []
+        for rg_i in range(pf.metadata.num_row_groups):
+            rg = pf.metadata.row_group(rg_i)
+            keep = True
+            for c, op, val in filters:
+                st = rg.column(col_to_idx[c]).statistics
+                if st is not None and st.has_min_max and not stats_may_match(st.min, st.max, op, val):
+                    keep = False
+                    break
+            if keep:
+                surviving_rgs.append(rg_i)
+
+        tbl = pf.read_row_groups(surviving_rgs, columns=cols) if surviving_rgs else pf.schema_arrow.empty_table().select(cols or schema_cols)
+        if filters and tbl.num_rows > 0:
+            mask = None
+            op_map = {"=": pc.equal, "!=": pc.not_equal, "<": pc.less, "<=": pc.less_equal, ">": pc.greater, ">=": pc.greater_equal}
+            for c, op, val in filters:
+                m = op_map[op](tbl[c], val)
+                mask = m if mask is None else pc.and_(mask, m)
+            tbl = tbl.filter(mask)
+
+        m_sel = re.search(r"\bselect\b(.+?)\bfrom\b", sql, re.I | re.S)
+        if m_sel and "group by" not in sql_low and any(fn in m_sel.group(1).lower() for fn in ("count(", "sum(", "min(", "max(", "avg(")):
+            out_vals = []
+            for expr in m_sel.group(1).split(","):
+                el = expr.strip().lower()
+                if el.startswith("count("):
+                    out_vals.append(str(tbl.num_rows))
+                elif el.startswith("sum("):
+                    cname = re.sub(r"^sum\(\s*|\s*\)$", "", expr.strip(), flags=re.I)
+                    out_vals.append(str(pc.sum(tbl[cname]).as_py()))
+                elif el.startswith("min("):
+                    cname = re.sub(r"^min\(\s*|\s*\)$", "", expr.strip(), flags=re.I)
+                    out_vals.append(str(pc.min(tbl[cname]).as_py()))
+                elif el.startswith("max("):
+                    cname = re.sub(r"^max\(\s*|\s*\)$", "", expr.strip(), flags=re.I)
+                    out_vals.append(str(pc.max(tbl[cname]).as_py()))
+                elif el.startswith("avg("):
+                    cname = re.sub(r"^avg\(\s*|\s*\)$", "", expr.strip(), flags=re.I)
+                    out_vals.append(str(pc.mean(tbl[cname]).as_py()))
+            print(",".join(out_vals))
+        else:
+            print(tbl.num_rows)
 finally:
     f.close()
 "#;
