@@ -1,6 +1,7 @@
 //! Interactive state machine for the `parqscope` Ratatui TUI.
 
-use crate::analyze::{diff_analyses, TraceDiff};
+use crate::analyze::{diff_analyses, FileTraceAnalysis, TraceDiff};
+use crate::parquet_map::ParquetFileMap;
 use crate::trace::TraceReport;
 
 /// Active view tab inside the TUI.
@@ -80,6 +81,8 @@ pub struct TuiState {
     pub reports: Vec<TraceReport>,
     /// Index of the currently inspected trace.
     pub active_trace: usize,
+    /// Index of the currently inspected file within the active trace (multi-file datasets).
+    pub active_file: usize,
     /// Active tab.
     pub tab: TuiTab,
     /// Selected column row in Heatmap tab.
@@ -114,6 +117,7 @@ impl TuiState {
         Self {
             reports,
             active_trace: 0,
+            active_file: 0,
             tab: TuiTab::Heatmap,
             selected_col: 0,
             selected_rg: 0,
@@ -129,10 +133,55 @@ impl TuiState {
         &self.reports[self.active_trace.min(self.reports.len().saturating_sub(1))]
     }
 
+    /// Returns the currently focused [`FileTraceAnalysis`] within the active trace.
+    pub fn current_file_analysis(&self) -> Option<&FileTraceAnalysis> {
+        let files = &self.current().analysis.files;
+        if files.is_empty() {
+            return None;
+        }
+        files.get(self.active_file.min(files.len() - 1))
+    }
+
+    /// Returns the currently focused [`ParquetFileMap`] within the active trace.
+    pub fn current_file_map(&self) -> Option<&ParquetFileMap> {
+        let files = &self.current().files;
+        if files.is_empty() {
+            return None;
+        }
+        files.get(self.active_file.min(files.len() - 1))
+    }
+
+    /// Cycles to the next file within a multi-file dataset trace (`]`).
+    pub fn next_file(&mut self) {
+        let len = self.current().analysis.files.len();
+        if len > 1 {
+            self.active_file = (self.active_file + 1) % len;
+            self.selected_col = 0;
+            self.selected_rg = 0;
+            self.scroll = 0;
+        }
+    }
+
+    /// Cycles to the previous file within a multi-file dataset trace (`[`).
+    pub fn prev_file(&mut self) {
+        let len = self.current().analysis.files.len();
+        if len > 1 {
+            self.active_file = if self.active_file == 0 {
+                len - 1
+            } else {
+                self.active_file - 1
+            };
+            self.selected_col = 0;
+            self.selected_rg = 0;
+            self.scroll = 0;
+        }
+    }
+
     /// Cycles to the next loaded trace (when comparing multiple runs).
     pub fn next_trace(&mut self) {
         if self.reports.len() > 1 {
             self.active_trace = (self.active_trace + 1) % self.reports.len();
+            self.active_file = 0;
             self.selected_col = 0;
             self.selected_rg = 0;
             self.scroll = 0;
@@ -144,10 +193,7 @@ impl TuiState {
         match self.tab {
             TuiTab::Heatmap => {
                 let max_cols = self
-                    .current()
-                    .analysis
-                    .files
-                    .first()
+                    .current_file_analysis()
                     .map(|f| f.columns.len())
                     .unwrap_or(0);
                 if self.selected_col + 1 < max_cols {
@@ -175,10 +221,7 @@ impl TuiState {
     /// Moves selected row group right.
     pub fn move_right(&mut self) {
         let max_rgs = self
-            .current()
-            .analysis
-            .files
-            .first()
+            .current_file_analysis()
             .map(|f| f.total_row_groups)
             .unwrap_or(0);
         if self.selected_rg + 1 < max_rgs {
