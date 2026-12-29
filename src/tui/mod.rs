@@ -80,6 +80,8 @@ pub fn run_tui(reports: Vec<TraceReport>) -> Result<()> {
                         state.scroll = 0;
                     }
                     KeyCode::Char('t') => state.next_trace(),
+                    KeyCode::Char(']') => state.next_file(),
+                    KeyCode::Char('[') => state.prev_file(),
                     KeyCode::Down | KeyCode::Char('j') => state.move_down(),
                     KeyCode::Up | KeyCode::Char('k') => state.move_up(),
                     KeyCode::Right | KeyCode::Char('l') => state.move_right(),
