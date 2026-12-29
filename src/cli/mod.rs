@@ -433,11 +433,11 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
     }
 
     if cli.mcp {
-        return run_mcp_stdio().await;
+        return Box::pin(run_mcp_stdio()).await;
     }
 
     if cli.ui && cli.command.is_none() {
-        return launch_studio(Vec::new(), cli.ui_port, !cli.no_open).await;
+        return Box::pin(launch_studio(Vec::new(), cli.ui_port, !cli.no_open)).await;
     }
 
     let Some(cmd) = cli.command else {
@@ -446,6 +446,15 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
         return Ok(());
     };
 
+    Box::pin(dispatch_command(cmd, cli.ui, cli.ui_port, cli.no_open)).await
+}
+
+async fn dispatch_command(
+    cmd: Commands,
+    global_ui: bool,
+    global_ui_port: u16,
+    global_no_open: bool,
+) -> Result<()> {
     match cmd {
         Commands::Doctor { json } => {
             let report = run_doctor();
@@ -984,7 +993,7 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             markdown,
             tui,
             ui,
-        } => {
+        } => Box::pin(async move {
             let proxy = ReverseProxy::bind(&upstream, port).await?;
             println!("parqscope reverse proxy listening at {}", proxy.base_url());
             println!("Forwarding to upstream: {upstream}");
@@ -1049,11 +1058,12 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             if tui {
                 run_tui(vec![report.clone()])?;
             }
-            if ui || cli.ui {
-                launch_studio(vec![report], cli.ui_port, !cli.no_open).await?;
+            if ui || global_ui {
+                launch_studio(vec![report], global_ui_port, !global_no_open).await?;
             }
             Ok(())
-        }
+        })
+        .await,
         Commands::Optimize {
             path,
             query,
@@ -1072,56 +1082,59 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             html,
             ui,
         } => {
-            let resolved_query = resolve_query_arg(&query)?;
-            let engine_kind = if cmd.is_some() {
-                EngineKind::Custom
-            } else {
-                resolve_single_engine_arg(&engine)?
-            };
-            let parsed_codecs: Vec<CodecChoice> = codecs
-                .iter()
-                .map(|c| CodecChoice::parse(c))
-                .collect::<Result<_>>()?;
-            let profile = NetworkProfile::from_preset(&net_profile)?;
+            Box::pin(async move {
+                let resolved_query = resolve_query_arg(&query)?;
+                let engine_kind = if cmd.is_some() {
+                    EngineKind::Custom
+                } else {
+                    resolve_single_engine_arg(&engine)?
+                };
+                let parsed_codecs: Vec<CodecChoice> = codecs
+                    .iter()
+                    .map(|c| CodecChoice::parse(c))
+                    .collect::<Result<_>>()?;
+                let profile = NetworkProfile::from_preset(&net_profile)?;
 
-            let opt_report = run_optimize(&OptimizeOptions {
-                input_path: path,
-                query: resolved_query,
-                engine: engine_kind,
-                custom_cmd: cmd,
-                sort_by,
-                codecs: parsed_codecs,
-                row_group_rows,
-                test_bloom: bloom,
-                queries_per_day,
-                network_profile: profile,
-                out_parquet: out,
+                let opt_report = run_optimize(&OptimizeOptions {
+                    input_path: path,
+                    query: resolved_query,
+                    engine: engine_kind,
+                    custom_cmd: cmd,
+                    sort_by,
+                    codecs: parsed_codecs,
+                    row_group_rows,
+                    test_bloom: bloom,
+                    queries_per_day,
+                    network_profile: profile,
+                    out_parquet: out,
+                })
+                .await?;
+
+                println!("{}", render_optimize_terminal(&opt_report));
+
+                if let Some(p) = json {
+                    std::fs::write(&p, serde_json::to_string_pretty(&opt_report)?)?;
+                }
+
+                let mut compare_reports = vec![opt_report.baseline.clone()];
+                if let Some(best) = opt_report.winner() {
+                    compare_reports.push(best.report.clone());
+                }
+                if let Some(p) = card {
+                    let card_theme = CardTheme::parse(&theme)?;
+                    std::fs::write(&p, render_svg_card(&compare_reports, card_theme))?;
+                }
+                if let Some(p) = html {
+                    std::fs::write(&p, render_html_report(&compare_reports))?;
+                }
+                if ui || global_ui {
+                    let mut all = vec![opt_report.baseline];
+                    all.extend(opt_report.candidates.into_iter().map(|c| c.report));
+                    launch_studio(all, global_ui_port, !global_no_open).await?;
+                }
+                Ok(())
             })
-            .await?;
-
-            println!("{}", render_optimize_terminal(&opt_report));
-
-            if let Some(p) = json {
-                std::fs::write(&p, serde_json::to_string_pretty(&opt_report)?)?;
-            }
-
-            let mut compare_reports = vec![opt_report.baseline.clone()];
-            if let Some(best) = opt_report.winner() {
-                compare_reports.push(best.report.clone());
-            }
-            if let Some(p) = card {
-                let card_theme = CardTheme::parse(&theme)?;
-                std::fs::write(&p, render_svg_card(&compare_reports, card_theme))?;
-            }
-            if let Some(p) = html {
-                std::fs::write(&p, render_html_report(&compare_reports))?;
-            }
-            if ui || cli.ui {
-                let mut all = vec![opt_report.baseline];
-                all.extend(opt_report.candidates.into_iter().map(|c| c.report));
-                launch_studio(all, cli.ui_port, !cli.no_open).await?;
-            }
-            Ok(())
+            .await
         }
         Commands::InitCi { file, query } => {
             let cwd = std::env::current_dir()?;
@@ -1244,4 +1257,27 @@ fn resolve_single_engine_arg(engine: &str) -> Result<EngineKind> {
         return Ok(EngineKind::BuiltinProbe);
     }
     EngineKind::parse(engine)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_cli_future_stays_small_for_windows_stack() {
+        let cli = Cli {
+            schema: true,
+            ui: false,
+            ui_port: 0,
+            no_open: true,
+            mcp: false,
+            command: None,
+        };
+        let fut = run_cli(cli);
+        let size = std::mem::size_of_val(&fut);
+        assert!(
+            size < 8192,
+            "run_cli future is too large ({size} bytes) — box heavy subcommand futures"
+        );
+    }
 }
