@@ -1,0 +1,44 @@
+{
+  "schema_version": "1",
+  "suite": "sorted-vs-shuffled-1m",
+  "contributor": "dfbustosus",
+  "os": "macos",
+  "arch": "aarch64",
+  "query": "SELECT COUNT(*), SUM(amount) FROM data WHERE event_date = 20250115",
+  "runs": [
+    {
+      "engine": "pyarrow",
+      "engine_version": "27.0.0",
+      "layout": "sorted",
+      "rows": 1048576,
+      "row_groups_touched": 2,
+      "total_row_groups": 32,
+      "bytes_downloaded": 259400,
+      "unique_bytes_downloaded": 259400,
+      "http_requests": 4,
+      "serial_waves": 4,
+      "projected_s3_rtt_ms": 80,
+      "overlap_pct": 0.0,
+      "row_group_pruning_pct": 93.8,
+      "block_map": "....\u2588...........................",
+      "result_sha256": "446023b0de00d0ebda06fb31b55ee0777262a8f3379c92d23531f389d54b236a"
+    },
+    {
+      "engine": "pyarrow",
+      "engine_version": "27.0.0",
+      "layout": "shuffled",
+      "rows": 1048576,
+      "row_groups_touched": 32,
+      "total_row_groups": 32,
+      "bytes_downloaded": 7193072,
+      "unique_bytes_downloaded": 7193072,
+      "http_requests": 66,
+      "serial_waves": 66,
+      "projected_s3_rtt_ms": 1320,
+      "overlap_pct": 0.0,
+      "row_group_pruning_pct": 0.0,
+      "block_map": "\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588",
+      "result_sha256": "446023b0de00d0ebda06fb31b55ee0777262a8f3379c92d23531f389d54b236a"
+    }
+  ]
+}
