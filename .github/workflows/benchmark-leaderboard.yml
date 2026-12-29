@@ -1,0 +1,53 @@
+name: Engine Benchmark Suite
+
+on:
+  schedule:
+    - cron: "0 6 * * 1" # Weekly Monday 06:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    name: Multi-Engine HTTP Range Benchmark (DuckDB, Polars, DataFusion, PyArrow)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install live SQL & dataframe engines
+        run: python -m pip install --upgrade duckdb polars datafusion pyarrow
+      - name: Build parqscope release binary
+        run: cargo build --release --locked
+      - name: Generate deterministic 1M-row sorted & shuffled Parquet datasets
+        run: |
+          ./target/release/parqscope doctor
+          ./target/release/parqscope synth bench_sorted.parquet --layout sorted --rows 1048576 --row-group-rows 32768
+          ./target/release/parqscope synth bench_shuffled.parquet --layout shuffled --rows 1048576 --row-group-rows 32768
+      - name: Trace DuckDB, Polars, DataFusion, and PyArrow with parity & overlap gates
+        run: |
+          QUERY="SELECT COUNT(*), SUM(amount) FROM data WHERE event_date = 20250115"
+          ./target/release/parqscope run bench_sorted.parquet \
+            --query "$QUERY" \
+            --engine duckdb --engine polars --engine datafusion --engine pyarrow \
+            --label sorted --verify-results --fail-on-overlap \
+            --json bench_sorted.json --card bench_sorted.svg
+          ./target/release/parqscope run bench_shuffled.parquet \
+            --query "$QUERY" \
+            --engine duckdb --engine polars --engine datafusion --engine pyarrow \
+            --label shuffled --verify-results --fail-on-overlap \
+            --json bench_shuffled.json --card bench_shuffled.svg
+      - name: Verify existing leaderboard submissions
+        run: python scripts/verify_submission.py benchmarks/submissions/*.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: multi-engine-benchmark-results
+          path: |
+            bench_sorted.json
+            bench_shuffled.json
+            bench_sorted.svg
+            bench_shuffled.svg
