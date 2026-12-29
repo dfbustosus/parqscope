@@ -1,7 +1,7 @@
 //! Canonical versioned `TraceReport` v1 schema and Draft 2020-12 JSON Schema export.
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::analyze::{analyze_trace, TraceAnalysis};
 use crate::parquet_map::ParquetFileMap;
@@ -90,12 +90,71 @@ impl TraceReport {
     }
 }
 
-/// Emits the formal Draft 2020-12 JSON Schema describing [`TraceReport`] v1.
-pub fn trace_report_json_schema() -> Value {
-    let lakehouse_schema = json!({
-        "type": "object",
-        "description": "Optional multi-file, Apache Iceberg, or Delta Lake control-plane HTTP I/O attribution.",
-        "required": [
+const TRACE_REPORT_JSON_SCHEMA_STR: &str = r#"{
+  "$id": "https://dfbustosus.github.io/parqscope/schema/v1/trace-report.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Canonical JSON schema for parqscope Parquet HTTP Range trace reports.",
+  "properties": {
+    "analysis": {
+      "properties": {
+        "coalescing_gap_bytes": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "lakehouse": {
+          "description": "Optional multi-file, Apache Iceberg, or Delta Lake control-plane HTTP I/O attribution.",
+          "properties": {
+            "categories": {
+              "type": "array"
+            },
+            "data_files_total": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "data_files_touched": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "delete_file_bytes_downloaded": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "delete_file_request_count": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "file_pruning_pct": {
+              "type": "number"
+            },
+            "format": {
+              "enum": [
+                "iceberg",
+                "delta",
+                "hive_partitioned",
+                "parquet_dataset"
+              ],
+              "type": "string"
+            },
+            "metadata_bytes_downloaded": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "metadata_bytes_pct": {
+              "type": "number"
+            },
+            "metadata_request_count": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "metadata_request_pct": {
+              "type": "number"
+            },
+            "metadata_waves": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
             "format",
             "data_files_total",
             "data_files_touched",
@@ -108,151 +167,199 @@ pub fn trace_report_json_schema() -> Value {
             "delete_file_request_count",
             "delete_file_bytes_downloaded",
             "categories"
-        ],
-        "properties": {
-            "format": {
-                "type": "string",
-                "enum": ["iceberg", "delta", "hive_partitioned", "parquet_dataset"]
-            },
-            "data_files_total": { "type": "integer", "minimum": 0 },
-            "data_files_touched": { "type": "integer", "minimum": 0 },
-            "file_pruning_pct": { "type": "number" },
-            "metadata_request_count": { "type": "integer", "minimum": 0 },
-            "metadata_bytes_downloaded": { "type": "integer", "minimum": 0 },
-            "metadata_waves": { "type": "integer", "minimum": 0 },
-            "metadata_request_pct": { "type": "number" },
-            "metadata_bytes_pct": { "type": "number" },
-            "delete_file_request_count": { "type": "integer", "minimum": 0 },
-            "delete_file_bytes_downloaded": { "type": "integer", "minimum": 0 },
-            "categories": { "type": "array" }
+          ],
+          "type": "object"
+        },
+        "projected_s3_rtt_ms": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "serial_waves": {
+          "minimum": 0,
+          "type": "integer"
         }
-    });
-
-    json!({
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "$id": "https://dfbustosus.github.io/parqscope/schema/v1/trace-report.json",
-        "title": "parqscope TraceReport v1",
-        "description": "Canonical JSON schema for parqscope Parquet HTTP Range trace reports.",
-        "type": "object",
+      },
+      "required": [
+        "total_file_bytes",
+        "total_bytes_downloaded",
+        "unique_bytes_downloaded",
+        "overlap_bytes",
+        "overlap_pct",
+        "dataset_coverage_pct",
+        "http_request_count",
+        "full_get_count",
+        "aborted_request_count",
+        "row_groups_touched",
+        "total_row_groups",
+        "row_group_pruning_pct",
+        "category_breakdown",
+        "projected_s3_rtt_ms",
+        "files",
+        "diagnostics"
+      ],
+      "type": "object"
+    },
+    "engine": {
+      "properties": {
+        "command": {
+          "type": "string"
+        },
+        "exit_code": {
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "result_rows": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "result_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        },
+        "wall_time_ms": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "name",
+        "exit_code",
+        "wall_time_ms"
+      ],
+      "type": "object"
+    },
+    "environment": {
+      "properties": {
+        "arch": {
+          "type": "string"
+        },
+        "cpu_count": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "os": {
+          "type": "string"
+        },
+        "parqscope_version": {
+          "type": "string"
+        },
+        "timestamp_utc_secs": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "os",
+        "arch",
+        "cpu_count",
+        "parqscope_version",
+        "timestamp_utc_secs"
+      ],
+      "type": "object"
+    },
+    "files": {
+      "items": {
         "required": [
-            "schema_version",
-            "trace_id",
-            "environment",
-            "network_profile",
-            "engine",
-            "files",
-            "requests",
-            "analysis"
+          "file_name",
+          "file_size",
+          "sha256",
+          "num_rows",
+          "num_row_groups",
+          "num_columns",
+          "format_version",
+          "footer_offset",
+          "footer_len",
+          "has_page_index",
+          "has_bloom_filters",
+          "columns",
+          "row_groups",
+          "chunks",
+          "regions"
         ],
-        "properties": {
-            "schema_version": { "type": "string", "const": "1" },
-            "trace_id": { "type": "string", "minLength": 8 },
-            "label": { "type": "string" },
-            "query": { "type": "string" },
-            "query_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
-            "environment": {
-                "type": "object",
-                "required": ["os", "arch", "cpu_count", "parqscope_version", "timestamp_utc_secs"],
-                "properties": {
-                    "os": { "type": "string" },
-                    "arch": { "type": "string" },
-                    "cpu_count": { "type": "integer", "minimum": 1 },
-                    "parqscope_version": { "type": "string" },
-                    "timestamp_utc_secs": { "type": "integer", "minimum": 0 }
-                }
-            },
-            "network_profile": {
-                "type": "object",
-                "required": ["name", "latency_ms"],
-                "properties": {
-                    "name": { "type": "string" },
-                    "latency_ms": { "type": "integer", "minimum": 0 },
-                    "bandwidth_mbps": { "type": "number", "exclusiveMinimum": 0 }
-                }
-            },
-            "engine": {
-                "type": "object",
-                "required": ["name", "exit_code", "wall_time_ms"],
-                "properties": {
-                    "name": { "type": "string" },
-                    "version": { "type": "string" },
-                    "command": { "type": "string" },
-                    "result_rows": { "type": "integer", "minimum": 0 },
-                    "result_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
-                    "exit_code": { "type": "integer" },
-                    "wall_time_ms": { "type": "integer", "minimum": 0 }
-                }
-            },
-            "files": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "required": [
-                        "file_name",
-                        "file_size",
-                        "sha256",
-                        "num_rows",
-                        "num_row_groups",
-                        "num_columns",
-                        "format_version",
-                        "footer_offset",
-                        "footer_len",
-                        "has_page_index",
-                        "has_bloom_filters",
-                        "columns",
-                        "row_groups",
-                        "chunks",
-                        "regions"
-                    ]
-                }
-            },
-            "requests": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "required": [
-                        "seq",
-                        "connection_id",
-                        "method",
-                        "path",
-                        "status",
-                        "ranges",
-                        "requested_bytes",
-                        "delivered_bytes",
-                        "aborted",
-                        "t_start_us",
-                        "ttfb_us",
-                        "duration_us"
-                    ]
-                }
-            },
-            "analysis": {
-                "type": "object",
-                "required": [
-                    "total_file_bytes",
-                    "total_bytes_downloaded",
-                    "unique_bytes_downloaded",
-                    "overlap_bytes",
-                    "overlap_pct",
-                    "dataset_coverage_pct",
-                    "http_request_count",
-                    "full_get_count",
-                    "aborted_request_count",
-                    "row_groups_touched",
-                    "total_row_groups",
-                    "row_group_pruning_pct",
-                    "category_breakdown",
-                    "projected_s3_rtt_ms",
-                    "files",
-                    "diagnostics"
-                ],
-                "properties": {
-                    "serial_waves": { "type": "integer", "minimum": 0 },
-                    "coalescing_gap_bytes": { "type": "integer", "minimum": 0 },
-                    "projected_s3_rtt_ms": { "type": "integer", "minimum": 0 },
-                    "lakehouse": lakehouse_schema
-                }
-            }
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "label": {
+      "type": "string"
+    },
+    "network_profile": {
+      "properties": {
+        "bandwidth_mbps": {
+          "exclusiveMinimum": 0,
+          "type": "number"
+        },
+        "latency_ms": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
         }
-    })
+      },
+      "required": [
+        "name",
+        "latency_ms"
+      ],
+      "type": "object"
+    },
+    "query": {
+      "type": "string"
+    },
+    "query_sha256": {
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "requests": {
+      "items": {
+        "required": [
+          "seq",
+          "connection_id",
+          "method",
+          "path",
+          "status",
+          "ranges",
+          "requested_bytes",
+          "delivered_bytes",
+          "aborted",
+          "t_start_us",
+          "ttfb_us",
+          "duration_us"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "schema_version": {
+      "const": "1",
+      "type": "string"
+    },
+    "trace_id": {
+      "minLength": 8,
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema_version",
+    "trace_id",
+    "environment",
+    "network_profile",
+    "engine",
+    "files",
+    "requests",
+    "analysis"
+  ],
+  "title": "parqscope TraceReport v1",
+  "type": "object"
+}"#;
+
+/// Emits the formal Draft 2020-12 JSON Schema describing [`TraceReport`] v1.
+pub fn trace_report_json_schema() -> Value {
+    serde_json::from_str(TRACE_REPORT_JSON_SCHEMA_STR)
+        .expect("static TraceReport JSON schema must be valid JSON")
 }
