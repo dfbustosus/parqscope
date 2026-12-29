@@ -164,6 +164,8 @@ def main() -> int:
         doc_proc = subprocess.run([binary, "doctor", "--json"], capture_output=True, text=True, check=True)
         doc_json = json.loads(doc_proc.stdout)
         assert any(e["kind"] == "builtin_probe" and e["available"] for e in doc_json["engines"])
+        doc_text = subprocess.run([binary, "doctor"], capture_output=True, text=True, check=True)
+        assert "parqscope demo --ui" in doc_text.stdout
 
         man_proc = subprocess.run([binary, "manpage"], capture_output=True, text=True, check=True)
         assert ".TH parqscope" in man_proc.stdout

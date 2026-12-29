@@ -42,7 +42,7 @@ parqscope doctor
 parqscope doctor --json
 ```
 
-Supported engines: `duckdb`, `polars`, `datafusion`, `pyarrow`, `clickhouse`, `probe` (built-in), and `custom` (`--cmd`).
+Supported engines: `duckdb`, `polars`, `datafusion`, `pyarrow`, `clickhouse`, `probe` (built-in), and `custom` (`--cmd`). Missing engines print the exact install command. If none are installed, `parqscope demo --ui` still runs with the built-in probe.
 
 ---
 

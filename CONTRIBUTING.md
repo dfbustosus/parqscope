@@ -2,6 +2,8 @@
 
 Thank you for helping make Parquet HTTP I/O visible and predictable across the data engineering ecosystem!
 
+Please read and follow our [Code of Conduct](CODE_OF_CONDUCT.md). Questions and ideas belong in [GitHub Discussions](https://github.com/dfbustosus/parqscope/discussions); scoped starter tasks are listed in [Good First Issues](docs/contributing/good-first-issues.md) and on the [issue tracker](https://github.com/dfbustosus/parqscope/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22).
+
 ## Development Setup
 
 Requirements:

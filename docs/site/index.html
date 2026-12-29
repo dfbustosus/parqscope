@@ -5,12 +5,15 @@
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>parqscope — Parquet HTTP Range X-Ray &amp; CI Egress Gate</title>
   <meta name="description" content="Visualize, compare, and CI-gate every byte DuckDB, Polars, Apache DataFusion, PyArrow, and ClickHouse actually download from Parquet files over HTTP." />
-  <meta property="og:title" content="parqscope — Parquet HTTP Range X-Ray & CI Egress Gate" />
+  <meta property="og:title" content="parqscope — Parquet HTTP Range X-Ray &amp; CI Egress Gate" />
   <meta property="og:description" content="Exact byte-to-Parquet conservation, causal S3 RTT waves, 14 I/O diagnostics, embedded Web Studio, and CI egress gates." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://dfbustosus.github.io/parqscope/" />
-  <meta property="og:image" content="https://raw.githubusercontent.com/dfbustosus/parqscope/main/docs/assets/sample-card-dark.svg" />
+  <meta property="og:image" content="https://dfbustosus.github.io/parqscope/assets/og-image.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
   <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:image" content="https://dfbustosus.github.io/parqscope/assets/og-image.png" />
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <style>
     :root { color-scheme: dark; --bg:#070b14; --surface:#0d1629; --surface-alt:#111c33; --border:#1e2d4a; --text:#f8fafc; --muted:#94a3b8; --accent:#38bdf8; --good:#34d399; }
@@ -32,7 +35,9 @@
     h2 { font-size: 20px; margin: 0 0 14px; letter-spacing: -0.01em; }
     h3 { font-size: 15px; margin: 0 0 6px; color: var(--accent); }
     .muted { color: var(--muted); font-size: 14px; margin: 0; }
-    .card-img { width: 100%; height: auto; border-radius: 12px; display: block; margin-bottom: 16px; }
+    .card-img, .demo-gif { width: 100%; height: auto; border-radius: 12px; display: block; margin-bottom: 12px; border: 1px solid var(--border); }
+    .caption { color: var(--muted); font-size: 14px; margin: 0 0 8px; }
+    a { color: var(--accent); }
   </style>
 </head>
 <body>
@@ -45,7 +50,20 @@
         <a class="btn btn-primary" href="./studio/">Launch Live Playground (No Install)</a>
         <a class="btn" href="./leaderboard/">Open Engine I/O Leaderboard</a>
         <a class="btn" href="https://github.com/dfbustosus/parqscope">GitHub Repository</a>
+        <a class="btn" href="https://github.com/dfbustosus/parqscope/discussions">Discussions</a>
       </div>
+    </section>
+
+    <section class="panel">
+      <h2>Web Studio — 2D X-Ray, Diff, and Cloud Egress Simulator</h2>
+      <a href="./studio/"><img class="demo-gif" src="./assets/studio-demo.gif" alt="parqscope Web Studio animated demo showing Parquet X-Ray, waterfall, diagnostics, side-by-side diff, and cloud egress savings" /></a>
+      <p class="caption">Click the demo to open the zero-install Live Playground. Locally: <code>parqscope demo --ui</code>.</p>
+    </section>
+
+    <section class="panel">
+      <h2>Terminal TUI and Counterfactual Optimizer</h2>
+      <img class="demo-gif" src="./assets/demo-tui.gif" alt="parqscope terminal TUI and optimize demo cutting shuffled Parquet egress by 95.3 percent" />
+      <p class="caption"><code>parqscope demo</code>, keyboard-driven TUI, and <code>parqscope optimize</code> with verified SHA-256 parity.</p>
     </section>
 
     <section class="panel">
@@ -68,10 +86,10 @@ Result parity verified across all 8 runs (sha256=446023b0de00) · 33.0x total I/
 
     <section class="panel">
       <h2>Try locally in 2 seconds</h2>
-      <pre># Homebrew, uvx, or Cargo
-brew install dfbustosus/tap/parqscope &amp;&amp; parqscope demo --card demo.svg
+      <pre># Zero-install demo (built-in probe works even with no DuckDB/Polars installed)
 uvx parqscope demo --ui
-cargo binstall parqscope &amp;&amp; parqscope run sales.parquet --query query.sql --engine duckdb --engine polars --ui</pre>
+brew install dfbustosus/tap/parqscope &amp;&amp; parqscope demo --ui
+cargo binstall parqscope &amp;&amp; parqscope run sales.parquet --query query.sql --engine duckdb,polars --ui</pre>
     </section>
 
     <div class="grid">

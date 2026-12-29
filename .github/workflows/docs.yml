@@ -28,10 +28,11 @@ jobs:
         run: |
           npm ci
           npm run build:pages
-      - name: Stage visual SVG assets for Pages
+      - name: Stage visual assets and animated demos for Pages
         run: |
           mkdir -p docs/site/assets
-          cp docs/assets/*.svg docs/site/assets/
+          cp docs/assets/*.svg docs/assets/*.png docs/site/assets/
+          cp docs/studio-demo.gif docs/demo-tui.gif docs/site/assets/
       - uses: actions/upload-pages-artifact@v3
         with:
           path: docs/site

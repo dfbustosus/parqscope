@@ -45,5 +45,65 @@ pub fn format_doctor_report(report: &DoctorReport) -> String {
         }
         out.push('\n');
     }
+    let external_ready = report
+        .engines
+        .iter()
+        .any(|eng| eng.available && eng.kind != crate::engines::EngineKind::BuiltinProbe);
+    out.push_str("----------------------------------------------------------------\n");
+    if external_ready {
+        out.push_str("Next: parqscope demo --ui\n");
+    } else {
+        out.push_str(
+            "No external query engine detected. The built-in probe still works:\n  parqscope demo --ui\n",
+        );
+    }
+    out.push_str("Then: parqscope run data.parquet --query query.sql --engine auto --ui\n");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engines::EngineKind;
+
+    fn engine(kind: EngineKind, available: bool) -> DetectedEngine {
+        DetectedEngine {
+            kind,
+            available,
+            version: available.then(|| "1.0.0".to_string()),
+            transport: None,
+            install_hint: "install hint".into(),
+        }
+    }
+
+    #[test]
+    fn doctor_report_points_new_users_to_demo_ui() {
+        let report = DoctorReport {
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            engines: vec![
+                engine(EngineKind::BuiltinProbe, true),
+                engine(EngineKind::DuckDb, false),
+            ],
+        };
+        let text = format_doctor_report(&report);
+        assert!(text.contains("No external query engine detected"));
+        assert!(text.contains("parqscope demo --ui"));
+        assert!(text.contains("parqscope run data.parquet"));
+    }
+
+    #[test]
+    fn doctor_report_skips_missing_engine_banner_when_duckdb_is_ready() {
+        let report = DoctorReport {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            engines: vec![
+                engine(EngineKind::BuiltinProbe, true),
+                engine(EngineKind::DuckDb, true),
+            ],
+        };
+        let text = format_doctor_report(&report);
+        assert!(text.contains("Next: parqscope demo --ui"));
+        assert!(!text.contains("No external query engine detected"));
+    }
 }
