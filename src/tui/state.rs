@@ -4,6 +4,11 @@ use crate::analyze::{diff_analyses, FileTraceAnalysis, TraceDiff};
 use crate::parquet_map::ParquetFileMap;
 use crate::trace::TraceReport;
 
+const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+const DAYS_PER_MONTH: f64 = 30.0;
+const S3_INTERNET_USD_PER_GIB: f64 = 0.09;
+const S3_USD_PER_1K_GET: f64 = 0.0004;
+
 /// Active view tab inside the TUI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TuiTab {
@@ -74,6 +79,30 @@ impl TuiTab {
     }
 }
 
+/// Computes a structured [`TraceDiff`] comparing `baseline` against `candidate`.
+pub fn diff_traces(baseline: &TraceReport, candidate: &TraceReport) -> TraceDiff {
+    diff_analyses(
+        baseline.display_label(),
+        &baseline.engine,
+        &baseline.analysis,
+        candidate.display_label(),
+        &candidate.engine,
+        &candidate.analysis,
+    )
+}
+
+/// Estimates monthly AWS S3 Internet egress (`$0.09/GiB`) plus GET API (`$0.0004/1k`)
+/// cost in USD at `queries_per_day` (30-day month).
+pub fn s3_internet_monthly_usd(
+    bytes_per_query: u64,
+    requests_per_query: usize,
+    queries_per_day: f64,
+) -> f64 {
+    let egress_per_query = (bytes_per_query as f64 / BYTES_PER_GIB) * S3_INTERNET_USD_PER_GIB;
+    let api_per_query = (requests_per_query as f64 / 1000.0) * S3_USD_PER_1K_GET;
+    (egress_per_query + api_per_query) * queries_per_day * DAYS_PER_MONTH
+}
+
 /// Mutable UI navigation state across loaded traces.
 #[derive(Debug)]
 pub struct TuiState {
@@ -89,11 +118,15 @@ pub struct TuiState {
     pub selected_col: usize,
     /// Selected row-group column in Heatmap tab.
     pub selected_rg: usize,
-    /// Scroll offset for Waterfall / Diagnostics / ByteMap lists.
+    /// Scroll offset for Waterfall / Diagnostics / ByteMap / Diff views.
     pub scroll: usize,
     /// Simulated S3 RTT in ms for live what-if projection in header.
     pub sim_rtt_ms: u64,
-    /// Cached diff between trace 0 and trace 1 if 2+ traces are loaded.
+    /// Index of the baseline trace compared on the Diff tab.
+    pub baseline_idx: usize,
+    /// Index of the candidate trace compared on the Diff tab.
+    pub candidate_idx: usize,
+    /// Cached diff between `reports[baseline_idx]` and `reports[candidate_idx]`.
     pub diff: Option<TraceDiff>,
     /// Signals exit from the event loop.
     pub should_quit: bool,
@@ -102,17 +135,11 @@ pub struct TuiState {
 impl TuiState {
     /// Builds initial state from one or more [`TraceReport`]s.
     pub fn new(reports: Vec<TraceReport>) -> Self {
-        let diff = if reports.len() >= 2 {
-            Some(diff_analyses(
-                reports[0].display_label(),
-                &reports[0].engine,
-                &reports[0].analysis,
-                reports[1].display_label(),
-                &reports[1].engine,
-                &reports[1].analysis,
-            ))
-        } else {
-            None
+        let baseline_idx = 0;
+        let candidate_idx = usize::from(reports.len() >= 2);
+        let diff = match (reports.get(baseline_idx), reports.get(candidate_idx)) {
+            (Some(base), Some(cand)) if reports.len() >= 2 => Some(diff_traces(base, cand)),
+            _ => None,
         };
         Self {
             reports,
@@ -123,9 +150,86 @@ impl TuiState {
             selected_rg: 0,
             scroll: 0,
             sim_rtt_ms: 20,
+            baseline_idx,
+            candidate_idx,
             diff,
             should_quit: false,
         }
+    }
+
+    /// Recomputes `self.diff` from the current `baseline_idx` and `candidate_idx`.
+    pub fn recompute_diff(&mut self) {
+        if self.reports.len() < 2 {
+            self.diff = None;
+            return;
+        }
+        let max_idx = self.reports.len().saturating_sub(1);
+        self.baseline_idx = self.baseline_idx.min(max_idx);
+        self.candidate_idx = self.candidate_idx.min(max_idx);
+        self.diff = match (
+            self.reports.get(self.baseline_idx),
+            self.reports.get(self.candidate_idx),
+        ) {
+            (Some(base), Some(cand)) => Some(diff_traces(base, cand)),
+            _ => None,
+        };
+    }
+
+    /// Cycles the Diff baseline trace index (`b`) and recomputes the side-by-side diff.
+    pub fn next_baseline(&mut self) {
+        let len = self.reports.len();
+        if len < 2 {
+            return;
+        }
+        self.baseline_idx = (self.baseline_idx + 1) % len;
+        if self.baseline_idx == self.candidate_idx {
+            if len == 2 {
+                self.candidate_idx = (self.baseline_idx + 1) % len;
+            } else {
+                self.baseline_idx = (self.baseline_idx + 1) % len;
+            }
+        }
+        self.scroll = 0;
+        self.recompute_diff();
+    }
+
+    /// Cycles the Diff candidate trace index (`c`) and recomputes the side-by-side diff.
+    pub fn next_candidate(&mut self) {
+        let len = self.reports.len();
+        if len < 2 {
+            return;
+        }
+        self.candidate_idx = (self.candidate_idx + 1) % len;
+        if self.candidate_idx == self.baseline_idx {
+            if len == 2 {
+                self.baseline_idx = (self.candidate_idx + 1) % len;
+            } else {
+                self.candidate_idx = (self.candidate_idx + 1) % len;
+            }
+        }
+        self.scroll = 0;
+        self.recompute_diff();
+    }
+
+    /// Returns trace indices sorted by downloaded bytes ascending (then request count).
+    pub fn ranked_trace_indices(&self) -> Vec<usize> {
+        let mut indices: Vec<usize> = (0..self.reports.len()).collect();
+        indices.sort_by_key(|&i| {
+            self.reports.get(i).map_or((u64::MAX, usize::MAX, i), |r| {
+                (
+                    r.analysis.total_bytes_downloaded,
+                    r.analysis.http_request_count,
+                    i,
+                )
+            })
+        });
+        indices
+    }
+
+    /// Switches to `tab` and resets vertical scroll.
+    pub fn select_tab(&mut self, tab: TuiTab) {
+        self.tab = tab;
+        self.scroll = 0;
     }
 
     /// Returns the currently focused [`TraceReport`].
@@ -139,7 +243,7 @@ impl TuiState {
         if files.is_empty() {
             return None;
         }
-        files.get(self.active_file.min(files.len() - 1))
+        files.get(self.active_file.min(files.len().saturating_sub(1)))
     }
 
     /// Returns the currently focused [`ParquetFileMap`] within the active trace.
@@ -148,7 +252,7 @@ impl TuiState {
         if files.is_empty() {
             return None;
         }
-        files.get(self.active_file.min(files.len() - 1))
+        files.get(self.active_file.min(files.len().saturating_sub(1)))
     }
 
     /// Cycles to the next file within a multi-file dataset trace (`]`).
@@ -188,25 +292,57 @@ impl TuiState {
         }
     }
 
-    /// Moves vertical cursor down safely.
+    /// Moves vertical cursor or scroll offset down safely within bounds.
     pub fn move_down(&mut self) {
         match self.tab {
             TuiTab::Heatmap => {
-                let max_cols = self
-                    .current_file_analysis()
-                    .map(|f| f.columns.len())
-                    .unwrap_or(0);
+                let max_cols = self.current_file_analysis().map_or(0, |f| f.columns.len());
                 if self.selected_col + 1 < max_cols {
                     self.selected_col += 1;
                 }
             }
-            _ => {
-                self.scroll = self.scroll.saturating_add(1);
+            TuiTab::ByteMap => {
+                let max_rows = self
+                    .current_file_analysis()
+                    .map_or(0, |f| f.overlapping_segments.len());
+                if self.scroll + 1 < max_rows {
+                    self.scroll += 1;
+                }
+            }
+            TuiTab::Waterfall => {
+                let max_rows = self.current().requests.len();
+                if self.scroll + 1 < max_rows {
+                    self.scroll += 1;
+                }
+            }
+            TuiTab::Diagnostics => {
+                let max_rows = self.current().analysis.diagnostics.len();
+                if self.scroll + 1 < max_rows {
+                    self.scroll += 1;
+                }
+            }
+            TuiTab::Diff => {
+                let max_rows = self.diff.as_ref().map_or(0, |d| {
+                    let active_cols = d
+                        .columns
+                        .iter()
+                        .filter(|c| c.baseline_bytes > 0 || c.candidate_bytes > 0)
+                        .count();
+                    let col_rows = if active_cols > 0 {
+                        active_cols
+                    } else {
+                        d.columns.len()
+                    };
+                    col_rows.saturating_add(6)
+                });
+                if self.scroll + 1 < max_rows {
+                    self.scroll += 1;
+                }
             }
         }
     }
 
-    /// Moves vertical cursor up safely.
+    /// Moves vertical cursor or scroll offset up safely.
     pub fn move_up(&mut self) {
         match self.tab {
             TuiTab::Heatmap => {
@@ -222,8 +358,7 @@ impl TuiState {
     pub fn move_right(&mut self) {
         let max_rgs = self
             .current_file_analysis()
-            .map(|f| f.total_row_groups)
-            .unwrap_or(0);
+            .map_or(0, |f| f.total_row_groups);
         if self.selected_rg + 1 < max_rgs {
             self.selected_rg += 1;
         }
