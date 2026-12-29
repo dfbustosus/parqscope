@@ -58,7 +58,7 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
 
     let trace_badge = if state.reports.len() > 1 {
         format!(
-            " [{}/{} {}] (press 't' to switch)",
+            " [{}/{} {}] (t: switch)",
             state.active_trace + 1,
             state.reports.len(),
             report.display_label()
@@ -66,6 +66,40 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     } else {
         format!(" [{}]", report.display_label())
     };
+    let file_badge = if report.analysis.files.len() > 1 {
+        let idx = state
+            .active_file
+            .min(report.analysis.files.len().saturating_sub(1));
+        format!(
+            "  File {}/{}: {}",
+            idx + 1,
+            report.analysis.files.len(),
+            truncate(&report.analysis.files[idx].file_name, 34)
+        )
+    } else {
+        String::new()
+    };
+    let lh_badge = a
+        .lakehouse
+        .as_ref()
+        .map(|lh| {
+            if lh.metadata_request_count > 0 {
+                format!(
+                    "  |  {} ({} meta reqs, {}w)",
+                    lh.format.label(),
+                    lh.metadata_request_count,
+                    lh.metadata_waves
+                )
+            } else {
+                format!(
+                    "  |  {} ({}/{} files)",
+                    lh.format.label(),
+                    lh.data_files_touched,
+                    lh.data_files_total
+                )
+            }
+        })
+        .unwrap_or_default();
 
     let line1 = Line::from(vec![
         Span::styled(
@@ -75,6 +109,8 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(trace_badge, Style::default().fg(palette::TEXT)),
+        Span::styled(file_badge, Style::default().fg(palette::ACCENT)),
+        Span::styled(lh_badge, Style::default().fg(palette::WARN)),
     ]);
 
     let ov_style = if a.overlap_pct > 5.0 {
@@ -145,8 +181,7 @@ fn draw_heatmap(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         .constraints([Constraint::Min(8), Constraint::Length(6)])
         .split(area);
 
-    let report = state.current();
-    let Some(fa) = report.analysis.files.first() else {
+    let Some(fa) = state.current_file_analysis() else {
         let empty = Paragraph::new("No files recorded in trace.")
             .block(Block::default().borders(Borders::ALL).title(" Heatmap "));
         frame.render_widget(empty, area);
@@ -216,7 +251,7 @@ fn draw_heatmap(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     frame.render_widget(matrix, split[0]);
 
     // Selected chunk inspector panel
-    let detail_lines = if let Some(file_map) = report.files.first() {
+    let detail_lines = if let Some(file_map) = state.current_file_map() {
         if let Some(chunk) = file_map
             .chunks
             .iter()
@@ -288,7 +323,7 @@ fn draw_byte_map(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         Line::from(""),
     ];
 
-    if let Some(map) = report.files.first() {
+    if let Some(map) = state.current_file_map() {
         // Linear 64-bucket visual ruler of file regions
         let buckets = 64usize;
         let mut ruler = vec![Span::raw("File Ruler [0..EOF]: ")];
@@ -315,7 +350,7 @@ fn draw_byte_map(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         lines.push(Line::from(""));
     }
 
-    if let Some(fa) = report.analysis.files.first() {
+    if let Some(fa) = state.current_file_analysis() {
         if fa.overlapping_segments.is_empty() {
             lines.push(Line::from(Span::styled(
                 "Zero overlapping or duplicate byte ranges detected.",
@@ -538,8 +573,14 @@ fn draw_diff(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
 }
 
 fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
+    let file_count = state.current().analysis.files.len();
+    let file_hint = if file_count > 1 {
+        format!(" | [[/]] File ({file_count})")
+    } else {
+        String::new()
+    };
     let help = format!(
-        " [1-5/Tab] Switch View | [Arrows/hjkl] Inspect/Scroll | [t] Next Trace ({}) | [+/-] Sim S3 RTT ({}ms) | [q] Quit",
+        " [1-5/Tab] View | [Arrows/hjkl] Inspect | [t] Trace ({}){file_hint} | [+/-] Sim RTT ({}ms) | [q] Quit",
         state.reports.len(),
         state.sim_rtt_ms
     );
