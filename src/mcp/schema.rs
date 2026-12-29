@@ -59,6 +59,25 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "parqscope_optimize",
+            "description": "Counterfactually test Parquet physical layout candidates (sort key inferred from SQL WHERE or explicit sort_by, compression codecs, row-group sizing, Page Index, optional Bloom filters), re-trace the exact same query & engine, verify result SHA-256 parity, and return measured byte/wave savings and monthly S3/R2/GCS USD cost projections.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["path", "query"],
+                "properties": {
+                    "path": { "type": "string", "description": "Path to a local .parquet file." },
+                    "query": { "type": "string", "description": "SQL query to optimize physical layout for." },
+                    "engine": { "type": "string", "default": "auto", "description": "Engine adapter (`auto`, `duckdb`, `polars`, `datafusion`, `pyarrow`, `probe`)." },
+                    "sort_by": { "type": "array", "items": { "type": "string" }, "description": "Optional explicit sort columns (auto-inferred from SQL WHERE when omitted)." },
+                    "codecs": { "type": "array", "items": { "type": "string" }, "description": "Compression codecs to benchmark (default: [\"snappy\", \"gzip\"])." },
+                    "row_group_rows": { "type": "integer", "description": "Optional target rows per row group (auto-tuned when omitted)." },
+                    "bloom": { "type": "boolean", "default": false, "description": "Also benchmark split-block Bloom filters on sort-key columns." },
+                    "queries_per_day": { "type": "integer", "default": 10000, "description": "Daily query volume used for monthly/annual S3/R2/GCS cost projections." },
+                    "out": { "type": "string", "description": "Optional output file path to write the winning optimized Parquet file." }
+                }
+            }
+        },
+        {
             "name": "parqscope_doctor",
             "description": "Discover installed local query engines (DuckDB, Polars, DataFusion, PyArrow, ClickHouse) and versions.",
             "inputSchema": {
