@@ -92,6 +92,42 @@ impl TraceReport {
 
 /// Emits the formal Draft 2020-12 JSON Schema describing [`TraceReport`] v1.
 pub fn trace_report_json_schema() -> Value {
+    let lakehouse_schema = json!({
+        "type": "object",
+        "description": "Optional multi-file, Apache Iceberg, or Delta Lake control-plane HTTP I/O attribution.",
+        "required": [
+            "format",
+            "data_files_total",
+            "data_files_touched",
+            "file_pruning_pct",
+            "metadata_request_count",
+            "metadata_bytes_downloaded",
+            "metadata_waves",
+            "metadata_request_pct",
+            "metadata_bytes_pct",
+            "delete_file_request_count",
+            "delete_file_bytes_downloaded",
+            "categories"
+        ],
+        "properties": {
+            "format": {
+                "type": "string",
+                "enum": ["iceberg", "delta", "hive_partitioned", "parquet_dataset"]
+            },
+            "data_files_total": { "type": "integer", "minimum": 0 },
+            "data_files_touched": { "type": "integer", "minimum": 0 },
+            "file_pruning_pct": { "type": "number" },
+            "metadata_request_count": { "type": "integer", "minimum": 0 },
+            "metadata_bytes_downloaded": { "type": "integer", "minimum": 0 },
+            "metadata_waves": { "type": "integer", "minimum": 0 },
+            "metadata_request_pct": { "type": "number" },
+            "metadata_bytes_pct": { "type": "number" },
+            "delete_file_request_count": { "type": "integer", "minimum": 0 },
+            "delete_file_bytes_downloaded": { "type": "integer", "minimum": 0 },
+            "categories": { "type": "array" }
+        }
+    });
+
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "$id": "https://dfbustosus.github.io/parqscope/schema/v1/trace-report.json",
@@ -213,7 +249,8 @@ pub fn trace_report_json_schema() -> Value {
                 "properties": {
                     "serial_waves": { "type": "integer", "minimum": 0 },
                     "coalescing_gap_bytes": { "type": "integer", "minimum": 0 },
-                    "projected_s3_rtt_ms": { "type": "integer", "minimum": 0 }
+                    "projected_s3_rtt_ms": { "type": "integer", "minimum": 0 },
+                    "lakehouse": lakehouse_schema
                 }
             }
         }
