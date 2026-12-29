@@ -54,6 +54,7 @@
             <th>Layout</th>
             <th class="sortable" data-sort="bytes_downloaded">Downloaded ↕</th>
             <th class="sortable" data-sort="http_requests">HTTP Reqs ↕</th>
+            <th class="sortable" data-sort="serial_waves">Waves (S3 RTT) ↕</th>
             <th class="sortable" data-sort="row_group_pruning_pct">RG Pruned ↕</th>
             <th class="sortable" data-sort="overlap_pct">Overlap ↕</th>
             <th>Heatmap</th>
@@ -132,6 +133,9 @@
             tr.appendChild(cell(String(e.layout || ''), 'mono'));
             tr.appendChild(cell(fmtBytes(Number(e.bytes_downloaded || 0)), 'mono'));
             tr.appendChild(cell(String(Number(e.http_requests || 0)), 'mono'));
+            const waves = Number(e.serial_waves || 0);
+            const rtt = Number(e.projected_s3_rtt_ms || waves * 20);
+            tr.appendChild(cell(waves ? `${waves}w (~${rtt} ms)` : '-', 'mono'));
             tr.appendChild(cell(Number(e.row_group_pruning_pct || 0).toFixed(1) + '%', 'mono good'));
             tr.appendChild(cell(Number(e.overlap_pct || 0).toFixed(2) + '%', 'mono'));
             tr.appendChild(cell(String(e.block_map || ''), 'mono', 'letter-spacing:0.5px;'));
