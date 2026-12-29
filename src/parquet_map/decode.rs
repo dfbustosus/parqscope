@@ -2,14 +2,16 @@
 //! typed structural [`ByteRegion`].
 
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
+use parquet::errors::ParquetError;
 use parquet::file::metadata::{
     ColumnChunkMetaData, PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader,
 };
 use parquet::file::page_index::column_index::ColumnIndexMetaData;
+use parquet::file::reader::{ChunkReader, Length};
 use parquet::file::statistics::Statistics;
 use sha2::{Digest, Sha256};
 
@@ -82,6 +84,179 @@ pub fn decode_parquet_bytes(file_name: &str, data: &[u8]) -> Result<ParquetFileM
         .parse_and_finish(&bytes)?;
 
     build_file_map(file_name, file_size, sha256, footer_len, &metadata)
+}
+
+/// Decodes a complete `[0, file_size)` [`ParquetFileMap`] purely from passively
+/// intercepted tail byte segments (e.g. HTTP `206 Partial Content` responses
+/// captured by `parqscope proxy`) without touching local disk or issuing extra
+/// upstream requests.
+///
+/// Supports both single-request speculative tail reads (Polars / DataFusion)
+/// and multi-request footer + page-index reads (DuckDB / PyArrow). When page
+/// index bytes were also captured in `segments`, per-page `OffsetIndex` and
+/// `ColumnIndex` metadata are decoded automatically; otherwise decoding falls
+/// back cleanly to row-group / column-chunk footer metadata.
+pub fn decode_parquet_from_segments(
+    file_name: &str,
+    file_size: u64,
+    identity_tag: Option<&str>,
+    segments: &[(u64, Bytes)],
+) -> Result<ParquetFileMap> {
+    if file_size < MIN_PARQUET_FILE_SIZE {
+        return Err(Error::Parquet(ParquetError::General(format!(
+            "Parquet object too small ({file_size} bytes, minimum 12)"
+        ))));
+    }
+
+    let reader = SparseChunkReader::new(file_size, segments);
+    let tail = reader.get_bytes(file_size - 8, 8)?;
+    if &tail[4..8] != PARQUET_MAGIC {
+        return Err(Error::Parquet(ParquetError::General(
+            "missing trailing PAR1 magic bytes in captured tail".into(),
+        )));
+    }
+    let footer_len = u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]) as u64;
+    if footer_len + 8 > file_size.saturating_sub(4) {
+        return Err(Error::Parquet(ParquetError::General(format!(
+            "invalid Parquet footer length {footer_len} for object size {file_size}"
+        ))));
+    }
+
+    let footer_offset = file_size.saturating_sub(8 + footer_len);
+    let footer_slice_len = usize::try_from(footer_len + 8).map_err(|_| {
+        Error::Parquet(ParquetError::General(format!(
+            "Parquet footer length {footer_len} exceeds addressable memory"
+        )))
+    })?;
+    let footer_and_trailer = reader.get_bytes(footer_offset, footer_slice_len)?;
+
+    let metadata = match ParquetMetaDataReader::new()
+        .with_page_index_policy(PageIndexPolicy::Optional)
+        .parse_and_finish(&reader)
+    {
+        Ok(m) => m,
+        Err(_) => ParquetMetaDataReader::new()
+            .with_page_index_policy(PageIndexPolicy::Skip)
+            .parse_and_finish(&reader)?,
+    };
+
+    // Deterministic SHA-256 fingerprint derived from object size, ETag (when
+    // present), and the verified Thrift footer bytes.
+    let mut hasher = Sha256::new();
+    hasher.update(file_size.to_le_bytes());
+    if let Some(tag) = identity_tag {
+        hasher.update(tag.as_bytes());
+    }
+    hasher.update(&footer_and_trailer);
+    let sha256 = hex::encode(hasher.finalize());
+
+    build_file_map(file_name, file_size, sha256, footer_len, &metadata)
+}
+
+/// Read-only sparse [`ChunkReader`] backed by sorted, coalesced captured byte
+/// segments from HTTP `206` / `200` responses.
+struct SparseChunkReader {
+    file_size: u64,
+    /// Sorted by `start`, non-empty, coalesced where overlapping/adjacent.
+    segments: Vec<(u64, Bytes)>,
+}
+
+impl SparseChunkReader {
+    fn new(file_size: u64, raw_segments: &[(u64, Bytes)]) -> Self {
+        let mut sorted: Vec<(u64, Bytes)> = raw_segments
+            .iter()
+            .filter(|(start, b)| !b.is_empty() && *start < file_size)
+            .map(|(start, b)| {
+                let max_len = (file_size - *start).min(b.len() as u64) as usize;
+                (*start, b.slice(0..max_len))
+            })
+            .collect();
+        sorted.sort_by_key(|(start, b)| (*start, std::cmp::Reverse(b.len())));
+
+        let mut merged: Vec<(u64, Bytes)> = Vec::with_capacity(sorted.len());
+        for (start, data) in sorted {
+            let end = start.saturating_add(data.len() as u64);
+            if let Some((prev_start, prev_data)) = merged.last_mut() {
+                let prev_end = prev_start.saturating_add(prev_data.len() as u64);
+                if end <= prev_end {
+                    continue;
+                }
+                if start <= prev_end {
+                    let skip = (prev_end - start) as usize;
+                    let mut combined = BytesMut::with_capacity(prev_data.len() + data.len() - skip);
+                    combined.extend_from_slice(prev_data);
+                    combined.extend_from_slice(&data[skip..]);
+                    *prev_data = combined.freeze();
+                    continue;
+                }
+            }
+            merged.push((start, data));
+        }
+
+        Self {
+            file_size,
+            segments: merged,
+        }
+    }
+}
+
+impl Length for SparseChunkReader {
+    fn len(&self) -> u64 {
+        self.file_size
+    }
+}
+
+impl ChunkReader for SparseChunkReader {
+    type T = Cursor<Bytes>;
+
+    fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
+        let idx = self
+            .segments
+            .partition_point(|(s, d)| s.saturating_add(d.len() as u64) <= start);
+        let Some((seg_start, seg_bytes)) = self.segments.get(idx) else {
+            return Err(ParquetError::EOF(format!(
+                "byte offset {start} not present in captured proxy segments"
+            )));
+        };
+        if start < *seg_start {
+            return Err(ParquetError::EOF(format!(
+                "byte offset {start} falls in uncaptured gap before {seg_start}"
+            )));
+        }
+        let rel = (start - *seg_start) as usize;
+        Ok(Cursor::new(seg_bytes.slice(rel..)))
+    }
+
+    fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
+        if length == 0 {
+            return Ok(Bytes::new());
+        }
+        let end = start
+            .checked_add(length as u64)
+            .ok_or_else(|| ParquetError::EOF("byte range overflow".into()))?;
+        if end > self.file_size {
+            return Err(ParquetError::EOF(format!(
+                "requested [{start}, {end}) exceeds file size {}",
+                self.file_size
+            )));
+        }
+        let idx = self
+            .segments
+            .partition_point(|(s, d)| s.saturating_add(d.len() as u64) <= start);
+        let Some((seg_start, seg_bytes)) = self.segments.get(idx) else {
+            return Err(ParquetError::EOF(format!(
+                "range [{start}, {end}) not present in captured proxy segments"
+            )));
+        };
+        let seg_end = seg_start.saturating_add(seg_bytes.len() as u64);
+        if start < *seg_start || end > seg_end {
+            return Err(ParquetError::EOF(format!(
+                "range [{start}, {end}) only partially captured (segment [{seg_start}, {seg_end}))"
+            )));
+        }
+        let rel_start = (start - *seg_start) as usize;
+        Ok(seg_bytes.slice(rel_start..rel_start + length))
+    }
 }
 
 fn read_and_validate_magic_and_footer_len(file: &mut File, file_size: u64) -> Result<u64> {
