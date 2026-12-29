@@ -5,6 +5,7 @@
 
 # Web Studio build artifacts
 web/node_modules
+.venv*
 python/.venv
 python/dist
 python/build
