@@ -211,7 +211,43 @@ def main() -> int:
         assert "<svg" in cmp_html.read_text(encoding="utf-8")
         assert "S3 RTT" in cmp_md.read_text(encoding="utf-8")
 
-        # 4. Verify MCP stdio JSON-RPC handshake + parqscope_demo tool
+        # 3b. Verify counterfactual layout optimizer (`parqscope optimize`)
+        opt_json = tmp_path / "optimize.json"
+        opt_out = tmp_path / "optimized.parquet"
+        opt_card = tmp_path / "optimize-card.svg"
+        subprocess.run(
+            [
+                binary,
+                "optimize",
+                str(shuffled_pq),
+                "--query",
+                query,
+                "--engine",
+                "probe",
+                "--codecs",
+                "snappy,gzip",
+                "--row-group-rows",
+                "1024",
+                "--queries-per-day",
+                "10000",
+                "--out",
+                str(opt_out),
+                "--json",
+                str(opt_json),
+                "--card",
+                str(opt_card),
+            ],
+            check=True,
+        )
+        opt_data = json.loads(opt_json.read_text(encoding="utf-8"))
+        assert opt_data["inferred_sort_columns"] == ["event_date"]
+        assert len(opt_data["candidates"]) == 2
+        assert opt_data["candidates"][0]["bytes_saved"] > 0
+        assert len(opt_data["cost_projections"]) == 5
+        assert opt_out.is_file()
+        assert "<svg" in opt_card.read_text(encoding="utf-8")
+
+        # 4. Verify MCP stdio JSON-RPC handshake + parqscope_demo & parqscope_optimize tools
         mcp_req = (
             '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n'
             '{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n'
@@ -227,7 +263,9 @@ def main() -> int:
         mcp_lines = [json.loads(line) for line in mcp_proc.stdout.strip().splitlines()]
         assert len(mcp_lines) == 3
         assert mcp_lines[0]["result"]["serverInfo"]["name"] == "parqscope"
-        assert len(mcp_lines[1]["result"]["tools"]) == 5
+        assert len(mcp_lines[1]["result"]["tools"]) == 6
+        tool_names = {t["name"] for t in mcp_lines[1]["result"]["tools"]}
+        assert "parqscope_optimize" in tool_names
         assert mcp_lines[2]["result"]["isError"] is False
 
         # 5. Verify typed Python SDK (doctor, inspect, trace, compare)
