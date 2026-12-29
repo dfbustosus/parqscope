@@ -43,11 +43,13 @@ pub fn compute_trace_id(
 }
 
 /// Computes a canonical SHA-256 over normalized query result lines so engines
-/// can be checked for exact result parity.
+/// can be checked for exact result parity (normalizing IEEE-754 float cells to
+/// 6 decimal places so parallel floating-point summation ULP noise does not
+/// cause false parity mismatches across engines).
 pub fn canonical_result_hash(lines: &[String]) -> String {
     let mut sorted: Vec<String> = lines
         .iter()
-        .map(|l| l.trim().to_string())
+        .map(|l| normalize_result_line(l))
         .filter(|l| !l.is_empty())
         .collect();
     sorted.sort();
@@ -57,4 +59,41 @@ pub fn canonical_result_hash(lines: &[String]) -> String {
         hasher.update(b"\n");
     }
     hex::encode(hasher.finalize())
+}
+
+fn normalize_result_line(line: &str) -> String {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    trimmed
+        .split(',')
+        .map(|cell| {
+            let c = cell.trim();
+            if (c.contains('.') || c.contains('e') || c.contains('E'))
+                && c.parse::<f64>().is_ok_and(f64::is_finite)
+            {
+                let v = c.parse::<f64>().unwrap_or(0.0);
+                let normalized = if v.abs() < 0.5e-6 { 0.0 } else { v };
+                format!("{normalized:.6}")
+            } else {
+                c.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_result_hash_normalizes_float_ulp_noise() {
+        let a = vec!["10922,5459617.130000016".to_string()];
+        let b = vec!["10922,5459617.129999999".to_string()];
+        let c = vec!["10922,5459617.140000000".to_string()];
+        assert_eq!(canonical_result_hash(&a), canonical_result_hash(&b));
+        assert_ne!(canonical_result_hash(&a), canonical_result_hash(&c));
+    }
 }
