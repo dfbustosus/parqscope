@@ -49,20 +49,21 @@
     </section>
 
     <section class="panel">
-      <h2>Measured 27.7× Sorted-vs-Shuffled Parquet Layout Effect (1,048,576 Rows)</h2>
-      <img class="card-img" src="./assets/sample-card-dark.svg" alt="parqscope 1M-row sorted vs shuffled Parquet HTTP Range comparison card" />
-      <pre>parqscope demo --rows 1048576 --row-group-rows 32768
+      <h2>Measured 33.0× Real 4-Engine Comparison (1,048,576 Rows · Exact SHA-256 Parity)</h2>
+      <img class="card-img" src="./assets/sample-card-dark.svg" alt="parqscope 1M-row DuckDB, Polars, DataFusion, and PyArrow sorted vs shuffled comparison card" />
+      <pre># DuckDB 2.0.1 · PyArrow 27.0.0 · Polars 2.2.0 · Apache DataFusion 56.0.0
+  Run                    Downloaded    Reqs   Waves   Overlap    Pruned
+  ---------------------------------------------------------------------
+  sorted (duckdb)        246.09 KiB       5      4w      0.0%     93.8%   ....▓...........................
+  sorted (pyarrow)       253.32 KiB       4      4w      0.0%     93.8%   ....█...........................
+  sorted (polars)        458.12 KiB       2      2w      0.0%     93.8%   ....█...........................
+  sorted (datafusion)    714.12 KiB       4      4w      0.0%     93.8%   ....█...........................
+  shuffled (pyarrow)      6.860 MiB      66     66w      0.0%      0.0%   ████████████████████████████████
+  shuffled (duckdb)       7.112 MiB      67      8w      0.0%      0.0%   ████████████████████████████████
+  shuffled (polars)       7.687 MiB      33      4w      0.0%      0.0%   ████████████████████████████████
+  shuffled (datafusion)   7.937 MiB      35      8w      0.0%      0.0%   ████████████████████████████████
 
-  Run                         Downloaded    Reqs   Overlap    Pruned   Wall ms
-  ----------------------------------------------------------------------------
-  builtin-probe (sorted)      253.32 KiB       4      0.0%     93.8%         2
-  builtin-probe (shuffled)     6.860 MiB      66      0.0%      0.0%        20
-
-Requested portions of column `event_date` (32 row groups):
-  builtin-probe (sorted)    ....█...........................   253.32 KiB  (4 reqs)
-  builtin-probe (shuffled)  ████████████████████████████████    6.860 MiB  (66 reqs)
-
-Spread: `builtin-probe (sorted)` downloaded 27.7x less data than `builtin-probe (shuffled)`.</pre>
+Result parity verified across all 8 runs (sha256=446023b0de00) · 33.0x total I/O spread.</pre>
     </section>
 
     <section class="panel">
@@ -79,12 +80,12 @@ cargo binstall parqscope &amp;&amp; parqscope run sales.parquet --query query.sq
         <p class="muted">Maps every delivered HTTP Range byte (including mid-stream LIMIT aborts) to Row Groups, Column Chunks, Dictionary Pages, Data Pages (OffsetIndex), Page Indexes, Bloom Filters, and Thrift Footers.</p>
       </div>
       <div class="panel">
-        <h3>Causal S3 RTT Waves &amp; 12 Diagnostics</h3>
-        <p class="muted">Computes exact sequential HTTP round-trip waves via interval-graph chain decomposition and flags full scans, duplicate ranges, coalescing gaps, uncompressed columns, and tiny row groups.</p>
+        <h3>Causal S3 RTT Waves &amp; 14 Diagnostics</h3>
+        <p class="muted">Computes exact sequential HTTP round-trip waves via interval-graph chain decomposition, tracks Iceberg/Delta metadata &amp; delete-file overhead, and flags full scans, duplicate ranges, coalescing gaps, and tiny row groups.</p>
       </div>
       <div class="panel">
-        <h3>CI Regression Gate, Proxy &amp; MCP</h3>
-        <p class="muted">Enforce --baseline, --slo, --fail-on-overlap, and result-checksum parity in CI with JUnit, SARIF 2.1.0, and sticky PR comments — or trace live S3/R2/GCS via parqscope proxy.</p>
+        <h3>Optimize, Live Proxy X-Ray &amp; CI Gate</h3>
+        <p class="muted">Counterfactually optimize Parquet layouts with S3/R2/GCS cost projections (parqscope optimize), passively X-Ray live S3/R2/GCS buckets (parqscope proxy --ui), or enforce --baseline &amp; --slo in CI.</p>
       </div>
     </div>
   </div>
