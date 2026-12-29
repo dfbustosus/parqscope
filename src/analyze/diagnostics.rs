@@ -7,6 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::analyze::lakehouse::LakehouseSummary;
 use crate::analyze::metrics::FileTraceAnalysis;
 use crate::parquet_map::ParquetFileMap;
 
@@ -179,15 +180,22 @@ pub fn evaluate_diagnostics(
         }
 
         // 7. NO_KEEPALIVE_REUSE
-        if fa.http_request_count >= 10 && fa.unique_connections * 2 >= fa.http_request_count {
+        // In HTTP/1.1, a client running `max_concurrency` requests in parallel MUST open at least
+        // `max_concurrency` sockets; true keep-alive failure occurs only when distinct TCP
+        // connections exceed peak concurrency significantly (`unique_connections > 2 * max_concurrency`).
+        if fa.http_request_count >= 10
+            && fa.unique_connections * 2 >= fa.http_request_count
+            && fa.unique_connections > fa.max_concurrency.max(1).saturating_mul(2)
+        {
             out.push(Diagnostic {
                 code: "NO_KEEPALIVE_REUSE".into(),
                 severity: DiagnosticSeverity::Warning,
                 title: "Poor HTTP keep-alive connection reuse".into(),
                 detail: format!(
-                    "{} HTTP requests opened {} distinct TCP connections (avg {:.1} reqs/conn).",
+                    "{} HTTP requests opened {} distinct TCP connections (peak concurrency {}, avg {:.1} reqs/conn).",
                     fa.http_request_count,
                     fa.unique_connections,
+                    fa.max_concurrency,
                     fa.http_request_count as f64 / fa.unique_connections.max(1) as f64
                 ),
                 remediation: "Enable HTTP/1.1 keep-alive pooling or HTTP/2 multiplexing in the client/engine to avoid repeated TLS handshakes.".into(),
@@ -312,6 +320,60 @@ pub fn evaluate_diagnostics(
             .cmp(&a.severity)
             .then_with(|| a.code.cmp(&b.code))
     });
+    out
+}
+
+/// Evaluates table-level Apache Iceberg / Delta Lake HTTP I/O diagnostic rules.
+pub fn evaluate_lakehouse_diagnostics(summary: &LakehouseSummary) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+
+    // 13. EXCESSIVE_METADATA_IO
+    if summary.metadata_request_count >= 3 && summary.metadata_request_pct >= 25.0 {
+        let sev = if summary.metadata_request_pct >= 50.0 {
+            DiagnosticSeverity::Warning
+        } else {
+            DiagnosticSeverity::Info
+        };
+        out.push(Diagnostic {
+            code: "EXCESSIVE_METADATA_IO".into(),
+            severity: sev,
+            title: format!("{} metadata/control-plane I/O dominates requests", summary.format.label()),
+            detail: format!(
+                "{} metadata HTTP request(s) ({:.1}% of total requests, {} B, {} causal wave(s)) were spent traversing {} manifests/logs before or alongside data reads.",
+                summary.metadata_request_count,
+                summary.metadata_request_pct,
+                summary.metadata_bytes_downloaded,
+                summary.metadata_waves,
+                summary.format.label()
+            ),
+            remediation: "Compact Iceberg manifests (`rewrite_manifests`) or write a Delta Lake checkpoint (`CHECKPOINT`) to collapse serial control-plane RTT waves.".into(),
+            file_name: None,
+        });
+    }
+
+    // 14. ICEBERG_DELETE_AMPLIFICATION
+    if summary.delete_file_request_count > 0 && summary.delete_file_bytes_downloaded > 0 {
+        let total_bytes: u64 = summary.categories.iter().map(|c| c.bytes_downloaded).sum();
+        if total_bytes > 0 && summary.delete_file_bytes_downloaded.saturating_mul(5) >= total_bytes
+        {
+            let del_pct =
+                (summary.delete_file_bytes_downloaded as f64 / total_bytes as f64) * 100.0;
+            out.push(Diagnostic {
+                code: "ICEBERG_DELETE_AMPLIFICATION".into(),
+                severity: DiagnosticSeverity::Warning,
+                title: "Iceberg Merge-on-Read delete files inflate query egress".into(),
+                detail: format!(
+                    "{} Iceberg delete-file request(s) downloaded {} B ({:.1}% of total query bytes).",
+                    summary.delete_file_request_count,
+                    summary.delete_file_bytes_downloaded,
+                    del_pct
+                ),
+                remediation: "Run Iceberg data compaction (`rewrite_data_files`) to fold positional and equality delete files back into base Parquet files.".into(),
+                file_name: None,
+            });
+        }
+    }
+
     out
 }
 
