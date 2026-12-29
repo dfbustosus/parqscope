@@ -15,6 +15,7 @@ function readCsrfToken(): string {
 export function App() {
   const [traces, setTraces] = useState<TraceReport[]>(SAMPLE_TRACES);
   const [activeIdx, setActiveIdx] = useState(0);
+  const [activeFileIdx, setActiveFileIdx] = useState(0);
   const [compareIdx, setCompareIdx] = useState(1);
   const [tab, setTab] = useState<ViewTab>('heatmap');
   const [selectedCell, setSelectedCell] = useState<{ col: number; rg: number }>({ col: 1, rg: 3 });
@@ -78,8 +79,10 @@ export function App() {
 
   const current = traces[Math.min(activeIdx, traces.length - 1)] ?? SAMPLE_TRACES[0];
   const compare = traces[Math.min(compareIdx, traces.length - 1)] ?? current;
-  const fileAnalysis = current.analysis.files[0];
-  const fileMap = current.files[0];
+  const clampedFileIdx = Math.min(activeFileIdx, Math.max(0, current.analysis.files.length - 1));
+  const fileAnalysis = current.analysis.files[clampedFileIdx];
+  const fileMap = current.files[clampedFileIdx];
+  const lakehouse = current.analysis.lakehouse;
 
   const causalWaves = useMemo(() => {
     if (typeof current.analysis.serial_waves === 'number' && current.analysis.serial_waves > 0) {
@@ -279,7 +282,10 @@ export function App() {
           <button
             key={`${t.trace_id}-${i}`}
             className={`pill ${i === activeIdx ? 'active' : ''}`}
-            onClick={() => setActiveIdx(i)}
+            onClick={() => {
+              setActiveIdx(i);
+              setActiveFileIdx(0);
+            }}
           >
             <span className="pill-title">{traceLabel(t)}</span>
             <span className="pill-meta">
@@ -289,6 +295,121 @@ export function App() {
           </button>
         ))}
       </div>
+
+      {lakehouse && (lakehouse.metadata_request_count > 0 || lakehouse.delete_file_request_count > 0) && (
+        <div
+          className="panel"
+          style={{
+            marginBottom: '12px',
+            padding: '12px 16px',
+            borderLeft: '3px solid var(--accent)',
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+            <div>
+              <strong>
+                {lakehouse.format === 'iceberg'
+                  ? 'Apache Iceberg'
+                  : lakehouse.format === 'delta'
+                    ? 'Delta Lake'
+                    : lakehouse.format === 'hive_partitioned'
+                      ? 'Hive-Partitioned Dataset'
+                      : 'Parquet Dataset'}{' '}
+                Control-Plane Attribution
+              </strong>
+              <span className="muted" style={{ marginLeft: '10px', fontSize: '0.85rem' }}>
+                {lakehouse.data_files_touched}/{lakehouse.data_files_total} data files touched (
+                {lakehouse.file_pruning_pct.toFixed(1)}% file pruning)
+              </span>
+            </div>
+            <div className="mono" style={{ fontSize: '0.85rem' }}>
+              Meta: <strong>{lakehouse.metadata_request_count}</strong> reqs (
+              {formatBytes(lakehouse.metadata_bytes_downloaded)}, {lakehouse.metadata_waves}w ·{' '}
+              {lakehouse.metadata_request_pct.toFixed(1)}%)
+              {lakehouse.delete_file_request_count > 0 && (
+                <>
+                  {' '}
+                  · Deletes: <strong>{lakehouse.delete_file_request_count}</strong> reqs (
+                  {formatBytes(lakehouse.delete_file_bytes_downloaded)})
+                </>
+              )}
+            </div>
+          </div>
+          <div
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              gap: '8px',
+              marginTop: '8px',
+              fontSize: '0.8rem',
+            }}
+          >
+            {lakehouse.categories.map((cat) => (
+              <span
+                key={cat.category}
+                className="badge"
+                style={{ fontFamily: 'ui-monospace, monospace' }}
+              >
+                {cat.category.replace(/_/g, ' ')}: {cat.request_count} reqs ·{' '}
+                {formatBytes(cat.bytes_downloaded)} · {cat.causal_waves}w
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {current.analysis.files.length > 1 && (
+        <div
+          className="panel"
+          style={{
+            marginBottom: '12px',
+            padding: '10px 14px',
+          }}
+        >
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              marginBottom: '8px',
+              fontSize: '0.85rem',
+            }}
+          >
+            <strong>
+              Multi-File Dataset ({current.analysis.files.length} Parquet files)
+            </strong>
+            <span className="muted">
+              {current.analysis.files.filter((f) => f.http_request_count > 0).length} /{' '}
+              {current.analysis.files.length} files touched — click a file to inspect its heatmap
+            </span>
+          </div>
+          <div className="trace-pills" style={{ marginBottom: 0 }}>
+            {current.analysis.files.map((fa, idx) => {
+              const pruned = fa.http_request_count === 0;
+              return (
+                <button
+                  key={`${fa.file_name}-${idx}`}
+                  className={`pill ${idx === clampedFileIdx ? 'active' : ''}`}
+                  style={pruned ? { opacity: 0.6 } : undefined}
+                  onClick={() => {
+                    setActiveFileIdx(idx);
+                    setSelectedCell({ col: 0, rg: 0 });
+                  }}
+                >
+                  <span className="pill-title mono" style={{ fontSize: '0.8rem' }}>
+                    {fa.file_name}
+                  </span>
+                  <span className="pill-meta">
+                    {pruned
+                      ? 'PRUNED (0 B)'
+                      : `${formatBytes(fa.total_bytes_downloaded)} · ${fa.http_request_count} reqs · ${fa.row_group_pruning_pct.toFixed(0)}% RG pruned`}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       <div className="kpi-grid">
         <div className="kpi-card">
