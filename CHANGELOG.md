@@ -8,6 +8,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 ### Added
 - **Community onboarding:** Contributor Covenant (`CODE_OF_CONDUCT.md`), GitHub Discussions, landing-page animated demos, a 1200×630 social preview image, and `parqscope doctor` next-step hints that point new users at `parqscope demo --ui`.
 
+### Fixed
+- **CI macOS runner:** Run the macOS test matrix on `macos-15-intel` so jobs are not cancelled while waiting for scarce `macos-latest` arm64 runners.
+
 ## [0.2.1] - 2026-12-29
 
 ### Added
