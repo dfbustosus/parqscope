@@ -44,7 +44,7 @@ jobs:
             archive: zip
             use_zigbuild: false
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -93,7 +93,7 @@ jobs:
     if: ${{ github.event_name != 'workflow_dispatch' || !inputs.publish_crate_only }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -116,7 +116,7 @@ jobs:
     runs-on: ubuntu-latest
     if: ${{ always() && vars.ENABLE_CRATES_PUBLISH == 'true' && (needs.publish-release.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.publish_crate_only)) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo publish --locked
         env:
