@@ -35,7 +35,7 @@ jobs:
             target: aarch64-apple-darwin
             archive: tar.gz
             use_zigbuild: false
-          - os: macos-latest
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             archive: tar.gz
             use_zigbuild: false
@@ -64,7 +64,7 @@ jobs:
         shell: bash
         run: cargo zigbuild --release --locked --target ${{ matrix.target }}
       - name: Build release binary (macOS)
-        if: matrix.os == 'macos-latest'
+        if: startsWith(matrix.os, 'macos-')
         shell: bash
         run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Build release binary (Windows)

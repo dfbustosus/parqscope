@@ -6,7 +6,7 @@
   "architecture": {
     "64bit": {
       "url": "https://github.com/dfbustosus/parqscope/releases/download/v0.2.1/parqscope-v0.2.1-x86_64-pc-windows-msvc.zip",
-      "hash": "2d34a3c12303ed05241e6cdfd2e18894fb2a02543b3dc547f19c23560d7addf5",
+      "hash": "4d67d121d04dd6af760cd76527e44dbd2d1f1d2c25f3bec73449c4dd89e4815f",
       "bin": "parqscope.exe"
     }
   },
@@ -16,7 +16,10 @@
   "autoupdate": {
     "architecture": {
       "64bit": {
-        "url": "https://github.com/dfbustosus/parqscope/releases/download/v$version/parqscope-v$version-x86_64-pc-windows-msvc.zip"
+        "url": "https://github.com/dfbustosus/parqscope/releases/download/v$version/parqscope-v$version-x86_64-pc-windows-msvc.zip",
+        "hash": {
+          "url": "$url.sha256"
+        }
       }
     }
   }
