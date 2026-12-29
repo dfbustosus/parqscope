@@ -53,21 +53,24 @@ Point any engine at a local Parquet file (or live S3/R2/GCS bucket via `parqscop
 </div>
 
 <details open>
-<summary><strong>Real terminal output from <code>parqscope demo --rows 1048576 --row-group-rows 32768</code></strong></summary>
+<summary><strong>Real verified 4-engine output on 1,048,576 rows (32 row groups, exact cross-engine SHA-256 parity)</strong></summary>
 
 ```text
-parqscope comparison
-========================================================================
-  Run                         Downloaded    Reqs   Overlap    Pruned   Wall ms
-  ----------------------------------------------------------------------------
-  builtin-probe (sorted)      253.32 KiB       4      0.0%     93.8%         2
-  builtin-probe (shuffled)     6.860 MiB      66      0.0%      0.0%        20
+# Sorted layout (34.518 MiB) — DuckDB 2.0.1 vs PyArrow 27.0.0 vs Polars 2.2.0 vs DataFusion 56.0.0
+  Run                    Downloaded    Reqs   Waves   Overlap    Pruned
+  ---------------------------------------------------------------------
+  sorted (duckdb)        246.09 KiB       5      4w      0.0%     93.8%   ....▓...........................
+  sorted (pyarrow)       253.32 KiB       4      4w      0.0%     93.8%   ....█...........................
+  sorted (polars)        458.12 KiB       2      2w      0.0%     93.8%   ....█...........................
+  sorted (datafusion)    714.12 KiB       4      4w      0.0%     93.8%   ....█...........................
 
-Requested portions of column `event_date`:
-  builtin-probe (sorted)    ....█...........................   253.32 KiB  (4 reqs)
-  builtin-probe (shuffled)  ████████████████████████████████    6.860 MiB  (66 reqs)
+# Shuffled layout (36.894 MiB) — same SQL query, same exact answer (sha256=446023b0de00)
+  shuffled (pyarrow)      6.860 MiB      66     66w      0.0%      0.0%   ████████████████████████████████
+  shuffled (duckdb)       7.112 MiB      67      8w      0.0%      0.0%   ████████████████████████████████
+  shuffled (polars)       7.687 MiB      33      4w      0.0%      0.0%   ████████████████████████████████
+  shuffled (datafusion)   7.937 MiB      35      8w      0.0%      0.0%   ████████████████████████████████
 
-Spread: `builtin-probe (sorted)` downloaded 27.7x less data than `builtin-probe (shuffled)` (253.32 KiB vs 6.860 MiB).
+Result parity verified across all 8 runs (sha256=446023b0de00) · 33.0x total I/O spread (246.09 KiB vs 7.937 MiB).
 ```
 
 </details>
@@ -184,18 +187,32 @@ parqscope manpage > parqscope.1
 
 Every trace also generates a zero-backend compressed `#share=v1.` URL (`--share`) that opens directly in the [Live Playground](https://dfbustosus.github.io/parqscope/studio/) with 2× retina PNG/SVG export.
 
-### 5. Trace live S3, Cloudflare R2, GCS, or HTTPS buckets (`parqscope proxy`)
+### 5. Trace live S3, Cloudflare R2, GCS, or HTTPS buckets with passive Parquet X-Ray (`parqscope proxy`)
 
 ```bash
-# Constant O(1)-memory streaming reverse proxy with SigV4 header passthrough
-parqscope proxy https://s3.us-east-1.amazonaws.com --port 9000 --json s3-trace.json
+# Zero-extra-egress passive Parquet footer + Page Index decoder with SigV4 passthrough
+parqscope proxy https://s3.us-east-1.amazonaws.com --port 9000 \
+  --json s3-trace.json --card s3-xray.svg --ui
 
 # Point any S3 client at the proxy with zero query rewrites
 AWS_ENDPOINT_URL=http://127.0.0.1:9000 duckdb -c \
   "SELECT COUNT(*) FROM read_parquet('s3://my-bucket/events/*.parquet') WHERE event_date = 20250115"
 ```
 
-### 6. Generate deterministic Parquet benchmark layouts (`parqscope synth`)
+On `Ctrl+C`, `parqscope proxy` decodes every intercepted Parquet file's footer (supporting both 1-read speculative tail engines like Polars/DataFusion and 2-part footer engines like DuckDB/PyArrow) and renders the full terminal X-Ray heatmap, 14 diagnostics, SVG card, HTML report, TUI, or Web Studio.
+
+### 6. Counterfactually optimize Parquet layouts & project cloud egress savings (`parqscope optimize` / `advise`)
+
+```bash
+# Auto-infers sort keys from SQL WHERE, tests codecs & Bloom filters, re-traces the
+# exact engine & query, verifies SHA-256 result parity, and projects S3/R2/GCS USD savings
+parqscope optimize shuffled.parquet \
+  --query "SELECT COUNT(*), SUM(amount) FROM data WHERE event_date = 20250115" \
+  --engine duckdb --codecs snappy,lz4,gzip --bloom \
+  --queries-per-day 10000 --out optimized.parquet --card before-after.svg
+```
+
+### 7. Generate deterministic Parquet benchmark layouts (`parqscope synth`)
 
 ```bash
 parqscope synth out.parquet --layout sorted --rows 1048576 --row-group-rows 32768 --compression snappy
@@ -214,14 +231,15 @@ Supported layout presets: `sorted` · `shuffled` · `clustered` · `no-page-inde
 | Engine-agnostic side-by-side comparison + `result_sha256` parity check | **Yes** | Single engine | No | Manual |
 | Exact overlap, duplicate range & coalescing gap waste detection | **Yes** | No | No | Manual |
 | Causal sequential round-trip wave S3 RTT projection (`Dilworth` chain) | **Yes** | No | No | No |
-| Automated 12-rule I/O linter + CI gates (JUnit, SARIF 2.1.0, PR comments) | **Yes** | No | No | No |
-| Embedded interactive X-Ray Web Studio + TUI + shareable SVG/PNG cards | **Yes** | No | No | No |
+| Automated 14-rule I/O linter (incl. Iceberg/Delta) + CI gates (JUnit, SARIF 2.1.0, PR comments) | **Yes** | No | No | No |
+| Counterfactual layout optimizer (`optimize`) + live S3/R2/GCS passive X-Ray (`proxy`) | **Yes** | No | No | No |
+| Embedded interactive multi-file X-Ray Web Studio + TUI + shareable SVG/PNG cards | **Yes** | No | No | No |
 
 ---
 
-## 12 Automated I/O Diagnostics
+## 14 Automated I/O Diagnostics
 
-`parqscope` runs 12 deterministic, evidence-backed Parquet-over-HTTP pathology checks on every trace and emits actionable fixes in terminal, Markdown, HTML, Web Studio, and GitHub Code Scanning (SARIF 2.1.0):
+`parqscope` runs 14 deterministic, evidence-backed Parquet & Lakehouse HTTP pathology checks on every trace and emits actionable fixes in terminal, Markdown, HTML, Web Studio, and GitHub Code Scanning (SARIF 2.1.0):
 
 | Rule Code | Severity | What It Catches |
 | :--- | :--- | :--- |
@@ -233,6 +251,8 @@ Supported layout presets: `sorted` · `shuffled` · `clustered` · `no-page-inde
 | `UNCOMPRESSED_LARGE_COLUMN` | **Warning** | Large (`>= 256 KiB`) downloaded column chunks stored `UNCOMPRESSED` (2×–6× avoidable egress). |
 | `TINY_ROW_GROUPS` | **Warning** | Fragmented files (`>= 16` RGs averaging `< 512 KiB` compressed each) causing footer bloat & tiny reads. |
 | `NO_KEEPALIVE_REUSE` | **Warning** | Excessive distinct TCP connections per HTTP request (missing HTTP/1.1 keep-alive / HTTP/2 pooling). |
+| `EXCESSIVE_METADATA_IO` | **Info / Warn** | Apache Iceberg manifests / Delta `_delta_log` / S3 listings consuming `>= 25%` of HTTP requests. |
+| `ICEBERG_DELETE_AMPLIFICATION` | **Warning** | Iceberg Merge-on-Read positional/equality delete files inflating downloaded bytes (`>= 20%`). |
 | `EXCESSIVE_FOOTER_RATIO` | **Info / Warn** | Thrift `FileMetaData` footer consuming `>= 10%` of file size (`>= 64 KiB`), inflating cold metadata RTT. |
 | `MISSING_PAGE_INDEX` | **Info** | Missing Parquet `ColumnIndex` / `OffsetIndex`, disabling sub-row-group page skipping. |
 | `TAIL_OVERREAD` | **Info** | Speculative footer tail read spilling into preceding column data pages. |
@@ -254,7 +274,7 @@ parqscope init-ci --file data/sales.parquet \
 Or drop the GitHub Action straight into `.github/workflows/parqscope-gate.yml`:
 
 ```yaml
-- uses: dfbustosus/parqscope@v0.1.0
+- uses: dfbustosus/parqscope@v0.2.0
   with:
     file: data/sales.parquet
     query: "SELECT COUNT(*), SUM(amount) FROM data WHERE event_date = 20250115"
