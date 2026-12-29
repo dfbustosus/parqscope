@@ -1,38 +1,32 @@
 # parqscope Roadmap
 
-This roadmap tracks the evolution of `parqscope` from v0.1 MVP through v1.0 and beyond.
+This roadmap tracks the evolution of `parqscope` chronologically across released and upcoming milestones.
 
-## v0.1 — Core Tracer, Runners, and Shareable Cards (Delivered)
-- Exact `[0, file_size)` Parquet structural byte-map decoder (`MagicHeader`, `RowGroup`, `ColumnChunk`, `DictionaryPage`, `DataPage` via `OffsetIndex`, `ColumnIndex` stats, `BloomFilter`, `Footer`).
-- Streaming `tokio` + `hyper` RFC 9110 loopback Range server (`HEAD`, single/open/suffix/multi-range `206`, `416`, `ETag`, keep-alive tracking, S3 `ListObjectsV2` XML, early-abort delivered-byte tracking).
-- Sweep-line interval analyzer, overlap/duplicate detector, and 8 rule-based I/O diagnostics.
-- External engine adapters (`duckdb`, `polars`, `datafusion`, `pyarrow`, `clickhouse`, `--cmd`, plus `builtin-probe`) with `--verify-results` parity checks.
-- Pure-Rust synthetic Parquet generator (`sorted`, `shuffled`, `clustered`, `no-page-index`, `with-bloom`, `wide`) and `parqscope demo`.
-- Terminal block-heatmap, canonical Trace JSON v1 + Draft 2020-12 JSON Schema, and dark/light SVG cards.
+## v0.1 — Core Tracer, Studio, CI Gates & Distribution (Delivered)
 
-## v0.3–v0.5 — Interactive Workbench & Diffing (Delivered)
-- 5-tab Ratatui TUI (`Heatmap`, `ByteMap`, `Waterfall`, `Diagnostics`, `Diff`) with S3 RTT projection.
-- Zero-CDN embedded Web Studio (`--ui`) with 2D X-Ray heatmap, byte-offset map, waterfall, What-If S3 RTT slider, side-by-side Diff, 2x Retina PNG/SVG card exporter, and `#share=v1.` permalinks.
-- `parqscope compare` CLI diffing and `--net-profile` (`local`, `s3-same-region`, `s3-cross-region`, `wan`) latency/bandwidth simulation.
+- **Structural Parquet Byte-Map Decoder:** Exact contiguous `[0, file_size)` partitioning into `MagicHeader`, `DictionaryPage`, `DataPage` (via `OffsetIndex` + `ColumnIndex`), `BloomFilter`, `ColumnIndex`, `OffsetIndex`, `FooterMetadata`, `FooterLengthAndMagic`, and `UnmappedPadding`.
+- **Streaming RFC 9110 HTTP Range Server:** `tokio` + `hyper` loopback server with `HEAD`, closed/open/suffix/multi-range `206`, `416`, `ETag`, keep-alive connection IDs, S3 `ListObjectsV2` XML, simulated `--net-profile` RTT/bandwidth pacing, and drop-safe `InFlightTracker` delivered-byte truth on mid-stream aborts.
+- **Exact Analyzer & Diagnostics:** `O(N log N)` sweep-line interval union and overlap/duplicate detector, causal S3 RTT wave decomposition (Dilworth/Mirsky earliest-finish-time interval-graph chains), zero-false-positive coalescing gap attribution, and initial automated I/O diagnostic rules.
+- **Multi-Engine Adapters & Synthetic Benchmarks:** Zero-config discovery and execution for DuckDB, Polars, Apache DataFusion, PyArrow, ClickHouse, arbitrary `--cmd`, and built-in zero-dependency HTTP Range probe, with `--verify-results` SHA-256 parity and `parqscope synth` (`sorted`, `shuffled`, `clustered`, `no-page-index`, `with-bloom`, `wide`).
+- **Interactive Workbench & Exporters:** 5-tab Ratatui TUI (`--tui`), zero-CDN embedded Web Studio (`--ui`) with `#share=v1.` permalinks, dark/light SVG cards, offline HTML, Markdown, sticky PR comments, JUnit XML, SARIF 2.1.0, and canonical Draft 2020-12 JSON Schema (`docs/schema.json`).
+- **CI Gates, MCP & Multi-Channel Packaging:** `--baseline`, `--slo`, `parqscope init-ci`, reusable GitHub Action (`action.yml`), JSON-RPC 2.0 stdio MCP server (`--mcp`), typed Python SDK & `uvx` wrapper, crates.io, `cargo-binstall`, Homebrew, PyPI, Docker (GHCR), Nix flake, Scoop, `install.sh`, `install.ps1`, fuzzing, Criterion benchmarks, and GitHub Pages Playground (`/studio/`) + Open Leaderboard (`/leaderboard/`).
 
-## v0.6–v0.8 — CI Regression Gate, Cloud Proxy, MCP & Python SDK (Delivered)
-- `--baseline` + declarative `--slo` CI regression gates (exit code `2`), JUnit XML, SARIF 2.1.0, sticky Markdown `--pr-comment`, `parqscope init-ci`, and reusable GitHub Action (`action.yml`).
-- Live HTTPS/S3 reverse proxy (`parqscope proxy`) with SigV4 header passthrough.
-- Cancel-safe JSON-RPC 2.0 stdio MCP server (`parqscope --mcp`) + `server.json`.
-- Typed Python SDK & `uvx` wrapper (`python/parqscope`).
+## v0.2 — Live Proxy X-Ray, Counterfactual Optimizer, Lakehouse Profiling & Config Profiles (Delivered)
 
-## v0.9–v1.0 — Distribution, Hardening & Community Flywheel (Delivered)
-- Multi-channel release pipelines: crates.io, `cargo-binstall`, Homebrew, PyPI (`uvx`), multi-arch Docker (`Dockerfile` + `Dockerfile.scratch`), Nix flake, Scoop, `install.sh` / `install.ps1`.
-- `cargo-fuzz` targets, Criterion benchmarks, `cargo-semver-checks`, and Codecov configuration.
-- GitHub Pages Playground (`/studio/`) + Verified Open Engine I/O Leaderboard (`/leaderboard/`).
+- **Verified 4-Engine 1M-Row Benchmarks (`33.0×` I/O Spread):** Real cross-engine benchmarks (`DuckDB 2.0.1`, `PyArrow 27.0.0`, `Polars 2.2.0`, `Apache DataFusion 56.0.0`) with verified SHA-256 output parity and automated weekly Leaderboard CI.
+- **Zero-Extra-Egress Live Proxy X-Ray (`parqscope proxy`):** Passive bounded tail capture + `SparseChunkReader` decoding of Parquet footers and Page Indexes directly from intercepted S3/R2/GCS HTTP `206` traffic (supporting both 1-read speculative tail engines and 2-part footer engines), producing full `TraceReport`s, heatmaps, SVG/HTML reports, TUI, and Web Studio.
+- **Counterfactual Physical Layout Optimizer & Cloud Cost Calculator (`parqscope optimize` / `advise`):** Auto-infers sort keys from SQL `WHERE`, tests codecs, row-group sizing, Page Indexes, and Bloom filters, re-traces the exact engine & query with SHA-256 parity verification, projects AWS S3 / Cloudflare R2 / GCS USD savings, and exposes `parqscope_optimize` via MCP and `parqscope.optimize()` in Python.
+- **Lakehouse & Multi-File Attribution (14 Diagnostics):** Multi-file dataset switching in TUI (`[`/`]`), Web Studio, and SVG cards; Apache Iceberg (`metadata.json`, manifest lists, manifests, Merge-on-Read delete files) and Delta Lake (`_delta_log`, checkpoints) HTTP I/O attribution; plus 14 diagnostic rules (including `WIDE_COALESCING_GAP`, `UNCOMPRESSED_LARGE_COLUMN`, `TINY_ROW_GROUPS`, `EXCESSIVE_FOOTER_RATIO`, `EXCESSIVE_METADATA_IO`, and `ICEBERG_DELETE_AMPLIFICATION`).
+- **Config Profiles, Expanded Gates & Full SDK Parity:** `parqscope.toml` profiles, `max_serial_waves` and `max_coalescing_gap_pct` SLO keys, `--repeat` dispersion statistics, `.pre-commit-hooks.yaml`, `pytest` & `cargo test` gate helpers, and parallelized macOS release builds.
 
-## v0.2 — Live Proxy X-Ray, Counterfactual Optimizer & Lakehouse Profiling (Delivered)
-- Real 4-engine 1M-row verified benchmarks (`DuckDB 2.0.1`, `Polars 2.2.0`, `Apache DataFusion 56.0.0`, `PyArrow 27.0.0`) + automated weekly Leaderboard CI workflow.
-- Passive zero-extra-egress Parquet footer & Page Index decoding inside `parqscope proxy` (`--card`, `--html`, `--tui`, `--ui`, `--json` full `TraceReport`).
-- Counterfactual physical layout optimizer & cloud egress cost calculator (`parqscope optimize` / `advise` + `parqscope_optimize` MCP tool) with AWS S3, Cloudflare R2, and GCS USD projections.
-- Multi-file dataset profiling in TUI (`[`/`]`), Web Studio, and SVG cards + Apache Iceberg (`metadata.json`, manifests, delete files) & Delta Lake (`_delta_log`, checkpoints) HTTP I/O attribution and 14 diagnostic rules.
+## v0.3 — Deeper Lakehouse, Distributed Engines & Historical Trends (Planned)
 
-## Post-v1.0 Ideas (Community Driven)
-- First-class adapters for Spark, Trino, Velox, and Apache Arrow C++/Go readers.
-- Live S3 reverse-proxy local disk cache and cross-bucket cost dashboards.
-- Engine version timeline charts on the Open Engine I/O Leaderboard.
+- **Expanded Engine Adapters:** First-class auto-detected adapters for Apache Spark (`pyspark` / `spark-sql`), Trino CLI, Velox/Presto, and Apache Arrow C++/Go readers.
+- **Iceberg v3 & Delta Deletion Vectors:** Fine-grained Puffin stats, Iceberg v3 Deletion Vector (DV) bitmap attribution, and Delta UniForm / Liquid Clustering layout diagnostics.
+- **Proxy Recording Enhancements:** Optional local disk caching mode, HTTP/2 multiplexing telemetry in `parqscope proxy`, and multi-bucket S3/R2/GCS cost rollups.
+- **Leaderboard & Studio Evolution:** Engine version-over-version regression timelines on the Open Engine I/O Leaderboard, Z-order / Hilbert curve candidates in `parqscope optimize`, and CSV / JSONL summary exporters.
+
+## v1.0 — Long-Term Schema & Library Stability (Planned)
+
+- Formal `TraceReport` v1 stability guarantee backed by `cargo-semver-checks` across the Rust library (`default-features = false`), Python SDK, MCP tool contracts, and GitHub Action inputs/outputs.
+- Multi-query workload optimization (`parqscope optimize --workload queries.sql`) finding Pareto-optimal Parquet layouts across mixed analytical and point-lookup query suites.
