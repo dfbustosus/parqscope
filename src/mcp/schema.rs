@@ -19,7 +19,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "parqscope_trace",
-            "description": "Trace what a SQL query downloads from a local Parquet file or directory over HTTP Range requests, returning exact byte attribution, overlap %, causal S3 RTT waves, pruning %, optional SLO verdict, and 14 remediation diagnostics.",
+            "description": "Trace what a SQL query downloads from a local Parquet file or directory over HTTP Range requests, returning exact byte attribution, overlap %, causal S3 RTT waves, pruning %, optional SLO verdict, and 17 remediation diagnostics.",
             "inputSchema": {
                 "type": "object",
                 "required": ["path", "query"],
@@ -79,7 +79,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "parqscope_doctor",
-            "description": "Discover installed local query engines (DuckDB, Polars, DataFusion, PyArrow, ClickHouse) and versions.",
+            "description": "Discover installed local query engines (DuckDB, Polars, DataFusion, PyArrow, ClickHouse, Spark, Trino) and versions.",
             "inputSchema": {
                 "type": "object",
                 "properties": {}

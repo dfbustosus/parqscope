@@ -19,6 +19,11 @@ This roadmap tracks the evolution of `parqscope` chronologically across released
 - **Lakehouse & Multi-File Attribution (14 Diagnostics):** Multi-file dataset switching in TUI (`[`/`]`), Web Studio, and SVG cards; Apache Iceberg (`metadata.json`, manifest lists, manifests, Merge-on-Read delete files) and Delta Lake (`_delta_log`, checkpoints) HTTP I/O attribution; plus 14 diagnostic rules (including `WIDE_COALESCING_GAP`, `UNCOMPRESSED_LARGE_COLUMN`, `TINY_ROW_GROUPS`, `EXCESSIVE_FOOTER_RATIO`, `EXCESSIVE_METADATA_IO`, and `ICEBERG_DELETE_AMPLIFICATION`).
 - **Config Profiles, Expanded Gates & Full SDK Parity:** `parqscope.toml` profiles, `max_serial_waves` and `max_coalescing_gap_pct` SLO keys, `--repeat` dispersion statistics, `.pre-commit-hooks.yaml`, `pytest` & `cargo test` gate helpers, and parallelized macOS release builds.
 
+## Unreleased — 17-rule linter, Spark/Trino adapters
+
+- **17 Diagnostic Rules:** Added `SKEWED_ROW_GROUP_SIZES`, `BLOOM_FILTER_NOT_UTILIZED`, and `COLD_METADATA_AMPLIFICATION`.
+- **Spark and Trino adapters:** First-class `--engine spark` / `--engine trino` support.
+
 ## v0.3 — Deeper Lakehouse, Distributed Engines & Historical Trends (Planned)
 
 - **Expanded Engine Adapters:** First-class auto-detected adapters for Apache Spark (`pyspark` / `spark-sql`) and Trino CLI (delivered in Unreleased); remaining: Velox/Presto native adapters and Apache Arrow C++/Go readers.

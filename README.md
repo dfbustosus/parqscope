@@ -31,7 +31,7 @@
   &nbsp;&middot;&nbsp;
   <a href="#quick-start"><strong>Quick Start</strong></a>
   &nbsp;&middot;&nbsp;
-  <a href="#14-automated-io-diagnostics"><strong>14 Diagnostics</strong></a>
+  <a href="#17-automated-io-diagnostics"><strong>17 Diagnostics</strong></a>
   &nbsp;&middot;&nbsp;
   <a href="#ci-egress-regression-gate"><strong>CI Gate</strong></a>
   &nbsp;&middot;&nbsp;
@@ -46,7 +46,7 @@
 
 **`parqscope`** is `strace` + an interactive Parquet X-Ray Studio + a counterfactual layout optimizer + a CI egress regression gate for **DuckDB, Polars, Apache DataFusion, PyArrow, ClickHouse, Spark, Trino, or any custom reader**.
 
-Point any query engine at a local Parquet file, Hive directory, or live S3 / Cloudflare R2 / GCS bucket (`parqscope proxy`) and `parqscope` intercepts every HTTP `HEAD` and RFC 9110 `Range` request, maps every delivered byte back to exact **Row Groups, Column Chunks, Dictionary Pages, Data Pages (`OffsetIndex`), Page Indexes (`ColumnIndex`), Bloom Filters, and Thrift Footers**, computes exact overlap and causal S3 RTT waves, runs **14 automated I/O diagnostics**, counterfactually optimizes layouts with USD cloud savings projections, and fails CI before a PR blows up cloud egress.
+Point any query engine at a local Parquet file, Hive directory, or live S3 / Cloudflare R2 / GCS bucket (`parqscope proxy`) and `parqscope` intercepts every HTTP `HEAD` and RFC 9110 `Range` request, maps every delivered byte back to exact **Row Groups, Column Chunks, Dictionary Pages, Data Pages (`OffsetIndex`), Page Indexes (`ColumnIndex`), Bloom Filters, and Thrift Footers**, computes exact overlap and causal S3 RTT waves, runs **17 automated I/O diagnostics**, counterfactually optimizes layouts with USD cloud savings projections, and fails CI before a PR blows up cloud egress.
 
 <div align="center">
   <a href="https://dfbustosus.github.io/parqscope/studio/">
@@ -205,7 +205,7 @@ AWS_ENDPOINT_URL=http://127.0.0.1:9000 duckdb -c \
   "SELECT COUNT(*) FROM read_parquet('s3://my-bucket/events/*.parquet') WHERE event_date = 20250115"
 ```
 
-On `Ctrl+C`, `parqscope proxy` decodes every intercepted Parquet file's footer (both 1-read speculative tail engines like Polars/DataFusion and 2-part footer engines like DuckDB/PyArrow), classifies Iceberg/Delta metadata and S3 `ListObjectsV2` calls, and renders the full X-Ray heatmap, 14 diagnostics, SVG card, HTML report, TUI, or Web Studio.
+On `Ctrl+C`, `parqscope proxy` decodes every intercepted Parquet file's footer (both 1-read speculative tail engines like Polars/DataFusion and 2-part footer engines like DuckDB/PyArrow), classifies Iceberg/Delta metadata and S3 `ListObjectsV2` calls, and renders the full X-Ray heatmap, 17 diagnostics, SVG card, HTML report, TUI, or Web Studio.
 
 ### 6. Static layout inspection, Web Studio, Terminal TUI & synthetic benchmarks
 
@@ -239,15 +239,15 @@ Every trace also generates a zero-backend compressed `#share=v1.` URL (`--share`
 | Engine-agnostic side-by-side comparison + `result_sha256` parity check | **Yes** | Single engine | No | Manual |
 | Exact overlap, duplicate range & coalescing gap waste detection | **Yes** | No | No | Manual |
 | Causal sequential round-trip wave S3 RTT projection (Dilworth chain) | **Yes** | No | No | No |
-| Automated 14-rule I/O linter (incl. Iceberg/Delta) + CI gates (JUnit, SARIF 2.1.0, PR comments) | **Yes** | No | No | No |
+| Automated 17-rule I/O linter (incl. Iceberg/Delta) + CI gates (JUnit, SARIF 2.1.0, PR comments) | **Yes** | No | No | No |
 | Counterfactual layout optimizer (`optimize`) + live S3/R2/GCS passive X-Ray (`proxy`) | **Yes** | No | No | No |
 | Embedded multi-file X-Ray Web Studio + TUI + shareable SVG/PNG cards | **Yes** | No | No | No |
 
 ---
 
-## 14 Automated I/O Diagnostics
+## 17 Automated I/O Diagnostics
 
-`parqscope` runs 14 deterministic, evidence-backed Parquet & Lakehouse HTTP pathology checks on every trace and emits actionable remediations in terminal, Markdown, HTML, Web Studio, TUI, and GitHub Code Scanning (SARIF 2.1.0):
+`parqscope` runs 17 deterministic, evidence-backed Parquet & Lakehouse HTTP pathology checks on every trace and emits actionable remediations in terminal, Markdown, HTML, Web Studio, TUI, and GitHub Code Scanning (SARIF 2.1.0):
 
 | Rule Code | Severity | What It Catches |
 | :--- | :--- | :--- |
@@ -265,6 +265,9 @@ Every trace also generates a zero-backend compressed `#share=v1.` URL (`--share`
 | `MISSING_PAGE_INDEX` | **Info** | Missing Parquet `ColumnIndex` / `OffsetIndex`, disabling sub-row-group page skipping. |
 | `TAIL_OVERREAD` | **Info** | Speculative footer tail read spilling into preceding column data pages. |
 | `EARLY_STREAM_ABORT` | **Info** | Client closed an HTTP Range stream before EOF (typical of `LIMIT` early-stop or cancelled prefetch). |
+| `SKEWED_ROW_GROUP_SIZES` | **Warning** | `>= 8` row groups whose largest compressed size is `>= 4×` the median, causing straggler Range waves. |
+| `BLOOM_FILTER_NOT_UTILIZED` | **Warning** | File has Bloom filters, but the engine fetched `0` Bloom bytes while scanning `>= 80%` of row groups. |
+| `COLD_METADATA_AMPLIFICATION` | **Warning** | Files `> 1 MiB` where header/Bloom/PageIndex/footer bytes exceed `50%` of downloaded I/O. |
 
 ---
 
@@ -338,7 +341,7 @@ flowchart LR
     A[Parquet File / Hive Dir / Iceberg / Delta] --> B[Byte-Map Decoder<br/>PAR1 · Dict · Pages · Indexes · Bloom · Footer]
     A --> C["Streaming Loopback Range Server<br/>or Live S3/R2/GCS Proxy · O(1) RAM"]
     E[DuckDB · Polars · DataFusion<br/>PyArrow · ClickHouse · --cmd] -->|HTTP HEAD & Range 206| C
-    C -->|Delivered-Byte Event Stream| D[Sweep-Line Analyzer<br/>Overlaps · Causal Waves · 14 Diagnostics]
+    C -->|Delivered-Byte Event Stream| D[Sweep-Line Analyzer<br/>Overlaps · Causal Waves · 17 Diagnostics]
     B --> D
     D --> F[Terminal · TUI · Embedded Web Studio<br/>SVG/PNG Card · JSON v1 · JUnit · SARIF · MCP]
 ```

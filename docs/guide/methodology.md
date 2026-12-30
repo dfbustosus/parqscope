@@ -57,7 +57,7 @@ Thus `SELECT *` and contiguous multi-column projections always report `0` false-
 
 ---
 
-## 2. Complete 14-Rule Diagnostic Catalog
+## 2. Complete 17-Rule Diagnostic Catalog
 
 | # | Rule Code | Severity | Exact Trigger Condition |
 | :-: | :--- | :--- | :--- |
@@ -75,6 +75,9 @@ Thus `SELECT *` and contiguous multi-column projections always report `0` false-
 | 12 | `EXCESSIVE_FOOTER_RATIO` | Info / Warn | `footer_len >= 64 KiB` and `footer_len / file_size >= 10%` (Warning at `>= 25%`). |
 | 13 | `EXCESSIVE_METADATA_IO` | Info / Warn | `metadata_request_count >= 3` and `metadata_request_pct >= 25%` (Warning at `>= 50%`). |
 | 14 | `ICEBERG_DELETE_AMPLIFICATION` | Warning | `delete_file_request_count > 0` and `delete_file_bytes_downloaded >= 20%` of total query bytes. |
+| 15 | `SKEWED_ROW_GROUP_SIZES` | Warning | `num_row_groups >= 8` and `max(compressed RG bytes) / median >= 4.0`. |
+| 16 | `BLOOM_FILTER_NOT_UTILIZED` | Warning | File has Bloom filters, `bloom_filter_bytes == 0`, and `>= 80%` of row groups scanned. |
+| 17 | `COLD_METADATA_AMPLIFICATION` | Warning | File `> 1 MiB` and metadata bytes (`header + bloom + page index + footer`) `> 50%` of downloaded I/O. |
 
 ---
 

@@ -1,9 +1,10 @@
 //! Automated rule-based I/O diagnostic linter with actionable remediation advice.
 //!
-//! Evaluates 14 rules (12 Parquet file rules + 2 Lakehouse table rules) covering
+//! Evaluates 17 rules (15 Parquet file rules + 2 Lakehouse table rules) covering
 //! full scans, request amplification, overlap/duplication, row-group pruning,
 //! PageIndex presence, speculative tail reads, keep-alive pooling, stream aborts,
 //! coalescing gap waste, uncompressed columns, tiny row groups, footer bloat,
+//! skewed row-group sizes, unused Bloom filters, cold metadata amplification,
 //! excessive lakehouse metadata I/O, and Iceberg Merge-on-Read delete amplification.
 
 use serde::{Deserialize, Serialize};
@@ -42,8 +43,8 @@ pub struct Diagnostic {
     pub file_name: Option<String>,
 }
 
-/// Evaluates all 12 Parquet file diagnostic rules across the analyzed files in a trace
-/// (paired with [`evaluate_lakehouse_diagnostics`] for all 14 rules: 12 Parquet file
+/// Evaluates all 15 Parquet file diagnostic rules across the analyzed files in a trace
+/// (paired with [`evaluate_lakehouse_diagnostics`] for all 17 rules: 15 Parquet file
 /// rules + 2 Lakehouse table rules).
 pub fn evaluate_diagnostics(
     maps: &[ParquetFileMap],
@@ -312,6 +313,85 @@ pub fn evaluate_diagnostics(
                         map.footer_len, footer_pct, map.file_size
                     ),
                     remediation: "Reduce row-group count, disable redundant per-column string statistics on high-cardinality blobs, or split ultra-wide schemas.".into(),
+                    file_name: fname.clone(),
+                });
+            }
+        }
+
+        // 15. SKEWED_ROW_GROUP_SIZES
+        if map.num_row_groups >= 8 {
+            let mut sizes: Vec<u64> = map
+                .row_groups
+                .iter()
+                .map(|rg| rg.total_compressed_bytes)
+                .collect();
+            if let Some(median) = median_u64(&mut sizes) {
+                let max = sizes.iter().copied().max().unwrap_or(0);
+                if median > 0 && max >= median.saturating_mul(4) {
+                    out.push(Diagnostic {
+                        code: "SKEWED_ROW_GROUP_SIZES".into(),
+                        severity: DiagnosticSeverity::Warning,
+                        title: "Highly skewed Parquet row-group sizes".into(),
+                        detail: format!(
+                            "{} has {} row groups whose largest compressed size ({} B) is {:.1}× the median ({} B).",
+                            fa.file_name,
+                            map.num_row_groups,
+                            max,
+                            max as f64 / median as f64,
+                            median
+                        ),
+                        remediation: "Rewrite with more uniform row-group sizes so HTTP Range waves and worker tasks do not stall on a single oversized group.".into(),
+                        file_name: fname.clone(),
+                    });
+                }
+            }
+        }
+
+        // 16. BLOOM_FILTER_NOT_UTILIZED
+        if map.has_bloom_filters
+            && fa.category_breakdown.bloom_filter_bytes == 0
+            && fa.total_row_groups > 0
+            && fa.row_groups_touched * 10 >= fa.total_row_groups * 8
+        {
+            let bloom_cols: Vec<&str> = map
+                .columns
+                .iter()
+                .filter(|c| c.has_bloom_filter)
+                .take(3)
+                .map(|c| c.name.as_str())
+                .collect();
+            let col_note = if bloom_cols.is_empty() {
+                String::new()
+            } else {
+                format!(" Bloom filters exist on: {}.", bloom_cols.join(", "))
+            };
+            out.push(Diagnostic {
+                code: "BLOOM_FILTER_NOT_UTILIZED".into(),
+                severity: DiagnosticSeverity::Warning,
+                title: "Bloom filters present but never fetched".into(),
+                detail: format!(
+                    "{} contains Bloom filters, yet the engine downloaded 0 Bloom-filter bytes while scanning {}/{} row groups.{col_note}",
+                    fa.file_name, fa.row_groups_touched, fa.total_row_groups
+                ),
+                remediation: "Enable engine Bloom-filter probing for equality predicates, or drop unused filters if the query pattern cannot use them.".into(),
+                file_name: fname.clone(),
+            });
+        }
+
+        // 17. COLD_METADATA_AMPLIFICATION
+        if map.file_size > 1024 * 1024 && fa.total_bytes_downloaded > 0 {
+            let meta = fa.category_breakdown.metadata_bytes();
+            if meta.saturating_mul(2) > fa.total_bytes_downloaded {
+                let meta_pct = (meta as f64 / fa.total_bytes_downloaded as f64) * 100.0;
+                out.push(Diagnostic {
+                    code: "COLD_METADATA_AMPLIFICATION".into(),
+                    severity: DiagnosticSeverity::Warning,
+                    title: "Cold metadata dominates downloaded bytes".into(),
+                    detail: format!(
+                        "{} downloaded {} B of header/Bloom/PageIndex/footer metadata ({:.1}% of {} B total I/O) from a {} B file.",
+                        fa.file_name, meta, meta_pct, fa.total_bytes_downloaded, map.file_size
+                    ),
+                    remediation: "Cache Parquet footers and Page Indexes across queries, compact small files, or reduce row-group count so metadata is amortized.".into(),
                     file_name: fname,
                 });
             }
@@ -327,7 +407,7 @@ pub fn evaluate_diagnostics(
 }
 
 /// Evaluates the 2 table-level Apache Iceberg / Delta Lake HTTP I/O diagnostic rules
-/// (completing the 14 rules: 12 Parquet file rules + 2 Lakehouse table rules).
+/// (completing the 17 rules: 15 Parquet file rules + 2 Lakehouse table rules).
 pub fn evaluate_lakehouse_diagnostics(summary: &LakehouseSummary) -> Vec<Diagnostic> {
     let mut out = Vec::new();
 
@@ -381,10 +461,25 @@ pub fn evaluate_lakehouse_diagnostics(summary: &LakehouseSummary) -> Vec<Diagnos
     out
 }
 
+fn median_u64(values: &mut [u64]) -> Option<u64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_unstable();
+    let mid = values.len() / 2;
+    if values.len() % 2 == 1 {
+        Some(values[mid])
+    } else {
+        Some(values[mid - 1].saturating_add(values[mid]) / 2)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::analyze::metrics::{ColumnAccessSummary, RegionCategoryBreakdown, RequestSizeStats};
+    use crate::analyze::metrics::{
+        ColumnAccessSummary, FileTraceAnalysis, RegionCategoryBreakdown, RequestSizeStats,
+    };
     use crate::parquet_map::{ColumnChunkSummary, ColumnInfo, RowGroupInfo};
 
     fn dummy_map(num_rgs: usize, rg_bytes: u64, footer_len: u64, codec: &str) -> ParquetFileMap {
@@ -502,5 +597,93 @@ mod tests {
         assert!(codes.contains(&"TINY_ROW_GROUPS"), "got {codes:?}");
         assert!(codes.contains(&"EXCESSIVE_FOOTER_RATIO"), "got {codes:?}");
         assert!(codes.contains(&"POOR_ROW_GROUP_PRUNING"), "got {codes:?}");
+        assert!(
+            !codes.contains(&"SKEWED_ROW_GROUP_SIZES"),
+            "uniform row groups must not fire skew: {codes:?}"
+        );
+    }
+
+    fn dummy_analysis(
+        map: &ParquetFileMap,
+        downloaded: u64,
+        rgs_touched: usize,
+    ) -> FileTraceAnalysis {
+        FileTraceAnalysis {
+            file_name: map.file_name.clone(),
+            file_size: map.file_size,
+            total_bytes_downloaded: downloaded,
+            unique_bytes_downloaded: downloaded,
+            overlap_bytes: 0,
+            overlap_pct: 0.0,
+            file_coverage_pct: 50.0,
+            duplicate_range_count: 0,
+            http_request_count: 5,
+            head_request_count: 1,
+            ranged_get_count: 4,
+            full_get_count: 0,
+            aborted_request_count: 0,
+            unique_connections: 1,
+            max_concurrency: 1,
+            serial_waves: 5,
+            row_groups_touched: rgs_touched,
+            total_row_groups: map.num_row_groups,
+            row_group_pruning_pct: 10.0,
+            pages_touched: rgs_touched,
+            total_pages: map.num_row_groups,
+            page_pruning_pct: 10.0,
+            tail_overread_bytes: 0,
+            coalescing_gap_bytes: 0,
+            category_breakdown: RegionCategoryBreakdown::default(),
+            request_sizes: RequestSizeStats::default(),
+            columns: Vec::new(),
+            row_groups: Vec::new(),
+            overlapping_segments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn fires_skewed_bloom_and_cold_metadata_rules() {
+        let mut skew_map = dummy_map(8, 64 * 1024, 8 * 1024, "SNAPPY");
+        skew_map.row_groups[7].total_compressed_bytes = 512 * 1024;
+        let skew_fa = dummy_analysis(&skew_map, 200 * 1024, 2);
+        let skew_codes: Vec<String> = evaluate_diagnostics(&[skew_map], &[skew_fa])
+            .into_iter()
+            .map(|d| d.code)
+            .collect();
+        assert!(
+            skew_codes.iter().any(|c| c == "SKEWED_ROW_GROUP_SIZES"),
+            "got {skew_codes:?}"
+        );
+
+        let mut bloom_map = dummy_map(10, 64 * 1024, 8 * 1024, "SNAPPY");
+        bloom_map.has_bloom_filters = true;
+        bloom_map.columns[0].has_bloom_filter = true;
+        bloom_map.columns[0].name = "order_id".into();
+        let bloom_fa = dummy_analysis(&bloom_map, 300 * 1024, 9);
+        let bloom_codes: Vec<String> = evaluate_diagnostics(&[bloom_map], &[bloom_fa])
+            .into_iter()
+            .map(|d| d.code)
+            .collect();
+        assert!(
+            bloom_codes.iter().any(|c| c == "BLOOM_FILTER_NOT_UTILIZED"),
+            "got {bloom_codes:?}"
+        );
+
+        let mut meta_map = dummy_map(8, 200 * 1024, 8 * 1024, "SNAPPY");
+        meta_map.file_size = 2 * 1024 * 1024;
+        let mut meta_fa = dummy_analysis(&meta_map, 400 * 1024, 2);
+        meta_fa.category_breakdown.footer_bytes = 220 * 1024;
+        meta_fa.category_breakdown.page_index_bytes = 20 * 1024;
+        meta_fa.category_breakdown.data_page_bytes = 160 * 1024;
+        let meta_codes: Vec<String> = evaluate_diagnostics(&[meta_map], &[meta_fa])
+            .into_iter()
+            .map(|d| d.code)
+            .collect();
+        assert!(
+            meta_codes
+                .iter()
+                .any(|c| c == "COLD_METADATA_AMPLIFICATION"),
+            "got {meta_codes:?}"
+        );
     }
 }

@@ -11,11 +11,10 @@ Welcome! These scoped, self-contained tasks are great ways to make your first co
 
 ## 2. New Diagnostic Lint Rules (`src/analyze/diagnostics.rs`)
 
-> Note: `WIDE_COALESCING_GAP`, `UNCOMPRESSED_LARGE_COLUMN`, `TINY_ROW_GROUPS`, `EXCESSIVE_FOOTER_RATIO`, `EXCESSIVE_METADATA_IO`, and `ICEBERG_DELETE_AMPLIFICATION` are already implemented (14 rules total). Great next rules to add:
+> Note: 17 rules are implemented, including `SKEWED_ROW_GROUP_SIZES`, `BLOOM_FILTER_NOT_UTILIZED`, and `COLD_METADATA_AMPLIFICATION`. Additional ideas:
 
-- **`SKEWED_ROW_GROUP_SIZES` detector:** Warn when `max(row_group.total_compressed_bytes) / median(row_group.total_compressed_bytes) >= 4.0` across files with `>= 8` row groups, which causes straggler HTTP Range waves and uneven worker skew.
-- **`BLOOM_FILTER_NOT_UTILIZED` detector:** Flag traces where a file contains `BloomFilter` regions on a filtered column (`has_bloom_filter = true`) yet `bloom_filter_bytes == 0` while `>= 80%` of row groups were still scanned.
-- **`COLD_METADATA_AMPLIFICATION` detector:** Flag queries where `category_breakdown.metadata_bytes()` exceeds 50% of `total_bytes_downloaded` on files larger than 1 MiB, guiding users to cache footers or compact small files.
+- **`DICTIONARY_FALLBACK_BLOAT` detector:** Warn when a projected column writes dictionary pages that are larger than the corresponding data pages, which often means dictionary encoding fell back poorly.
+- **`SELECT_STAR_WIDE_SCAN` detector:** Flag `SELECT *` traces on files with `>= 32` columns where projected-looking I/O still downloads `>= 90%` of column bytes.
 
 ## 3. Lakehouse & Optimizer Enhancements (`src/analyze/lakehouse.rs`, `src/optimize.rs`)
 
