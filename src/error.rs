@@ -40,7 +40,7 @@ pub enum Error {
     },
 
     /// Missing or invalid Parquet path.
-    #[error("path not found or invalid: {0}")]
+    #[error("path not found or invalid: {}", .0.display())]
     InvalidPath(PathBuf),
 
     /// Invalid CLI flag, SLO expression, or configuration value.
@@ -50,6 +50,25 @@ pub enum Error {
     /// CI quality/regression gate failed.
     #[error("CI gate failed: {0}")]
     GateFailed(String),
+}
+
+impl Error {
+    /// Actionable next step for CLI users, when one is known.
+    pub fn hint(&self) -> Option<&'static str> {
+        match self {
+            Self::InvalidPath(_) => Some(
+                "check the path, or generate a sample file with `parqscope synth data.parquet --layout sorted`",
+            ),
+            Self::Engine { .. } => Some(
+                "run `parqscope doctor` to see install commands, or retry with `--engine probe`",
+            ),
+            Self::Config(_) => Some("run `parqscope --help` or `parqscope doctor` for the next step"),
+            Self::GateFailed(_) => Some(
+                "inspect the failing SLO with `parqscope view trace.json --ui`, then tighten the layout or query",
+            ),
+            _ => None,
+        }
+    }
 }
 
 /// Convenience result alias used across `parqscope`.

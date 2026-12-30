@@ -158,6 +158,7 @@ parqscope run sales.parquet \
 - `--repeat N` executes `N` cold runs per engine (HTTP/object metadata caches disabled) and reports `min / median / p95 / max / IQR / CV%` plus a `STABLE / MODERATE / NOISY` determinism verdict.
 - `--verify-results` hashes normalized output rows (`result_sha256`) and exits with code `2` if engines disagree.
 - `--cmd "..."` traces **any** external reader (Spark, Trino, ClickHouse, custom Rust/C++ binary) via `$PARQSCOPE_URL` or `{{url}}`.
+- `--format csv` / `--format jsonl` writes a compact summary row for spreadsheets and longitudinal CI dashboards.
 
 ### 3. Share team defaults & CI SLOs in `parqscope.toml`
 

@@ -5,6 +5,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Added
+- **Guided first-run and summary export:** `parqscope` with no subcommand now prints a start-here screen plus `doctor` status; CLI errors include a next-step hint; `run`, `view`, and `compare` accept `--format csv` / `--format jsonl` for spreadsheet and CI history.
+
 ## [0.2.2] - 2026-12-30
 
 ### Added

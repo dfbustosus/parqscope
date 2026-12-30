@@ -31,5 +31,6 @@ Run and submit verified multi-engine traces (validated automatically by `scripts
 
 ## 5. Reporting, TUI & Ergonomics (`src/report/`, `src/tui/`)
 
-- **CSV / JSONL summary exporter (`--format csv`):** Add a compact tabular summary exporter in `src/report/` for spreadsheets and longitudinal CI tracking.
+> CSV / JSONL summary export (`--format csv` / `--format jsonl`) is implemented on `run`, `view`, and `compare`.
+
 - **TUI quick-export shortcut:** Add an `s` keybinding in `src/tui/` to export the currently inspected trace(s) directly to a dark or light SVG card on disk.

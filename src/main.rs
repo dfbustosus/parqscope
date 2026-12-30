@@ -16,6 +16,9 @@ async fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {err}");
+            if let Some(hint) = err.hint() {
+                eprintln!("hint: {hint}");
+            }
             match err {
                 parqscope::Error::GateFailed(_) => ExitCode::from(2),
                 _ => ExitCode::FAILURE,

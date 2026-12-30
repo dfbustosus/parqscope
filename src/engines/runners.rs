@@ -58,7 +58,7 @@ pub async fn execute_engine(spec: &RunSpec) -> Result<EngineMetadata> {
         return Err(Error::Engine {
             engine: spec.engine.as_str().into(),
             message: format!(
-                "engine not installed on this machine (hint: {})",
+                "engine not installed on this machine (hint: {}; or use --engine probe)",
                 detected.install_hint
             ),
         });

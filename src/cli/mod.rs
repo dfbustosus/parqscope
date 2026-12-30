@@ -6,7 +6,7 @@ use clap::{Args, CommandFactory, Parser, Subcommand};
 
 use crate::analyze::diff_analyses;
 use crate::config::{ParqscopeConfig, ProfileConfig};
-use crate::doctor::{format_doctor_report, run_doctor};
+use crate::doctor::{format_doctor_report, format_first_run, run_doctor};
 use crate::engines::{detect_engines, EngineKind};
 use crate::error::{Error, Result};
 use crate::gates::{evaluate_gate, SloPolicy};
@@ -17,7 +17,7 @@ use crate::proxy::{build_proxy_trace_report, ReverseProxy};
 use crate::report::{
     render_comparison_terminal, render_diff_terminal, render_html_report, render_inspect_terminal,
     render_junit_xml, render_markdown_report, render_pr_comment, render_sarif_json,
-    render_svg_card, render_trace_terminal, CardTheme,
+    render_summary_csv, render_summary_jsonl, render_svg_card, render_trace_terminal, CardTheme,
 };
 use crate::runner::{run_demo, trace_query, write_init_ci, TraceRunOptions};
 use crate::server::ParquetServer;
@@ -153,6 +153,9 @@ pub struct RunArgs {
     /// Do not automatically open the system browser when `--ui` starts.
     #[arg(long)]
     pub no_open: bool,
+    /// Summary output format (`terminal`, `csv`, or `jsonl`). Full TraceReport JSON remains `--json`.
+    #[arg(long, default_value = "terminal")]
+    pub format: String,
 }
 
 /// Top-level `parqscope` subcommands.
@@ -226,6 +229,9 @@ pub enum Commands {
         /// Do not automatically open the system browser when `--ui` starts.
         #[arg(long)]
         no_open: bool,
+        /// Summary output format (`terminal`, `csv`, or `jsonl`).
+        #[arg(long, default_value = "terminal")]
+        format: String,
     },
 
     /// Generate a deterministic synthetic Parquet file for benchmarking and layout testing.
@@ -297,6 +303,9 @@ pub enum Commands {
         /// Write SARIF 2.1.0 report.
         #[arg(long)]
         sarif: Option<PathBuf>,
+        /// Summary output format (`terminal`, `csv`, or `jsonl`).
+        #[arg(long, default_value = "terminal")]
+        format: String,
     },
 
     /// Serve a local Parquet file/directory over HTTP and record live Range requests until Ctrl+C.
@@ -406,7 +415,7 @@ pub enum Commands {
         ui: bool,
     },
 
-    /// Check installed query engines (DuckDB, Polars, DataFusion, PyArrow, ClickHouse).
+    /// Check installed query engines (DuckDB, Polars, DataFusion, PyArrow, ClickHouse, Spark, Trino).
     Doctor {
         /// Output detected host and engine report as JSON.
         #[arg(long)]
@@ -450,8 +459,7 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
     }
 
     let Some(cmd) = cli.command else {
-        Cli::command().print_help()?;
-        println!();
+        print!("{}", format_first_run(&run_doctor()));
         return Ok(());
     };
 
@@ -581,7 +589,9 @@ async fn dispatch_command(
                 ui,
                 ui_port,
                 no_open,
+                format,
             } = *boxed;
+            let summary_format = parse_summary_format(&format)?;
             let sql = resolve_query_arg(&query)?;
             let effective_engines: Vec<String> = if !engine.is_empty() {
                 engine
@@ -675,11 +685,7 @@ async fn dispatch_command(
                 }
             }
 
-            if multi_engine {
-                print!("{}", render_comparison_terminal(&reports, None));
-            } else if let Some(report) = reports.first() {
-                print!("{}", render_trace_terminal(report));
-            }
+            emit_human_or_summary(&reports, summary_format, multi_engine)?;
 
             // Cross-engine result checksum parity check when --verify-results is active.
             let mut parity_failed = false;
@@ -702,11 +708,16 @@ async fn dispatch_command(
                             eprintln!("  {name}: sha256={h}");
                         }
                     } else {
-                        println!(
+                        let msg = format!(
                             "\nResult parity verified across {} engine(s) (sha256={}).",
                             hashes.len(),
                             &first_hash[..12.min(first_hash.len())]
                         );
+                        if summary_format == SummaryFormat::Terminal {
+                            println!("{msg}");
+                        } else {
+                            eprintln!("{msg}");
+                        }
                     }
                 }
             }
@@ -734,20 +745,29 @@ async fn dispatch_command(
             let verdict = if !policy.is_empty() || base_report.is_some() {
                 let v = evaluate_gate(primary, base_report.as_ref(), &policy);
                 if let Some(d) = &v.diff {
-                    println!();
-                    print!("{}", render_diff_terminal(d, Some(&v)));
+                    let rendered = format!("\n{}", render_diff_terminal(d, Some(&v)));
+                    if summary_format == SummaryFormat::Terminal {
+                        print!("{rendered}");
+                    } else {
+                        eprint!("{rendered}");
+                    }
                 } else if !v.checks.is_empty() {
-                    println!(
-                        "\nCI Gate Verdict: {}",
+                    let mut rendered = format!(
+                        "\nCI Gate Verdict: {}\n",
                         if v.passed { "PASSED" } else { "FAILED" }
                     );
                     for c in &v.checks {
-                        println!(
-                            "  [{}] {}: {}",
+                        rendered.push_str(&format!(
+                            "  [{}] {}: {}\n",
                             if c.passed { "PASS" } else { "FAIL" },
                             c.rule,
                             c.message
-                        );
+                        ));
+                    }
+                    if summary_format == SummaryFormat::Terminal {
+                        print!("{rendered}");
+                    } else {
+                        eprint!("{rendered}");
                     }
                 }
                 Some(v)
@@ -897,7 +917,9 @@ async fn dispatch_command(
             ui,
             ui_port,
             no_open,
+            format,
         } => {
+            let summary_format = parse_summary_format(&format)?;
             if files.is_empty() {
                 return Err(Error::Config(
                     "provide at least one TraceReport JSON file".into(),
@@ -923,15 +945,29 @@ async fn dispatch_command(
                     reports.push(serde_json::from_str(&text)?);
                 }
             }
-            let exported = card.is_some() || html.is_some();
+            if summary_format != SummaryFormat::Terminal {
+                emit_summary(&reports, summary_format)?;
+            }
+            let exported =
+                card.is_some() || html.is_some() || summary_format != SummaryFormat::Terminal;
             if let Some(p) = card {
                 let t = CardTheme::parse(&theme)?;
                 std::fs::write(&p, render_svg_card(&reports, t))?;
-                println!("Wrote SVG card to {}", p.display());
+                let msg = format!("Wrote SVG card to {}", p.display());
+                if summary_format == SummaryFormat::Terminal {
+                    println!("{msg}");
+                } else {
+                    eprintln!("{msg}");
+                }
             }
             if let Some(p) = html {
                 std::fs::write(&p, render_html_report(&reports))?;
-                println!("Wrote HTML report to {}", p.display());
+                let msg = format!("Wrote HTML report to {}", p.display());
+                if summary_format == SummaryFormat::Terminal {
+                    println!("{msg}");
+                } else {
+                    eprintln!("{msg}");
+                }
             }
             let effective_ui = ui || global_ui;
             let effective_port = if ui { ui_port } else { global_ui_port };
@@ -958,7 +994,9 @@ async fn dispatch_command(
             pr_comment,
             junit,
             sarif,
+            format,
         } => {
+            let summary_format = parse_summary_format(&format)?;
             let base = load_trace_json(&baseline)?;
             let cand = load_trace_json(&candidate)?;
             let mut policy = match slo {
@@ -983,7 +1021,12 @@ async fn dispatch_command(
                 &cand.engine,
                 &cand.analysis,
             );
-            print!("{}", render_diff_terminal(&diff, Some(&verdict)));
+            if summary_format == SummaryFormat::Terminal {
+                print!("{}", render_diff_terminal(&diff, Some(&verdict)));
+            } else {
+                eprint!("{}", render_diff_terminal(&diff, Some(&verdict)));
+                emit_summary(&[base.clone(), cand.clone()], summary_format)?;
+            }
 
             let pair = [base, cand];
             if let Some(p) = card {
@@ -1515,6 +1558,59 @@ fn compute_repeat_dispersion(samples: &[f64]) -> RepeatDispersion {
         iqr,
         cv_pct,
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SummaryFormat {
+    Terminal,
+    Csv,
+    Jsonl,
+}
+
+fn parse_summary_format(value: &str) -> Result<SummaryFormat> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "terminal" | "text" => Ok(SummaryFormat::Terminal),
+        "csv" => Ok(SummaryFormat::Csv),
+        "jsonl" | "ndjson" => Ok(SummaryFormat::Jsonl),
+        other => Err(Error::Config(format!(
+            "unknown --format `{other}` (expected: terminal, csv, jsonl)"
+        ))),
+    }
+}
+
+fn emit_summary(reports: &[TraceReport], format: SummaryFormat) -> Result<()> {
+    match format {
+        SummaryFormat::Terminal => Ok(()),
+        SummaryFormat::Csv => {
+            print!("{}", render_summary_csv(reports));
+            Ok(())
+        }
+        SummaryFormat::Jsonl => {
+            print!("{}", render_summary_jsonl(reports));
+            Ok(())
+        }
+    }
+}
+
+fn emit_human_or_summary(
+    reports: &[TraceReport],
+    format: SummaryFormat,
+    multi_engine: bool,
+) -> Result<()> {
+    if format == SummaryFormat::Terminal {
+        if multi_engine {
+            print!("{}", render_comparison_terminal(reports, None));
+        } else if let Some(report) = reports.first() {
+            print!("{}", render_trace_terminal(report));
+        }
+        return Ok(());
+    }
+    if multi_engine {
+        eprint!("{}", render_comparison_terminal(reports, None));
+    } else if let Some(report) = reports.first() {
+        eprint!("{}", render_trace_terminal(report));
+    }
+    emit_summary(reports, format)
 }
 
 #[cfg(test)]

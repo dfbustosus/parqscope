@@ -49,7 +49,7 @@ claude mcp add parqscope -- uvx parqscope --mcp
 
 | Tool Name | Required Args | Optional Args | Purpose |
 | :--- | :--- | :--- | :--- |
-| `parqscope_doctor` | *(none)* | — | Discover locally installed query engines (DuckDB, Polars, DataFusion, PyArrow, ClickHouse) and versions. |
+| `parqscope_doctor` | *(none)* | — | Discover locally installed query engines (DuckDB, Polars, DataFusion, PyArrow, ClickHouse, Spark, Trino) and versions. |
 | `parqscope_inspect` | `path` | `include_raw_regions` | Decode static Parquet byte layout, compression ratios, `ColumnIndex` sort order, Page Index, and Bloom filters. |
 | `parqscope_trace` | `path`, `query` | `engine`, `net_profile`, `slo`, `include_raw_regions` | Trace HTTP Range bytes, overlap %, causal S3 RTT waves, pruning %, 17 diagnostics, and optional SLO verdict. |
 | `parqscope_compare` | `baseline`, `candidate` | `slo` | Diff two saved `TraceReport` JSON files and evaluate declarative SLO / regression thresholds. |

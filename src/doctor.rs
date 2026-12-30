@@ -22,6 +22,22 @@ pub fn run_doctor() -> DoctorReport {
     }
 }
 
+/// Guided first-run screen shown when `parqscope` is invoked with no subcommand.
+pub fn format_first_run(report: &DoctorReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "parqscope {} — see every byte SQL engines download from Parquet over HTTP\n\n",
+        env!("CARGO_PKG_VERSION")
+    ));
+    out.push_str("Start here:\n");
+    out.push_str("  parqscope demo --ui          reproduce the sorted-vs-shuffled experiment\n");
+    out.push_str("  parqscope doctor             list installed query engines and install hints\n");
+    out.push_str("  parqscope run data.parquet --query query.sql --engine auto --ui\n\n");
+    out.push_str(&format_doctor_report(report));
+    out.push_str("\nFull command list: parqscope --help\n");
+    out
+}
+
 /// Renders a human-readable terminal summary of [`DoctorReport`].
 pub fn format_doctor_report(report: &DoctorReport) -> String {
     let mut out = String::new();
@@ -105,5 +121,22 @@ mod tests {
         let text = format_doctor_report(&report);
         assert!(text.contains("Next: parqscope demo --ui"));
         assert!(!text.contains("No external query engine detected"));
+    }
+
+    #[test]
+    fn first_run_screen_points_new_users_to_demo_and_help() {
+        let report = DoctorReport {
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            engines: vec![
+                engine(EngineKind::BuiltinProbe, true),
+                engine(EngineKind::DuckDb, false),
+            ],
+        };
+        let text = format_first_run(&report);
+        assert!(text.contains("Start here:"));
+        assert!(text.contains("parqscope demo --ui"));
+        assert!(text.contains("parqscope --help"));
+        assert!(text.contains("builtin-probe"));
     }
 }
