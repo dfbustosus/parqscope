@@ -41,6 +41,26 @@ jobs:
             --engine duckdb --engine polars --engine datafusion --engine pyarrow \
             --label shuffled --verify-results --fail-on-overlap \
             --json bench_shuffled.json --card bench_shuffled.svg
+      - name: Trace bloom, wide-projection, and LIMIT suites
+        run: |
+          ./target/release/parqscope synth bench_bloom.parquet --layout with-bloom --rows 1048576 --row-group-rows 32768
+          ./target/release/parqscope synth bench_wide.parquet --layout wide --rows 1048576 --row-group-rows 32768
+          ./target/release/parqscope run bench_shuffled.parquet \
+            --query "SELECT COUNT(*), SUM(amount) FROM data WHERE order_id = 6600000" \
+            --engine duckdb --engine polars --engine datafusion --engine pyarrow \
+            --label no-bloom --verify-results --json bench_nobloom.json
+          ./target/release/parqscope run bench_bloom.parquet \
+            --query "SELECT COUNT(*), SUM(amount) FROM data WHERE order_id = 6600000" \
+            --engine duckdb --engine polars --engine datafusion --engine pyarrow \
+            --label with-bloom --verify-results --json bench_bloom.json
+          ./target/release/parqscope run bench_wide.parquet \
+            --query "SELECT order_id, event_date, amount FROM data" \
+            --engine duckdb --engine polars --engine datafusion --engine pyarrow \
+            --label wide --verify-results --json bench_wide.json
+          ./target/release/parqscope run bench_sorted.parquet \
+            --query "SELECT * FROM data LIMIT 100" \
+            --engine duckdb --engine polars --engine datafusion --engine pyarrow \
+            --label limit --json bench_limit.json
       - name: Verify existing leaderboard submissions
         run: python scripts/verify_submission.py benchmarks/submissions/*.json
       - uses: actions/upload-artifact@v4
@@ -51,3 +71,7 @@ jobs:
             bench_shuffled.json
             bench_sorted.svg
             bench_shuffled.svg
+            bench_nobloom.json
+            bench_bloom.json
+            bench_wide.json
+            bench_limit.json

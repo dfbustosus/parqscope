@@ -24,11 +24,12 @@ Welcome! These scoped, self-contained tasks are great ways to make your first co
 
 ## 4. Benchmark Suites (`benchmarks/submissions/`)
 
+> Seeded suites now include `sorted-vs-shuffled-1m`, `point-lookup-bloom`, `wide-projection`, and `limit-early-stop`.
+
 Run and submit verified multi-engine traces (validated automatically by `scripts/verify_submission.py`):
 
-- **`point-lookup-bloom`:** High-cardinality equality filter (`WHERE order_id = ...`) with vs. without Bloom filters (`parqscope synth --layout with-bloom`).
-- **`wide-projection`:** `SELECT order_id, event_date, amount FROM data` on a 64-column wide Parquet file (`parqscope synth --layout wide`) comparing column projection and coalescing gap waste.
-- **`limit-early-stop`:** `SELECT * FROM data LIMIT 100` measuring early HTTP stream aborts (`aborted_request_count`) and delivered-byte savings across DuckDB, Polars, and DataFusion.
+- **`nested-struct`:** Trace a nested/list Parquet schema and compare projection pruning across engines.
+- **`multi-file-partition`:** Trace a Hive-partitioned directory and measure file-level pruning.
 
 ## 5. Reporting, TUI & Ergonomics (`src/report/`, `src/tui/`)
 

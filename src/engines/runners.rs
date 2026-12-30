@@ -472,7 +472,11 @@ try:
                     out_vals.append(str(pc.mean(tbl[cname]).as_py()))
             print(",".join(out_vals))
         else:
-            print(tbl.num_rows)
+            m_lim = re.search(r"\blimit\s+(\d+)", sql, re.I)
+            if m_lim:
+                tbl = tbl.slice(0, int(m_lim.group(1)))
+            for row in tbl.to_pylist():
+                print(",".join("" if v is None else str(v) for v in row.values()))
 finally:
     f.close()
 "#;

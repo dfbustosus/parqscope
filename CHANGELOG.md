@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Added
+- **Leaderboard suites:** Verified 1M-row submissions for `point-lookup-bloom`, `wide-projection`, and `limit-early-stop` across DuckDB, Polars, DataFusion, and PyArrow.
+
+### Fixed
+- **PyArrow result capture:** Non-aggregate queries now emit row values (and honor `LIMIT`) so `--verify-results` can compare PyArrow against SQL engines.
+
 ## [0.2.3] - 2026-12-30
 
 ### Added
