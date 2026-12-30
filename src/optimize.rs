@@ -599,6 +599,7 @@ pub async fn run_optimize(opts: &OptimizeOptions) -> Result<OptimizeReport> {
         net_profile: opts.network_profile.clone(),
         label: Some("baseline (original)".to_string()),
         verify_results: true,
+        clickhouse_read_method: None,
     };
     let baseline = trace_query(&baseline_opts).await?;
 
@@ -713,6 +714,7 @@ pub async fn run_optimize(opts: &OptimizeOptions) -> Result<OptimizeReport> {
             net_profile: opts.network_profile.clone(),
             label: Some(spec.name.clone()),
             verify_results: true,
+            clickhouse_read_method: None,
         };
         let report = trace_query(&trace_opts).await?;
         let cand_bytes = report.analysis.total_bytes_downloaded;

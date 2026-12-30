@@ -17,7 +17,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{oneshot, Semaphore};
 
 use crate::doctor::run_doctor;
-use crate::engines::{detect_engines, EngineKind};
+use crate::engines::{detect_engines, ClickHouseReadMethod, EngineKind};
 use crate::error::Result;
 use crate::report::{render_svg_card, CardTheme};
 use crate::runner::{run_demo, trace_query, TraceRunOptions};
@@ -315,6 +315,7 @@ async fn handle_studio_req(
                 label: payload.label,
                 net_profile: NetworkProfile::local(),
                 verify_results: true,
+                clickhouse_read_method: ClickHouseReadMethod::from_engine_alias(&payload.engine),
             })
             .await
             {

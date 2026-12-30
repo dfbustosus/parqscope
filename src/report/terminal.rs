@@ -305,7 +305,29 @@ pub fn render_comparison_terminal(reports: &[TraceReport], focus_column: Option<
         }
     }
 
+    if let Some(note) = clickhouse_read_method_note(reports) {
+        out.push('\n');
+        out.push_str(&note);
+        out.push('\n');
+    }
+
     out
+}
+
+fn clickhouse_read_method_note(reports: &[TraceReport]) -> Option<String> {
+    let read = reports
+        .iter()
+        .find(|r| r.engine.name == "clickhouse-read")?;
+    let threadpool = reports
+        .iter()
+        .find(|r| r.engine.name == "clickhouse-threadpool")?;
+    Some(format!(
+        "ClickHouse read-method comparison: `read` downloaded {} in {} request(s); `threadpool` downloaded {} in {} request(s).",
+        format_bytes(read.analysis.total_bytes_downloaded),
+        read.analysis.http_request_count,
+        format_bytes(threadpool.analysis.total_bytes_downloaded),
+        threadpool.analysis.http_request_count
+    ))
 }
 
 /// Renders a two-trace [`TraceDiff`] and optional CI [`GateVerdict`].

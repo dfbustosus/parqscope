@@ -11,7 +11,7 @@ use tokio::io::{
 
 use crate::analyze::diff_analyses;
 use crate::doctor::run_doctor;
-use crate::engines::{detect_engines, EngineKind};
+use crate::engines::{detect_engines, ClickHouseReadMethod, EngineKind};
 use crate::error::Result;
 use crate::gates::{evaluate_gate, SloPolicy};
 use crate::mcp::schema::tool_definitions;
@@ -225,6 +225,7 @@ async fn dispatch_tool(name: &str, args: &Value) -> Value {
                 Ok(k) => k,
                 Err(msg) => return tool_error(&msg),
             };
+            let clickhouse_read_method = ClickHouseReadMethod::from_engine_alias(engine_str);
             let net_profile = match NetworkProfile::from_preset(net_str) {
                 Ok(p) => p,
                 Err(e) => return tool_error(&e.to_string()),
@@ -238,6 +239,7 @@ async fn dispatch_tool(name: &str, args: &Value) -> Value {
                 label: None,
                 net_profile,
                 verify_results: true,
+                clickhouse_read_method,
             })
             .await
             {

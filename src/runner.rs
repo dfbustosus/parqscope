@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::engines::{detect_engines, execute_engine, EngineKind, RunSpec};
+use crate::engines::{detect_engines, execute_engine, ClickHouseReadMethod, EngineKind, RunSpec};
 
 static DEMO_COUNTER: AtomicU64 = AtomicU64::new(0);
 use crate::error::Result;
@@ -28,6 +28,8 @@ pub struct TraceRunOptions {
     pub net_profile: NetworkProfile,
     /// Whether to compute canonical SHA-256 checksums of query output rows.
     pub verify_results: bool,
+    /// Optional ClickHouse `remote_filesystem_read_method` preset.
+    pub clickhouse_read_method: Option<ClickHouseReadMethod>,
 }
 
 /// Runs a single traced query against `opts.path` over an ephemeral loopback HTTP Range server.
@@ -45,6 +47,7 @@ pub async fn trace_query(opts: &TraceRunOptions) -> Result<TraceReport> {
         custom_cmd: opts.custom_cmd.clone(),
         verify_results: opts.verify_results,
         file_map: file_maps.first().cloned(),
+        clickhouse_read_method: opts.clickhouse_read_method,
     };
 
     let engine_meta = execute_engine(&spec).await;
@@ -129,6 +132,7 @@ pub async fn run_demo(
                 label: Some(format!("{} ({layout_name})", engine.as_str())),
                 net_profile: net_profile.clone(),
                 verify_results: true,
+                clickhouse_read_method: None,
             })
             .await?;
             reports.push(report);

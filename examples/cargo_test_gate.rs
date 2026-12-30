@@ -45,6 +45,7 @@ async fn main() -> Result<()> {
         label: Some("sorted-gate-check".into()),
         net_profile: NetworkProfile::from_preset("local")?,
         verify_results: true,
+        clickhouse_read_method: None,
     })
     .await?;
 

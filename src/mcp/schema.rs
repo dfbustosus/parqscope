@@ -26,7 +26,7 @@ pub fn tool_definitions() -> Value {
                 "properties": {
                     "path": { "type": "string", "description": "Path to a local .parquet file or directory." },
                     "query": { "type": "string", "description": "SQL query referencing table `data` (or `{{url}}`)." },
-                    "engine": { "type": "string", "default": "auto", "description": "Engine adapter: auto, duckdb, polars, datafusion, pyarrow, clickhouse, spark, trino, or probe." },
+                    "engine": { "type": "string", "default": "auto", "description": "Engine adapter: auto, duckdb, polars, datafusion, pyarrow, clickhouse, clickhouse-read, clickhouse-threadpool, spark, trino, or probe." },
                     "net_profile": { "type": "string", "default": "local", "description": "Network profile: local, s3-same-region, s3-cross-region, or wan." },
                     "slo": { "type": "string", "description": "Optional comma-separated SLO expression evaluated against this trace (e.g. max_bytes_mib=1,max_overlap_pct=0,min_pruning_pct=85)." },
                     "include_raw_regions": { "type": "boolean", "default": false, "description": "Include full per-page byte regions and complete request log (defaults to compact agent-friendly summary)." }

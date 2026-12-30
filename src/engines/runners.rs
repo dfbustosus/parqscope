@@ -7,7 +7,7 @@ use parquet::file::metadata::ParquetMetaDataReader;
 use parquet::file::statistics::Statistics;
 use tokio::process::Command;
 
-use crate::engines::detect::{detect_engines, EngineKind, EngineTransport};
+use crate::engines::detect::{detect_engines, ClickHouseReadMethod, EngineKind, EngineTransport};
 use crate::error::{Error, Result};
 use crate::parquet_map::ParquetFileMap;
 use crate::trace::events::EngineMetadata;
@@ -31,6 +31,8 @@ pub struct RunSpec {
     /// Optional pre-decoded file map (retained for API compatibility; `builtin-probe`
     /// decodes Parquet Thrift metadata strictly from HTTP wire bytes).
     pub file_map: Option<ParquetFileMap>,
+    /// Optional ClickHouse `remote_filesystem_read_method` preset.
+    pub clickhouse_read_method: Option<ClickHouseReadMethod>,
 }
 
 /// Executes the configured query engine against `spec.url` and returns [`EngineMetadata`].
@@ -505,24 +507,54 @@ async fn run_clickhouse_cli(
     spec: &RunSpec,
 ) -> Result<EngineMetadata> {
     let url_expr = format!("url('{}', 'Parquet')", escape_sql_single(&spec.url));
-    let query = rewrite_clickhouse_from_data(&spec.query.replace("{{url}}", &url_expr), &url_expr);
+    let mut query =
+        rewrite_clickhouse_from_data(&spec.query.replace("{{url}}", &url_expr), &url_expr);
+    if let Some(method) = spec.clickhouse_read_method {
+        query = apply_clickhouse_read_method(&query, method);
+    }
+    let engine_name = spec
+        .clickhouse_read_method
+        .map(ClickHouseReadMethod::engine_name)
+        .unwrap_or("clickhouse");
     let started = Instant::now();
     let out = Command::new(bin)
         .args(["local", "--format", "CSV", "--query", &query])
         .output()
         .await
         .map_err(|e| Error::Engine {
-            engine: "clickhouse".into(),
+            engine: engine_name.into(),
             message: e.to_string(),
         })?;
     finalize_subprocess(
-        "clickhouse",
+        engine_name,
         version,
-        Some(format!("{bin} local")),
+        Some(format!("{bin} local --query {query}")),
         started,
         out,
         spec.verify_results,
     )
+}
+
+/// Appends `SETTINGS remote_filesystem_read_method=...` unless the query already sets it.
+fn apply_clickhouse_read_method(sql: &str, method: ClickHouseReadMethod) -> String {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    if trimmed
+        .to_ascii_lowercase()
+        .contains("remote_filesystem_read_method")
+    {
+        return trimmed.to_string();
+    }
+    if contains_sql_identifier(&trimmed.to_ascii_lowercase(), "settings") {
+        format!(
+            "{trimmed}, remote_filesystem_read_method='{}'",
+            method.as_str()
+        )
+    } else {
+        format!(
+            "{trimmed} SETTINGS remote_filesystem_read_method='{}'",
+            method.as_str()
+        )
+    }
 }
 
 async fn run_spark_python(
@@ -1352,6 +1384,27 @@ mod tests {
             rewrite_clickhouse_from_data("SELECT * FROM dataset WHERE x = 1", u),
             "SELECT * FROM dataset WHERE x = 1"
         );
+        assert_eq!(
+            apply_clickhouse_read_method(
+                "SELECT COUNT(*) FROM data WHERE event_date = 20250115;",
+                ClickHouseReadMethod::Read
+            ),
+            "SELECT COUNT(*) FROM data WHERE event_date = 20250115 SETTINGS remote_filesystem_read_method='read'"
+        );
+        assert_eq!(
+            apply_clickhouse_read_method(
+                "SELECT 1 SETTINGS max_threads=1",
+                ClickHouseReadMethod::Threadpool
+            ),
+            "SELECT 1 SETTINGS max_threads=1, remote_filesystem_read_method='threadpool'"
+        );
+        assert_eq!(
+            apply_clickhouse_read_method(
+                "SELECT 1 SETTINGS remote_filesystem_read_method='read'",
+                ClickHouseReadMethod::Threadpool
+            ),
+            "SELECT 1 SETTINGS remote_filesystem_read_method='read'"
+        );
     }
 
     #[test]
@@ -1401,6 +1454,7 @@ mod tests {
             custom_cmd: None,
             verify_results: false,
             file_map: None, // Prove zero reliance on local file_map!
+            clickhouse_read_method: None,
         };
         let meta = execute_engine(&spec).await.unwrap();
         assert_eq!(meta.exit_code, 0);

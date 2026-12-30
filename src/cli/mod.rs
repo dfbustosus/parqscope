@@ -7,7 +7,7 @@ use clap::{Args, CommandFactory, Parser, Subcommand};
 use crate::analyze::diff_analyses;
 use crate::config::{ParqscopeConfig, ProfileConfig};
 use crate::doctor::{format_doctor_report, format_first_run, run_doctor};
-use crate::engines::{detect_engines, EngineKind};
+use crate::engines::{detect_engines, ClickHouseReadMethod, EngineKind};
 use crate::error::{Error, Result};
 use crate::gates::{evaluate_gate, SloPolicy};
 use crate::mcp::run_mcp_stdio;
@@ -74,10 +74,13 @@ pub struct RunArgs {
     /// SQL query string or path to a `.sql` file (`FROM data` or `{{url}}`).
     #[arg(short, long)]
     pub query: String,
-    /// Engine adapter(s) to trace (`auto`, `duckdb`, `polars`, `datafusion`, `pyarrow`, `clickhouse`, `spark`, `trino`, `probe`, `custom`).
+    /// Engine adapter(s) to trace (`auto`, `duckdb`, `polars`, `datafusion`, `pyarrow`, `clickhouse`, `clickhouse-read`, `clickhouse-threadpool`, `spark`, `trino`, `probe`, `custom`).
     /// Pass multiple times (`--engine duckdb --engine polars`) or comma-separated to compare side by side.
     #[arg(short, long, value_delimiter = ',')]
     pub engine: Vec<String>,
+    /// ClickHouse `remote_filesystem_read_method` preset (`read` or `threadpool`).
+    #[arg(long)]
+    pub clickhouse_read_method: Option<String>,
     /// Number of cold iterations to execute per engine (reports median-bytes run + IQR/p95/CV when > 1).
     #[arg(long)]
     pub repeat: Option<usize>,
@@ -564,6 +567,7 @@ async fn dispatch_command(
                 path,
                 query,
                 engine,
+                clickhouse_read_method,
                 repeat,
                 cmd,
                 label,
@@ -604,7 +608,11 @@ async fn dispatch_command(
             } else {
                 Vec::new()
             };
-            let engine_kinds = resolve_engine_args(&effective_engines, cmd.is_some())?;
+            let engine_targets = resolve_engine_targets(
+                &effective_engines,
+                cmd.is_some(),
+                clickhouse_read_method.as_deref(),
+            )?;
             let repeats = repeat
                 .or_else(|| profile_cfg.repeat.map(|r| r as usize))
                 .unwrap_or(1)
@@ -629,12 +637,14 @@ async fn dispatch_command(
                 profile.name = "custom".into();
             }
 
-            let multi_engine = engine_kinds.len() > 1;
-            let mut reports: Vec<TraceReport> = Vec::with_capacity(engine_kinds.len());
+            let multi_engine = engine_targets.len() > 1;
+            let mut reports: Vec<TraceReport> = Vec::with_capacity(engine_targets.len());
 
-            for engine_kind in engine_kinds {
+            for target in engine_targets {
+                let engine_kind = target.kind;
+                let engine_label = target.display_name();
                 let run_label = match (&label, multi_engine) {
-                    (Some(l), true) => Some(format!("{l} ({})", engine_kind.as_str())),
+                    (Some(l), true) => Some(format!("{l} ({engine_label})")),
                     (Some(l), false) => Some(l.clone()),
                     (None, _) => None,
                 };
@@ -648,6 +658,7 @@ async fn dispatch_command(
                         label: run_label.clone(),
                         net_profile: profile.clone(),
                         verify_results: effective_verify,
+                        clickhouse_read_method: target.clickhouse_read_method,
                     })
                     .await?;
                     runs.push(rep);
@@ -1442,12 +1453,36 @@ fn resolve_query_arg(query: &str) -> Result<String> {
     }
 }
 
-fn resolve_engine_args(engines: &[String], has_custom_cmd: bool) -> Result<Vec<EngineKind>> {
+#[derive(Debug, Clone, Copy)]
+struct EngineRunTarget {
+    kind: EngineKind,
+    clickhouse_read_method: Option<ClickHouseReadMethod>,
+}
+
+impl EngineRunTarget {
+    fn display_name(self) -> &'static str {
+        self.clickhouse_read_method
+            .map(ClickHouseReadMethod::engine_name)
+            .unwrap_or(self.kind.as_str())
+    }
+}
+
+fn resolve_engine_targets(
+    engines: &[String],
+    has_custom_cmd: bool,
+    clickhouse_read_method: Option<&str>,
+) -> Result<Vec<EngineRunTarget>> {
+    let flag_method = clickhouse_read_method
+        .map(ClickHouseReadMethod::parse)
+        .transpose()?;
     if has_custom_cmd {
-        return Ok(vec![EngineKind::Custom]);
+        return Ok(vec![EngineRunTarget {
+            kind: EngineKind::Custom,
+            clickhouse_read_method: None,
+        }]);
     }
     if engines.is_empty() {
-        return Ok(vec![resolve_single_engine_arg("auto")?]);
+        return Ok(vec![resolve_single_engine_target("auto", flag_method)?]);
     }
     let mut out = Vec::with_capacity(engines.len());
     for e in engines {
@@ -1455,12 +1490,41 @@ fn resolve_engine_args(engines: &[String], has_custom_cmd: bool) -> Result<Vec<E
         if trimmed.is_empty() {
             continue;
         }
-        out.push(resolve_single_engine_arg(trimmed)?);
+        out.push(resolve_single_engine_target(trimmed, flag_method)?);
     }
     if out.is_empty() {
-        out.push(resolve_single_engine_arg("auto")?);
+        out.push(resolve_single_engine_target("auto", flag_method)?);
     }
     Ok(out)
+}
+
+fn resolve_single_engine_target(
+    engine: &str,
+    flag_method: Option<ClickHouseReadMethod>,
+) -> Result<EngineRunTarget> {
+    let kind = resolve_single_engine_arg(engine)?;
+    let alias_method = ClickHouseReadMethod::from_engine_alias(engine);
+    let method = match (alias_method, flag_method) {
+        (Some(alias), Some(flag)) if alias != flag => {
+            return Err(Error::Config(format!(
+                "engine `{engine}` conflicts with `--clickhouse-read-method {}`",
+                flag.as_str()
+            )));
+        }
+        (Some(alias), _) => Some(alias),
+        (None, Some(flag)) if kind == EngineKind::ClickHouse => Some(flag),
+        (None, Some(flag)) => {
+            return Err(Error::Config(format!(
+                "`--clickhouse-read-method {}` requires `--engine clickhouse`",
+                flag.as_str()
+            )));
+        }
+        (None, None) => None,
+    };
+    Ok(EngineRunTarget {
+        kind,
+        clickhouse_read_method: method,
+    })
 }
 
 fn resolve_single_engine_arg(engine: &str) -> Result<EngineKind> {

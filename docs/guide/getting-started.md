@@ -42,9 +42,22 @@ parqscope doctor
 parqscope doctor --json
 ```
 
-Supported engines: `duckdb`, `polars`, `datafusion`, `pyarrow`, `clickhouse`, `spark`, `trino`, `probe` (built-in), and `custom` (`--cmd`). Missing engines print the exact install command. If none are installed, `parqscope demo --ui` still runs with the built-in probe.
+Supported engines: `duckdb`, `polars`, `datafusion`, `pyarrow`, `clickhouse`, `clickhouse-read`, `clickhouse-threadpool`, `spark`, `trino`, `probe` (built-in), and `custom` (`--cmd`). Missing engines print the exact install command. If none are installed, `parqscope demo --ui` still runs with the built-in probe.
 
 Spark reads loopback Parquet through Hadoop S3A (`s3a://parqscope/...`). The first `--engine spark` run may download `hadoop-aws` jars. Trino talks to `PARQSCOPE_TRINO_SERVER` (default `http://127.0.0.1:8080`) and optional `PARQSCOPE_TRINO_CATALOG` / `PARQSCOPE_TRINO_SCHEMA` / `PARQSCOPE_TRINO_TABLE`.
+
+### ClickHouse HTTP read-method presets
+
+ClickHouse can fetch remote Parquet with `SETTINGS remote_filesystem_read_method='read'` or `'threadpool'`. Trace both presets on the same file:
+
+```bash
+parqscope run sales.parquet \
+  --query "SELECT COUNT(*), SUM(amount) FROM data WHERE event_date = 20250115" \
+  --engine clickhouse-read,clickhouse-threadpool \
+  --verify-results
+```
+
+`--engine clickhouse --clickhouse-read-method read` is equivalent to `--engine clickhouse-read`. Reports stamp the engine name as `clickhouse-read` or `clickhouse-threadpool`, and comparison output includes a read-method note with downloaded bytes and request counts. `--engine clickhouse` keeps ClickHouse's own default and does not inject a `SETTINGS` clause.
 
 ---
 
@@ -84,7 +97,8 @@ parqscope run sales.parquet \
 Key flags:
 
 - `--query`: inline SQL string or path to a `.sql` file.
-- `--engine`: repeatable (`--engine duckdb --engine polars`) or comma-separated.
+- `--engine`: repeatable (`--engine duckdb --engine polars`) or comma-separated. ClickHouse presets: `clickhouse-read` and `clickhouse-threadpool`.
+- `--clickhouse-read-method`: `read` or `threadpool`; requires `--engine clickhouse`.
 - `--repeat N`: runs `N` cold iterations per engine (disabling object & HTTP metadata caches) and selects the median-bytes trace while printing dispersion stats.
 - `--verify-results`: computes canonical `result_sha256` across engines and exits with code `2` if outputs disagree.
 - `--net-profile`: `local` (0 ms), `s3-same-region` (18 ms, 1000 Mbps), `s3-cross-region` (75 ms, 400 Mbps), or `wan` (120 ms, 100 Mbps). Override individually via `--latency-ms` and `--bandwidth-mbps`.

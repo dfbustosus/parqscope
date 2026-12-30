@@ -4,6 +4,56 @@ use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
+/// ClickHouse `remote_filesystem_read_method` preset used for HTTP Parquet reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClickHouseReadMethod {
+    /// Single-threaded `read` method (`pread` / HTTP Range).
+    Read,
+    /// Parallel `threadpool` method (ClickHouse default on many builds).
+    Threadpool,
+}
+
+impl ClickHouseReadMethod {
+    /// Parses a ClickHouse read-method name from CLI or engine-alias input.
+    pub fn parse(s: &str) -> crate::Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "read" | "pread" => Ok(Self::Read),
+            "threadpool" | "thread-pool" | "thread_pool" => Ok(Self::Threadpool),
+            other => Err(crate::Error::Config(format!(
+                "unknown ClickHouse read method `{other}` (expected: read, threadpool)"
+            ))),
+        }
+    }
+
+    /// Canonical ClickHouse setting value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Threadpool => "threadpool",
+        }
+    }
+
+    /// Engine identifier stamped onto traces for this preset.
+    pub const fn engine_name(self) -> &'static str {
+        match self {
+            Self::Read => "clickhouse-read",
+            Self::Threadpool => "clickhouse-threadpool",
+        }
+    }
+
+    /// Extracts a preset from engine aliases such as `clickhouse-read`.
+    pub fn from_engine_alias(engine: &str) -> Option<Self> {
+        match engine.trim().to_ascii_lowercase().as_str() {
+            "clickhouse-read" | "clickhouse_read" => Some(Self::Read),
+            "clickhouse-threadpool" | "clickhouse_threadpool" | "clickhouse-thread-pool" => {
+                Some(Self::Threadpool)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Supported query engine adapter kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -36,13 +86,16 @@ impl EngineKind {
             "polars" => Ok(Self::Polars),
             "datafusion" => Ok(Self::DataFusion),
             "pyarrow" | "arrow" => Ok(Self::PyArrow),
-            "clickhouse" | "clickhouse-local" => Ok(Self::ClickHouse),
+            "clickhouse" | "clickhouse-local" | "clickhouse-read" | "clickhouse_read"
+            | "clickhouse-threadpool" | "clickhouse_threadpool" | "clickhouse-thread-pool" => {
+                Ok(Self::ClickHouse)
+            }
             "spark" | "pyspark" | "spark-sql" | "sparksql" => Ok(Self::Spark),
             "trino" | "trino-cli" | "presto" => Ok(Self::Trino),
             "probe" | "builtin" | "builtin-probe" => Ok(Self::BuiltinProbe),
             "custom" => Ok(Self::Custom),
             other => Err(crate::Error::Config(format!(
-                "unknown engine `{other}` (expected: duckdb, polars, datafusion, pyarrow, clickhouse, spark, trino, probe, custom)"
+                "unknown engine `{other}` (expected: duckdb, polars, datafusion, pyarrow, clickhouse, clickhouse-read, clickhouse-threadpool, spark, trino, probe, custom)"
             ))),
         }
     }
@@ -355,5 +408,21 @@ mod tests {
         assert_eq!(EngineKind::parse("presto").unwrap(), EngineKind::Trino);
         assert_eq!(EngineKind::Spark.as_str(), "spark");
         assert_eq!(EngineKind::Trino.as_str(), "trino");
+        assert_eq!(
+            EngineKind::parse("clickhouse-read").unwrap(),
+            EngineKind::ClickHouse
+        );
+        assert_eq!(
+            EngineKind::parse("clickhouse-threadpool").unwrap(),
+            EngineKind::ClickHouse
+        );
+        assert_eq!(
+            super::ClickHouseReadMethod::from_engine_alias("clickhouse-read"),
+            Some(super::ClickHouseReadMethod::Read)
+        );
+        assert_eq!(
+            super::ClickHouseReadMethod::parse("threadpool").unwrap(),
+            super::ClickHouseReadMethod::Threadpool
+        );
     }
 }
