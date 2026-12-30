@@ -19,10 +19,11 @@ This roadmap tracks the evolution of `parqscope` chronologically across released
 - **Lakehouse & Multi-File Attribution (14 Diagnostics):** Multi-file dataset switching in TUI (`[`/`]`), Web Studio, and SVG cards; Apache Iceberg (`metadata.json`, manifest lists, manifests, Merge-on-Read delete files) and Delta Lake (`_delta_log`, checkpoints) HTTP I/O attribution; plus 14 diagnostic rules (including `WIDE_COALESCING_GAP`, `UNCOMPRESSED_LARGE_COLUMN`, `TINY_ROW_GROUPS`, `EXCESSIVE_FOOTER_RATIO`, `EXCESSIVE_METADATA_IO`, and `ICEBERG_DELETE_AMPLIFICATION`).
 - **Config Profiles, Expanded Gates & Full SDK Parity:** `parqscope.toml` profiles, `max_serial_waves` and `max_coalescing_gap_pct` SLO keys, `--repeat` dispersion statistics, `.pre-commit-hooks.yaml`, `pytest` & `cargo test` gate helpers, and parallelized macOS release builds.
 
-## Unreleased — 17-rule linter, Spark/Trino adapters
+## v0.2.2 — Spark/Trino adapters, 17-rule linter & community onboarding (Delivered)
 
 - **17 Diagnostic Rules:** Added `SKEWED_ROW_GROUP_SIZES`, `BLOOM_FILTER_NOT_UTILIZED`, and `COLD_METADATA_AMPLIFICATION`.
 - **Spark and Trino adapters:** First-class `--engine spark` / `--engine trino` support.
+- **Community onboarding:** Contributor Covenant, GitHub Discussions, landing-page demos, social preview image, and `parqscope doctor` first-run hints.
 
 ## v0.3 — Deeper Lakehouse, Distributed Engines & Historical Trends (Planned)
 

@@ -3,7 +3,7 @@
 # Example .pre-commit-config.yaml:
 #   repos:
 #     - repo: https://github.com/dfbustosus/parqscope
-#       rev: v0.2.1
+#       rev: v0.2.2
 #       hooks:
 #         - id: parqscope-gate
 #           args:

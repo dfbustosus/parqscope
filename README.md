@@ -285,7 +285,7 @@ parqscope init-ci --file data/sales.parquet \
 Or drop the GitHub Action into `.github/workflows/parqscope-gate.yml`:
 
 ```yaml
-- uses: dfbustosus/parqscope@v0.2.1
+- uses: dfbustosus/parqscope@v0.2.2
   with:
     file: data/sales.parquet
     query: "SELECT COUNT(*), SUM(amount) FROM data WHERE event_date = 20250115"
