@@ -247,7 +247,7 @@ pub enum Commands {
         /// Rows per Parquet row group.
         #[arg(long, default_value_t = 32_768)]
         row_group_rows: usize,
-        /// Compression codec (`snappy`, `lz4`, `gzip`, `brotli`, `uncompressed`).
+        /// Compression codec (`snappy`, `lz4`, `gzip`, `brotli`, `zstd`, `uncompressed`).
         #[arg(long, default_value = "snappy")]
         compression: String,
         /// Deterministic PRNG seed.
@@ -380,7 +380,7 @@ pub enum Commands {
         /// Explicit comma-separated sort key column(s); auto-inferred from SQL `WHERE` if omitted.
         #[arg(long, value_delimiter = ',')]
         sort_by: Vec<String>,
-        /// Compression codecs to test (`snappy`, `lz4`, `gzip`, `brotli`, `uncompressed`).
+        /// Compression codecs to test (`snappy`, `lz4`, `gzip`, `brotli`, `zstd`, `uncompressed`).
         #[arg(long, value_delimiter = ',')]
         codecs: Vec<String>,
         /// Target maximum rows per row group (auto-tuned from dataset size when omitted).

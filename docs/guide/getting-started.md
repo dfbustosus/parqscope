@@ -60,7 +60,7 @@ parqscope demo
 parqscope demo --rows 1048576 --row-group-rows 32768 --card comparison.svg --ui
 ```
 
-Pass `--engines duckdb,polars,datafusion,pyarrow,spark,trino` to compare specific engines side by side, or `--tui` for the keyboard-driven Ratatui terminal inspector. Running `parqscope` with no arguments prints a start-here screen.
+Pass `--engines duckdb,polars,datafusion,pyarrow,spark,trino` to compare specific engines side by side, or `--tui` for the keyboard-driven Ratatui terminal inspector. In the TUI, press `s` / `S` to export a dark or light SVG card. Running `parqscope` with no arguments prints a start-here screen.
 
 ---
 

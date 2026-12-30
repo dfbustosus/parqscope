@@ -7,6 +7,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ### Added
 - **Guided first-run and summary export:** `parqscope` with no subcommand now prints a start-here screen plus `doctor` status; CLI errors include a next-step hint; `run`, `view`, and `compare` accept `--format csv` / `--format jsonl` for spreadsheet and CI history.
+- **TUI SVG export:** Press `s` / `S` in the Ratatui inspector to write a dark or light SVG card for the current trace (or Diff pair).
+- **ZSTD codec:** `parqscope synth --compression zstd` and `parqscope optimize --codecs zstd` now support ZSTD alongside Snappy, LZ4, Gzip, and Brotli.
+- **Iceberg Puffin and v3 deletion vectors:** Lakehouse attribution classifies `*.puffin` statistics files and deletion-vector sidecars separately from data and positional/equality delete files.
 
 ### Fixed
 - **Windows CLI stack:** Run the binary on an 8 MiB stack so debug `clap` parsing no longer overflows the default 1 MiB Windows main thread.

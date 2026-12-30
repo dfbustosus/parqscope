@@ -51,7 +51,7 @@ To test a custom ordering (for example, multi-tenant `(tenant_id, event_date)`),
 | Axis | CLI Flag | Supported Values / Behavior |
 | :--- | :--- | :--- |
 | **Sort Key** | `--sort-by` | Explicit comma-separated columns, or auto-inferred from SQL `WHERE`. |
-| **Compression Codecs** | `--codecs` | `snappy`, `lz4`, `gzip`, `brotli`, `uncompressed` (default: `snappy,gzip`). |
+| **Compression Codecs** | `--codecs` | `snappy`, `lz4`, `gzip`, `brotli`, `zstd`, `uncompressed` (default: `snappy,gzip`). |
 | **Row-Group Sizing** | `--row-group-rows` | Explicit target rows per row group, or auto-tuned (~32 pruneable row groups clamped to `[1000, 131072]`). When auto-tuning datasets with `>= 16,384` rows and sort keys, also explores a finer-grained candidate (`target_rg / 2`, clamped to `>= 4096` / `>= 512`) to test pruning precision vs. Thrift footer overhead. |
 | **Bloom Filters** | `--bloom` | Adds a candidate with split-block Bloom filters enabled on all sort-key columns (high value for high-cardinality point lookups like `order_id` or `user_uuid`). |
 | **Custom Readers** | `--cmd` | Benchmarks any external reader via `{{url}}` / `$PARQSCOPE_URL`. |

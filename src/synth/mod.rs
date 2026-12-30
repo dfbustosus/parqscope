@@ -67,7 +67,7 @@ pub struct SynthConfig {
     pub row_group_rows: usize,
     /// Physical layout / organization preset.
     pub layout: SynthLayout,
-    /// Compression codec name (`snappy`, `lz4`, `gzip`, `brotli`, `uncompressed`).
+    /// Compression codec name (`snappy`, `lz4`, `gzip`, `brotli`, `zstd`, `uncompressed`).
     pub compression: String,
     /// Deterministic PRNG seed.
     pub seed: u64,
@@ -250,9 +250,10 @@ fn parse_compression(name: &str) -> Result<Compression> {
         "lz4" | "lz4_raw" => Ok(Compression::LZ4_RAW),
         "gzip" => Ok(Compression::GZIP(Default::default())),
         "brotli" => Ok(Compression::BROTLI(Default::default())),
+        "zstd" | "zst" => Ok(Compression::ZSTD(Default::default())),
         "uncompressed" | "none" => Ok(Compression::UNCOMPRESSED),
         other => Err(Error::Config(format!(
-            "unsupported compression `{other}` (expected: snappy, lz4, gzip, brotli, uncompressed)"
+            "unsupported compression `{other}` (expected: snappy, lz4, gzip, brotli, zstd, uncompressed)"
         ))),
     }
 }

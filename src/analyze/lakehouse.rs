@@ -52,6 +52,10 @@ pub enum LakehouseRequestCategory {
     IcebergManifest,
     /// Iceberg Merge-on-Read positional or equality delete Parquet file.
     IcebergDeleteFile,
+    /// Iceberg Puffin statistics sidecar (`*.puffin`).
+    IcebergPuffin,
+    /// Iceberg v3 deletion vector blob or sidecar (`*.puffin` DV / `*deletion-vector*`).
+    IcebergDeletionVector,
     /// Delta Lake transaction log JSON (`_delta_log/*.json`, `_last_checkpoint`).
     DeltaLogJson,
     /// Delta Lake checkpoint Parquet/JSON (`_delta_log/*.checkpoint*.parquet`).
@@ -72,6 +76,8 @@ impl LakehouseRequestCategory {
             Self::IcebergManifestList => "Iceberg manifest list",
             Self::IcebergManifest => "Iceberg manifest",
             Self::IcebergDeleteFile => "Iceberg delete file",
+            Self::IcebergPuffin => "Iceberg Puffin stats",
+            Self::IcebergDeletionVector => "Iceberg deletion vector",
             Self::DeltaLogJson => "Delta _delta_log JSON",
             Self::DeltaCheckpoint => "Delta checkpoint",
             Self::ParquetData => "Parquet data",
@@ -87,6 +93,7 @@ impl LakehouseRequestCategory {
             Self::IcebergMetadataJson
                 | Self::IcebergManifestList
                 | Self::IcebergManifest
+                | Self::IcebergPuffin
                 | Self::DeltaLogJson
                 | Self::DeltaCheckpoint
                 | Self::ListObjects
@@ -170,6 +177,26 @@ pub fn classify_request_path(path: &str) -> LakehouseRequestCategory {
         {
             return LakehouseRequestCategory::DeltaLogJson;
         }
+    }
+
+    // Iceberg v3 deletion vectors may live in dedicated sidecars or Puffin DV blobs.
+    if clean.ends_with(".puffin") {
+        let fname = clean.rsplit('/').next().unwrap_or(clean);
+        if fname.contains("deletion-vector")
+            || fname.contains("deletion_vector")
+            || fname.contains("-dv-")
+            || fname.contains("_dv.")
+            || fname.contains("-dv.")
+        {
+            return LakehouseRequestCategory::IcebergDeletionVector;
+        }
+        return LakehouseRequestCategory::IcebergPuffin;
+    }
+    if clean.contains("deletion-vector")
+        || clean.contains("deletion_vector")
+        || clean.ends_with(".dv")
+    {
+        return LakehouseRequestCategory::IcebergDeletionVector;
     }
 
     // Apache Iceberg metadata JSON & version hint.
@@ -285,7 +312,9 @@ pub fn analyze_lakehouse(
     let has_iceberg = grouped.contains_key(&LakehouseRequestCategory::IcebergMetadataJson)
         || grouped.contains_key(&LakehouseRequestCategory::IcebergManifestList)
         || grouped.contains_key(&LakehouseRequestCategory::IcebergManifest)
-        || grouped.contains_key(&LakehouseRequestCategory::IcebergDeleteFile);
+        || grouped.contains_key(&LakehouseRequestCategory::IcebergDeleteFile)
+        || grouped.contains_key(&LakehouseRequestCategory::IcebergPuffin)
+        || grouped.contains_key(&LakehouseRequestCategory::IcebergDeletionVector);
     let has_delta = grouped.contains_key(&LakehouseRequestCategory::DeltaLogJson)
         || grouped.contains_key(&LakehouseRequestCategory::DeltaCheckpoint);
     let has_listing = grouped.contains_key(&LakehouseRequestCategory::ListObjects);
@@ -343,7 +372,11 @@ pub fn analyze_lakehouse(
             metadata_bytes_downloaded = metadata_bytes_downloaded.saturating_add(bytes);
             metadata_events.extend(evs.iter().cloned());
         }
-        if *cat == LakehouseRequestCategory::IcebergDeleteFile {
+        if matches!(
+            cat,
+            LakehouseRequestCategory::IcebergDeleteFile
+                | LakehouseRequestCategory::IcebergDeletionVector
+        ) {
             delete_file_request_count += evs.len();
             delete_file_bytes_downloaded = delete_file_bytes_downloaded.saturating_add(bytes);
         }
@@ -433,6 +466,18 @@ mod tests {
         assert_eq!(
             classify_request_path("warehouse/db/orders/data/00001-pos-deletes.parquet"),
             LakehouseRequestCategory::IcebergDeleteFile
+        );
+        assert_eq!(
+            classify_request_path("warehouse/db/orders/metadata/stats.puffin"),
+            LakehouseRequestCategory::IcebergPuffin
+        );
+        assert_eq!(
+            classify_request_path("warehouse/db/orders/data/00001-deletion-vector-1.puffin"),
+            LakehouseRequestCategory::IcebergDeletionVector
+        );
+        assert_eq!(
+            classify_request_path("warehouse/db/orders/data/dv-0001.dv"),
+            LakehouseRequestCategory::IcebergDeletionVector
         );
         assert_eq!(
             classify_request_path("tables/events/_delta_log/00000000000000000005.json"),

@@ -165,6 +165,8 @@ export interface LakehouseCategoryStats {
     | 'iceberg_manifest_list'
     | 'iceberg_manifest'
     | 'iceberg_delete_file'
+    | 'iceberg_puffin'
+    | 'iceberg_deletion_vector'
     | 'delta_log_json'
     | 'delta_checkpoint'
     | 'parquet_data'

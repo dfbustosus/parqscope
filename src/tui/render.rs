@@ -1191,9 +1191,19 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         format!(": RTT ({}ms)", state.sim_rtt_ms),
         muted,
     ));
+    spans.push(sep.clone());
+    spans.push(Span::styled("s/S", key_style));
+    spans.push(Span::styled(": SVG", muted));
     spans.push(sep);
     spans.push(Span::styled("q", key_style));
     spans.push(Span::styled(": quit", muted));
+    if let Some(status) = &state.status_message {
+        spans.push(Span::styled("  ", muted));
+        spans.push(Span::styled(
+            status.clone(),
+            Style::default().fg(palette::GOOD),
+        ));
+    }
 
     let p = Paragraph::new(Line::from(spans))
         .style(Style::default().bg(palette::BG).fg(palette::MUTED))

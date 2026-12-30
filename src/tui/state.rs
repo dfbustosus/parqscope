@@ -2,6 +2,7 @@
 
 use crate::analyze::{diff_analyses, FileTraceAnalysis, TraceDiff};
 use crate::parquet_map::ParquetFileMap;
+use crate::report::CardTheme;
 use crate::trace::TraceReport;
 
 const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -130,6 +131,10 @@ pub struct TuiState {
     pub diff: Option<TraceDiff>,
     /// Signals exit from the event loop.
     pub should_quit: bool,
+    /// Pending SVG export requested by `s` (dark) or `S` (light).
+    pub pending_svg_export: Option<CardTheme>,
+    /// Transient status line shown in the footer after an export.
+    pub status_message: Option<String>,
 }
 
 impl TuiState {
@@ -154,6 +159,8 @@ impl TuiState {
             candidate_idx,
             diff,
             should_quit: false,
+            pending_svg_export: None,
+            status_message: None,
         }
     }
 

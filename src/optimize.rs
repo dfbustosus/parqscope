@@ -29,7 +29,7 @@ use arrow_select::concat::concat_batches;
 use arrow_select::take::take;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ArrowWriter;
-use parquet::basic::{BrotliLevel, Compression, GzipLevel};
+use parquet::basic::{BrotliLevel, Compression, GzipLevel, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
 use serde::{Deserialize, Serialize};
@@ -58,19 +58,22 @@ pub enum CodecChoice {
     Brotli,
     /// Uncompressed (baseline control).
     Uncompressed,
+    /// ZSTD level 3 (strong ratio, widely used in lakehouse writers).
+    Zstd,
 }
 
 impl CodecChoice {
-    /// Parses a codec name (`snappy`, `lz4`, `gzip`, `brotli`, `uncompressed`).
+    /// Parses a codec name (`snappy`, `lz4`, `gzip`, `brotli`, `zstd`, `uncompressed`).
     pub fn parse(raw: &str) -> Result<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "snappy" => Ok(Self::Snappy),
             "lz4" | "lz4_raw" => Ok(Self::Lz4),
             "gzip" | "gz" => Ok(Self::Gzip),
             "brotli" | "br" => Ok(Self::Brotli),
+            "zstd" | "zst" => Ok(Self::Zstd),
             "none" | "uncompressed" => Ok(Self::Uncompressed),
             other => Err(Error::Config(format!(
-                "unsupported compression codec `{other}` (expected snappy, lz4, gzip, brotli, or uncompressed)"
+                "unsupported compression codec `{other}` (expected snappy, lz4, gzip, brotli, zstd, or uncompressed)"
             ))),
         }
     }
@@ -83,6 +86,7 @@ impl CodecChoice {
             Self::Gzip => "gzip",
             Self::Brotli => "brotli",
             Self::Uncompressed => "uncompressed",
+            Self::Zstd => "zstd",
         }
     }
 
@@ -93,6 +97,7 @@ impl CodecChoice {
             Self::Gzip => Compression::GZIP(GzipLevel::default()),
             Self::Brotli => Compression::BROTLI(BrotliLevel::try_new(4).unwrap_or_default()),
             Self::Uncompressed => Compression::UNCOMPRESSED,
+            Self::Zstd => Compression::ZSTD(ZstdLevel::try_new(3).unwrap_or_default()),
         }
     }
 }

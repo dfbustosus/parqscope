@@ -16,6 +16,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
 use crate::error::{Error, Result};
+use crate::report::{render_svg_card, CardTheme};
 use crate::trace::TraceReport;
 use crate::tui::state::{TuiState, TuiTab};
 
@@ -54,7 +55,33 @@ pub fn handle_key(state: &mut TuiState, code: KeyCode) {
         KeyCode::Char('-') => {
             state.sim_rtt_ms = state.sim_rtt_ms.saturating_sub(10);
         }
+        KeyCode::Char('s') => state.pending_svg_export = Some(CardTheme::Dark),
+        KeyCode::Char('S') => state.pending_svg_export = Some(CardTheme::Light),
         _ => {}
+    }
+}
+
+fn export_svg_card(state: &mut TuiState, theme: CardTheme) {
+    let reports = if state.reports.len() >= 2 && state.tab == TuiTab::Diff {
+        vec![
+            state.reports[state.baseline_idx].clone(),
+            state.reports[state.candidate_idx].clone(),
+        ]
+    } else {
+        vec![state.current().clone()]
+    };
+    let stem = reports
+        .first()
+        .map(|r| r.trace_id.as_str())
+        .unwrap_or("trace");
+    let theme_name = match theme {
+        CardTheme::Dark => "dark",
+        CardTheme::Light => "light",
+    };
+    let path = format!("parqscope-{stem}-{theme_name}.svg");
+    match std::fs::write(&path, render_svg_card(&reports, theme)) {
+        Ok(()) => state.status_message = Some(format!("Wrote {path}")),
+        Err(err) => state.status_message = Some(format!("SVG export failed: {err}")),
     }
 }
 
@@ -80,6 +107,9 @@ pub fn run_tui(reports: Vec<TraceReport>) -> Result<()> {
                     continue;
                 }
                 handle_key(&mut state, key.code);
+                if let Some(theme) = state.pending_svg_export.take() {
+                    export_svg_card(&mut state, theme);
+                }
             }
         }
     }
@@ -350,6 +380,13 @@ mod tests {
             }
 
             // Exercise Diff tab ranking strip, b/c trace switching, and j/k scrolling
+            handle_key(&mut state, KeyCode::Char('s'));
+            assert_eq!(state.pending_svg_export, Some(CardTheme::Dark));
+            state.pending_svg_export = None;
+            handle_key(&mut state, KeyCode::Char('S'));
+            assert_eq!(state.pending_svg_export, Some(CardTheme::Light));
+            state.pending_svg_export = None;
+
             handle_key(&mut state, KeyCode::Char('5'));
             assert_eq!(state.tab, TuiTab::Diff);
             assert_eq!(state.baseline_idx, 0);

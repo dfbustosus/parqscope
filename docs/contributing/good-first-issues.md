@@ -18,8 +18,9 @@ Welcome! These scoped, self-contained tasks are great ways to make your first co
 
 ## 3. Lakehouse & Optimizer Enhancements (`src/analyze/lakehouse.rs`, `src/optimize.rs`)
 
-- **Apache Iceberg Puffin & Deletion Vector attribution:** Classify `*.puffin` statistics blobs and Iceberg v3 deletion vector files in `classify_request_path()` so table-level I/O reports distinguish stats fetches from data and delete reads.
-- **ZSTD compression codec option in `parqscope optimize`:** Add optional ZSTD support (gated cleanly or pure-Rust) to `CodecChoice` alongside `snappy`, `lz4`, `gzip`, `brotli`, and `uncompressed`.
+> Iceberg Puffin / v3 deletion-vector attribution and ZSTD codec support are implemented.
+
+- **Delta UniForm / Liquid Clustering diagnostics:** Detect mixed Iceberg+Delta UniForm layouts and flag clustering-key mismatch against the traced SQL `WHERE` columns.
 
 ## 4. Benchmark Suites (`benchmarks/submissions/`)
 
@@ -31,6 +32,6 @@ Run and submit verified multi-engine traces (validated automatically by `scripts
 
 ## 5. Reporting, TUI & Ergonomics (`src/report/`, `src/tui/`)
 
-> CSV / JSONL summary export (`--format csv` / `--format jsonl`) is implemented on `run`, `view`, and `compare`.
+> CSV / JSONL summary export (`--format csv` / `--format jsonl`) is implemented on `run`, `view`, and `compare`. TUI `s` / `S` now exports the current SVG card.
 
-- **TUI quick-export shortcut:** Add an `s` keybinding in `src/tui/` to export the currently inspected trace(s) directly to a dark or light SVG card on disk.
+- **TUI HTML export shortcut:** Add an `H` keybinding in `src/tui/` to write a standalone HTML report for the currently inspected trace(s).

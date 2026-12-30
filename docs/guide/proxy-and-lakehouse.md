@@ -67,7 +67,7 @@ Both `parqscope run <dir>` (serving files plus S3 `ListObjectsV2` XML at `/?list
 
 ## 4. Apache Iceberg & Delta Lake HTTP I/O Attribution
 
-Lakehouse queries often spend more HTTP round-trip waves traversing table metadata and Merge-on-Read delete files than reading base Parquet data. `parqscope` automatically classifies every intercepted HTTP request path into 9 deterministic categories:
+Lakehouse queries often spend more HTTP round-trip waves traversing table metadata and Merge-on-Read delete files than reading base Parquet data. `parqscope` automatically classifies every intercepted HTTP request path into 11 deterministic categories:
 
 | Table Format | Request Category | Matched Path / Query Pattern |
 | :--- | :--- | :--- |
@@ -75,6 +75,8 @@ Lakehouse queries often spend more HTTP round-trip waves traversing table metada
 | **Apache Iceberg** | `iceberg_manifest_list` | `snap-*.avro`, `*manifest-list*.avro` |
 | **Apache Iceberg** | `iceberg_manifest` | `*.avro` (non-manifest-list Avro manifests) |
 | **Apache Iceberg** | `iceberg_delete_file` | `*-deletes*.parquet`, `*pos-delete*`, `*eq-delete*`, `*_delete*`, `/deletes/`, `/delete/` |
+| **Apache Iceberg** | `iceberg_puffin` | `*.puffin` statistics sidecars |
+| **Apache Iceberg** | `iceberg_deletion_vector` | `*deletion-vector*`, `*-dv-*.puffin`, `*.dv` |
 | **Delta Lake** | `delta_log_json` | `_delta_log/*.json`, `_delta_log/_last_checkpoint`, `_delta_log/*.crc` |
 | **Delta Lake** | `delta_checkpoint` | `_delta_log/*.checkpoint*.parquet` |
 | **Parquet / S3** | `parquet_data` | `*.parquet`, `*.parq` (excluding checkpoints and delete files) |
@@ -104,5 +106,5 @@ Lakehouse queries often spend more HTTP round-trip waves traversing table metada
 ### Rule #14: `ICEBERG_DELETE_AMPLIFICATION`
 
 - **Trigger:** `delete_file_request_count > 0` and `delete_file_bytes_downloaded >= 20%` of total query bytes (`Warning`).
-- **What it catches:** Iceberg Merge-on-Read (MoR) positional or equality delete files piling up after streaming `UPDATE`/`DELETE`/`MERGE` workloads, forcing readers to download large delete Parquet files alongside every base data file.
+- **What it catches:** Iceberg Merge-on-Read positional/equality delete files and v3 deletion vectors piling up after streaming `UPDATE`/`DELETE`/`MERGE` workloads, forcing readers to download large delete artifacts alongside every base data file.
 - **Remediation:** Schedule Iceberg data compaction (`CALL system.rewrite_data_files('db.table')`) to materialize deletes into clean base Parquet files.
