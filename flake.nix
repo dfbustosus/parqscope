@@ -13,7 +13,7 @@
       in {
         packages.default = pkgs.rustPlatform.buildRustPackage {
           pname = "parqscope";
-          version = "0.2.2";
+          version = "0.2.3";
           src = self;
           cargoLock.lockFile = ./Cargo.lock;
           meta = with pkgs.lib; {

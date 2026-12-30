@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Union
 
-__version__ = "0.2.2"
+__version__ = "0.2.3"
 _REPO = "dfbustosus/parqscope"
 
 
