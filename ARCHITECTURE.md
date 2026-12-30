@@ -22,7 +22,7 @@ flowchart LR
     end
 
     subgraph Engines["Query Engines"]
-        E["DuckDB · Polars · DataFusion<br/>PyArrow · ClickHouse · --cmd · BuiltinProbe"]
+        E["DuckDB · Polars · DataFusion<br/>PyArrow · ClickHouse · Spark · Trino · --cmd · BuiltinProbe"]
     end
 
     subgraph Decode["Structural Decoder (src/parquet_map/)"]

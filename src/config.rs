@@ -25,7 +25,7 @@ pub struct ParqscopeConfig {
 /// Configurable trace, SLO gate, and optimizer settings for `[defaults]` or `[profiles.<name>]`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProfileConfig {
-    /// Default query engine (`"auto"`, `"duckdb"`, `"polars"`, `"datafusion"`, `"pyarrow"`, `"clickhouse"`, `"probe"`).
+    /// Default query engine (`"auto"`, `"duckdb"`, `"polars"`, `"datafusion"`, `"pyarrow"`, `"clickhouse"`, `"spark"`, `"trino"`, `"probe"`).
     pub engine: Option<String>,
     /// Simulated network profile preset (`"local"`, `"s3-same-region"`, `"s3-cross-region"`, `"wan"`).
     pub net_profile: Option<String>,

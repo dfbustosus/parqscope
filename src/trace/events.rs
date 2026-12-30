@@ -101,7 +101,7 @@ impl RunEnvironment {
 /// Metadata describing the query engine execution that produced a trace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineMetadata {
-    /// Short engine identifier (e.g. `duckdb`, `polars`, `datafusion`, `pyarrow`, `custom`).
+    /// Short engine identifier (e.g. `duckdb`, `polars`, `datafusion`, `pyarrow`, `spark`, `trino`, `custom`).
     pub name: String,
     /// Detected engine version string, if available.
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -1,6 +1,6 @@
 # Getting Started with `parqscope`
 
-`parqscope` lets you observe every HTTP `HEAD` and RFC 9110 `Range` byte that **DuckDB, Polars, Apache DataFusion, PyArrow, ClickHouse, or any custom reader** downloads from Parquet files — locally or against live S3/R2/GCS buckets — and enforce egress SLOs in CI.
+`parqscope` lets you observe every HTTP `HEAD` and RFC 9110 `Range` byte that **DuckDB, Polars, Apache DataFusion, PyArrow, ClickHouse, Spark, Trino, or any custom reader** downloads from Parquet files — locally or against live S3/R2/GCS buckets — and enforce egress SLOs in CI.
 
 ---
 
@@ -42,7 +42,9 @@ parqscope doctor
 parqscope doctor --json
 ```
 
-Supported engines: `duckdb`, `polars`, `datafusion`, `pyarrow`, `clickhouse`, `probe` (built-in), and `custom` (`--cmd`). Missing engines print the exact install command. If none are installed, `parqscope demo --ui` still runs with the built-in probe.
+Supported engines: `duckdb`, `polars`, `datafusion`, `pyarrow`, `clickhouse`, `spark`, `trino`, `probe` (built-in), and `custom` (`--cmd`). Missing engines print the exact install command. If none are installed, `parqscope demo --ui` still runs with the built-in probe.
+
+Spark reads loopback Parquet through Hadoop S3A (`s3a://parqscope/...`). The first `--engine spark` run may download `hadoop-aws` jars. Trino talks to `PARQSCOPE_TRINO_SERVER` (default `http://127.0.0.1:8080`) and optional `PARQSCOPE_TRINO_CATALOG` / `PARQSCOPE_TRINO_SCHEMA` / `PARQSCOPE_TRINO_TABLE`.
 
 ---
 

@@ -44,7 +44,7 @@
 
 ---
 
-**`parqscope`** is `strace` + an interactive Parquet X-Ray Studio + a counterfactual layout optimizer + a CI egress regression gate for **DuckDB, Polars, Apache DataFusion, PyArrow, ClickHouse, or any custom reader**.
+**`parqscope`** is `strace` + an interactive Parquet X-Ray Studio + a counterfactual layout optimizer + a CI egress regression gate for **DuckDB, Polars, Apache DataFusion, PyArrow, ClickHouse, Spark, Trino, or any custom reader**.
 
 Point any query engine at a local Parquet file, Hive directory, or live S3 / Cloudflare R2 / GCS bucket (`parqscope proxy`) and `parqscope` intercepts every HTTP `HEAD` and RFC 9110 `Range` request, maps every delivered byte back to exact **Row Groups, Column Chunks, Dictionary Pages, Data Pages (`OffsetIndex`), Page Indexes (`ColumnIndex`), Bloom Filters, and Thrift Footers**, computes exact overlap and causal S3 RTT waves, runs **14 automated I/O diagnostics**, counterfactually optimizes layouts with USD cloud savings projections, and fails CI before a PR blows up cloud egress.
 
@@ -154,7 +154,7 @@ parqscope run sales.parquet \
   --ui
 ```
 
-- `--engine` is repeatable or comma-separated (`duckdb,polars,datafusion,pyarrow,clickhouse,builtin`).
+- `--engine` is repeatable or comma-separated (`duckdb,polars,datafusion,pyarrow,clickhouse,spark,trino,builtin`).
 - `--repeat N` executes `N` cold runs per engine (HTTP/object metadata caches disabled) and reports `min / median / p95 / max / IQR / CV%` plus a `STABLE / MODERATE / NOISY` determinism verdict.
 - `--verify-results` hashes normalized output rows (`result_sha256`) and exits with code `2` if engines disagree.
 - `--cmd "..."` traces **any** external reader (Spark, Trino, ClickHouse, custom Rust/C++ binary) via `$PARQSCOPE_URL` or `{{url}}`.

@@ -1,5 +1,5 @@
 //! Query engine execution adapters (DuckDB, Polars, DataFusion, PyArrow,
-//! ClickHouse, custom `--cmd`, and built-in real HTTP Range probe).
+//! ClickHouse, Spark, Trino, custom `--cmd`, and built-in real HTTP Range probe).
 
 use std::time::Instant;
 
@@ -90,6 +90,15 @@ pub async fn execute_engine(spec: &RunSpec) -> Result<EngineMetadata> {
         }
         (EngineKind::ClickHouse, EngineTransport::CliBinary(bin)) => {
             run_clickhouse_cli(&bin, detected.version, spec).await
+        }
+        (EngineKind::Spark, EngineTransport::CliBinary(bin)) => {
+            run_spark_sql_cli(&bin, detected.version, spec).await
+        }
+        (EngineKind::Spark, EngineTransport::PythonModule(py)) => {
+            run_spark_python(&py, detected.version, spec).await
+        }
+        (EngineKind::Trino, EngineTransport::CliBinary(bin)) => {
+            run_trino_cli(&bin, detected.version, spec).await
         }
         _ => Err(Error::Engine {
             engine: spec.engine.as_str().into(),
@@ -506,6 +515,208 @@ async fn run_clickhouse_cli(
         "clickhouse",
         version,
         Some(format!("{bin} local")),
+        started,
+        out,
+        spec.verify_results,
+    )
+}
+
+async fn run_spark_python(
+    py: &str,
+    version: Option<String>,
+    spec: &RunSpec,
+) -> Result<EngineMetadata> {
+    let py_script = r#"
+import os, sys, pathlib, urllib.parse
+import pyspark
+from pyspark.sql import SparkSession
+
+url, query, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+# Prefer the pip-installed Spark distribution when SPARK_HOME points at a broken install.
+os.environ["SPARK_HOME"] = str(pathlib.Path(pyspark.__file__).resolve().parent)
+os.environ.setdefault("SPARK_LOCAL_IP", "127.0.0.1")
+parsed = urllib.parse.urlparse(url)
+endpoint = f"{parsed.scheme}://{parsed.netloc}"
+key = parsed.path.lstrip("/")
+if key.startswith("data/"):
+    key = key[5:]
+elif key.startswith("parqscope/"):
+    key = key[10:]
+s3a = f"s3a://parqscope/{key}"
+spark = (
+    SparkSession.builder.master("local[1]")
+    .appName("parqscope")
+    .config("spark.ui.enabled", "false")
+    .config("spark.driver.host", "127.0.0.1")
+    .config("spark.sql.shuffle.partitions", "1")
+    .config("spark.jars.packages", "org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.262")
+    .config("spark.hadoop.fs.s3a.endpoint", endpoint)
+    .config("spark.hadoop.fs.s3a.path.style.access", "true")
+    .config("spark.hadoop.fs.s3a.connection.ssl.enabled", "false")
+    .config("spark.hadoop.fs.s3a.access.key", "parqscope")
+    .config("spark.hadoop.fs.s3a.secret.key", "parqscope")
+    .config("spark.hadoop.fs.s3a.aws.credentials.provider", "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider")
+    .config("spark.hadoop.fs.s3a.change.detection.mode", "none")
+    .config("spark.hadoop.fs.s3a.change.detection.version.required", "false")
+    .getOrCreate()
+)
+spark.sparkContext.setLogLevel("ERROR")
+try:
+    spark.read.parquet(s3a).createOrReplaceTempView("data")
+    rows = spark.sql(query).collect()
+    with open(out_path, "w", encoding="utf-8") as fh:
+        for row in rows:
+            fh.write(",".join("" if v is None else str(v) for v in row) + "\n")
+finally:
+    spark.stop()
+"#;
+    let query = resolve_sql_url(&spec.query, &spec.url);
+    let result_path =
+        std::env::temp_dir().join(format!("parqscope-spark-{}-{}.csv", std::process::id(), {
+            use std::time::{SystemTime, UNIX_EPOCH};
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        }));
+    let started = Instant::now();
+    let out = Command::new(py)
+        .args([
+            "-c",
+            py_script,
+            &spec.url,
+            &query,
+            &result_path.to_string_lossy(),
+        ])
+        .env("PYSPARK_SUBMIT_ARGS", "--master local[1] pyspark-shell")
+        .env("SPARK_LOCAL_IP", "127.0.0.1")
+        .output()
+        .await
+        .map_err(|e| Error::Engine {
+            engine: "spark".into(),
+            message: e.to_string(),
+        })?;
+    let mut out = out;
+    if out.status.success() {
+        match std::fs::read(&result_path) {
+            Ok(bytes) => out.stdout = bytes,
+            Err(e) => {
+                let _ = std::fs::remove_file(&result_path);
+                return Err(Error::Engine {
+                    engine: "spark".into(),
+                    message: format!("spark query succeeded but result file was unreadable: {e}"),
+                });
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&result_path);
+    finalize_subprocess(
+        "spark",
+        version,
+        Some(format!("{py} -m pyspark")),
+        started,
+        out,
+        spec.verify_results,
+    )
+}
+
+async fn run_spark_sql_cli(
+    bin: &str,
+    version: Option<String>,
+    spec: &RunSpec,
+) -> Result<EngineMetadata> {
+    let query = resolve_sql_url(&spec.query, &spec.url);
+    let s3a = spark_s3a_url(&spec.url);
+    let endpoint = spark_http_endpoint(&spec.url);
+    let script = format!(
+        "CREATE OR REPLACE TEMPORARY VIEW data USING parquet OPTIONS (path '{}');\n{query};",
+        escape_sql_single(&s3a)
+    );
+    let started = Instant::now();
+    let out = Command::new(bin)
+        .args([
+            "--master",
+            "local[1]",
+            "--packages",
+            "org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.262",
+            "--conf",
+            "spark.ui.enabled=false",
+            "--conf",
+            &format!("spark.hadoop.fs.s3a.endpoint={endpoint}"),
+            "--conf",
+            "spark.hadoop.fs.s3a.path.style.access=true",
+            "--conf",
+            "spark.hadoop.fs.s3a.connection.ssl.enabled=false",
+            "--conf",
+            "spark.hadoop.fs.s3a.access.key=parqscope",
+            "--conf",
+            "spark.hadoop.fs.s3a.secret.key=parqscope",
+            "--conf",
+            "spark.hadoop.fs.s3a.aws.credentials.provider=org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider",
+            "-S",
+            "-e",
+            &script,
+        ])
+        .env("SPARK_LOCAL_IP", "127.0.0.1")
+        .output()
+        .await
+        .map_err(|e| Error::Engine {
+            engine: "spark".into(),
+            message: e.to_string(),
+        })?;
+    finalize_subprocess(
+        "spark",
+        version,
+        Some(format!("{bin} -e")),
+        started,
+        out,
+        spec.verify_results,
+    )
+}
+
+async fn run_trino_cli(
+    bin: &str,
+    version: Option<String>,
+    spec: &RunSpec,
+) -> Result<EngineMetadata> {
+    let server = std::env::var("PARQSCOPE_TRINO_SERVER")
+        .unwrap_or_else(|_| "http://127.0.0.1:8080".to_string());
+    let query = rewrite_trino_query(&spec.query, &spec.url);
+    let mut args = vec![
+        "--server".to_string(),
+        server,
+        "--output-format".to_string(),
+        "CSV_UNQUOTED".to_string(),
+        "--execute".to_string(),
+        query,
+    ];
+    if let Ok(catalog) = std::env::var("PARQSCOPE_TRINO_CATALOG") {
+        if !catalog.trim().is_empty() {
+            args.push("--catalog".into());
+            args.push(catalog);
+        }
+    }
+    if let Ok(schema) = std::env::var("PARQSCOPE_TRINO_SCHEMA") {
+        if !schema.trim().is_empty() {
+            args.push("--schema".into());
+            args.push(schema);
+        }
+    }
+    let started = Instant::now();
+    let out = Command::new(bin)
+        .args(&args)
+        .env("PARQSCOPE_URL", &spec.url)
+        .env("PARQSCOPE_BASE_URL", &spec.base_url)
+        .output()
+        .await
+        .map_err(|e| Error::Engine {
+            engine: "trino".into(),
+            message: e.to_string(),
+        })?;
+    finalize_subprocess(
+        "trino",
+        version,
+        Some(format!("{bin} --execute")),
         started,
         out,
         spec.verify_results,
@@ -1062,6 +1273,40 @@ fn resolve_sql_url(query: &str, url: &str) -> String {
     query.replace("{{url}}", &format!("'{}'", escape_sql_single(url)))
 }
 
+fn spark_http_endpoint(url: &str) -> String {
+    if let Some(idx) = url.find("://") {
+        let rest = &url[idx + 3..];
+        let host = rest.split('/').next().unwrap_or(rest);
+        format!("{}://{host}", &url[..idx])
+    } else {
+        url.to_string()
+    }
+}
+
+fn spark_s3a_url(url: &str) -> String {
+    let path = url
+        .split("://")
+        .nth(1)
+        .and_then(|rest| rest.split_once('/').map(|(_, p)| p))
+        .unwrap_or("");
+    let key = path
+        .strip_prefix("data/")
+        .or_else(|| path.strip_prefix("parqscope/"))
+        .unwrap_or(path);
+    format!("s3a://parqscope/{key}")
+}
+
+fn rewrite_trino_query(query: &str, url: &str) -> String {
+    let mut sql = resolve_sql_url(query, url);
+    if let Ok(table) = std::env::var("PARQSCOPE_TRINO_TABLE") {
+        let table = table.trim();
+        if !table.is_empty() {
+            sql = rewrite_clickhouse_from_data(&sql, table);
+        }
+    }
+    sql
+}
+
 fn escape_sql_single(s: &str) -> String {
     s.replace('\'', "''")
 }
@@ -1103,6 +1348,23 @@ mod tests {
             rewrite_clickhouse_from_data("SELECT * FROM dataset WHERE x = 1", u),
             "SELECT * FROM dataset WHERE x = 1"
         );
+    }
+
+    #[test]
+    fn spark_rewrites_loopback_http_url_to_s3a() {
+        let http = "http://127.0.0.1:9000/data/sales.parquet";
+        assert_eq!(spark_http_endpoint(http), "http://127.0.0.1:9000");
+        assert_eq!(spark_s3a_url(http), "s3a://parqscope/sales.parquet");
+    }
+
+    #[test]
+    fn trino_query_rewrites_url_placeholder() {
+        let sql = rewrite_trino_query(
+            "SELECT COUNT(*) FROM data WHERE path = {{url}}",
+            "http://127.0.0.1:9/data/a.parquet",
+        );
+        assert!(sql.contains("'http://127.0.0.1:9/data/a.parquet'"));
+        assert!(!sql.contains("{{url}}"));
     }
 
     #[tokio::test]

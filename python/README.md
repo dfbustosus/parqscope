@@ -1,6 +1,6 @@
 # parqscope (Python SDK & `uvx` CLI)
 
-Visualize, compare, optimize, and CI-gate every byte **DuckDB, Polars, Apache DataFusion, PyArrow, and ClickHouse** actually download from Parquet files over HTTP.
+Visualize, compare, optimize, and CI-gate every byte **DuckDB, Polars, Apache DataFusion, PyArrow, ClickHouse, Spark, and Trino** actually download from Parquet files over HTTP.
 
 ![parqscope 1M-row sorted vs shuffled Parquet HTTP comparison](https://raw.githubusercontent.com/dfbustosus/parqscope/main/docs/assets/sample-card-dark.svg)
 

@@ -12,7 +12,7 @@ inputs:
     description: "SQL query string or path to a .sql file"
     required: true
   engine:
-    description: "Engine adapter(s) (auto, duckdb, polars, datafusion, pyarrow, clickhouse, probe, custom)"
+    description: "Engine adapter(s) (auto, duckdb, polars, datafusion, pyarrow, clickhouse, spark, trino, probe, custom)"
     default: "auto"
   repeat:
     description: "Number of cold iterations per engine (reports median run)"

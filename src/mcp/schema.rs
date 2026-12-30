@@ -26,7 +26,7 @@ pub fn tool_definitions() -> Value {
                 "properties": {
                     "path": { "type": "string", "description": "Path to a local .parquet file or directory." },
                     "query": { "type": "string", "description": "SQL query referencing table `data` (or `{{url}}`)." },
-                    "engine": { "type": "string", "default": "auto", "description": "Engine adapter: auto, duckdb, polars, datafusion, pyarrow, clickhouse, or probe." },
+                    "engine": { "type": "string", "default": "auto", "description": "Engine adapter: auto, duckdb, polars, datafusion, pyarrow, clickhouse, spark, trino, or probe." },
                     "net_profile": { "type": "string", "default": "local", "description": "Network profile: local, s3-same-region, s3-cross-region, or wan." },
                     "slo": { "type": "string", "description": "Optional comma-separated SLO expression evaluated against this trace (e.g. max_bytes_mib=1,max_overlap_pct=0,min_pruning_pct=85)." },
                     "include_raw_regions": { "type": "boolean", "default": false, "description": "Include full per-page byte regions and complete request log (defaults to compact agent-friendly summary)." }
@@ -54,7 +54,7 @@ pub fn tool_definitions() -> Value {
                 "properties": {
                     "rows": { "type": "integer", "default": 131072, "description": "Logical rows per synthetic Parquet file (clamped to 1024..1048576)." },
                     "row_group_rows": { "type": "integer", "default": 4096, "description": "Rows per Parquet row group." },
-                    "engine": { "type": "string", "default": "auto", "description": "Engine adapter (`auto`, `duckdb`, `polars`, `datafusion`, `pyarrow`, `probe`)." }
+                    "engine": { "type": "string", "default": "auto", "description": "Engine adapter (`auto`, `duckdb`, `polars`, `datafusion`, `pyarrow`, `clickhouse`, `spark`, `trino`, `probe`)." }
                 }
             }
         },
@@ -67,7 +67,7 @@ pub fn tool_definitions() -> Value {
                 "properties": {
                     "path": { "type": "string", "description": "Path to a local .parquet file." },
                     "query": { "type": "string", "description": "SQL query to optimize physical layout for." },
-                    "engine": { "type": "string", "default": "auto", "description": "Engine adapter (`auto`, `duckdb`, `polars`, `datafusion`, `pyarrow`, `probe`)." },
+                    "engine": { "type": "string", "default": "auto", "description": "Engine adapter (`auto`, `duckdb`, `polars`, `datafusion`, `pyarrow`, `clickhouse`, `spark`, `trino`, `probe`)." },
                     "sort_by": { "type": "array", "items": { "type": "string" }, "description": "Optional explicit sort columns (auto-inferred from SQL WHERE when omitted)." },
                     "codecs": { "type": "array", "items": { "type": "string" }, "description": "Compression codecs to benchmark (default: [\"snappy\", \"gzip\"])." },
                     "row_group_rows": { "type": "integer", "description": "Optional target rows per row group (auto-tuned when omitted)." },

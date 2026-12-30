@@ -74,7 +74,7 @@ pub struct RunArgs {
     /// SQL query string or path to a `.sql` file (`FROM data` or `{{url}}`).
     #[arg(short, long)]
     pub query: String,
-    /// Engine adapter(s) to trace (`auto`, `duckdb`, `polars`, `datafusion`, `pyarrow`, `clickhouse`, `probe`, `custom`).
+    /// Engine adapter(s) to trace (`auto`, `duckdb`, `polars`, `datafusion`, `pyarrow`, `clickhouse`, `spark`, `trino`, `probe`, `custom`).
     /// Pass multiple times (`--engine duckdb --engine polars`) or comma-separated to compare side by side.
     #[arg(short, long, value_delimiter = ',')]
     pub engine: Vec<String>,
@@ -362,7 +362,7 @@ pub enum Commands {
         /// SQL query (or `@file.sql`) to optimize physical layout for.
         #[arg(short, long)]
         query: String,
-        /// Query engine (`auto`, `duckdb`, `polars`, `datafusion`, `pyarrow`, `clickhouse`, `probe`).
+        /// Query engine (`auto`, `duckdb`, `polars`, `datafusion`, `pyarrow`, `clickhouse`, `spark`, `trino`, `probe`).
         #[arg(short, long)]
         engine: Option<String>,
         /// Custom command template containing `{{url}}` (implies `--engine custom`).
@@ -1428,6 +1428,9 @@ fn resolve_single_engine_arg(engine: &str) -> Result<EngineKind> {
             EngineKind::Polars,
             EngineKind::DataFusion,
             EngineKind::PyArrow,
+            EngineKind::ClickHouse,
+            EngineKind::Spark,
+            EngineKind::Trino,
         ] {
             if detected.iter().any(|d| d.kind == pref && d.available) {
                 return Ok(pref);

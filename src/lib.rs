@@ -13,7 +13,7 @@
 //! - [`analyze`]: Exact sweep-line interval union, overlap detection, region attribution,
 //!   diagnostic linter, and trace diffing.
 //! - [`engines`]: Zero-config engine discovery and execution adapters for DuckDB, Polars,
-//!   DataFusion, PyArrow, ClickHouse, custom `--cmd`, and a built-in HTTP Range probe.
+//!   DataFusion, PyArrow, ClickHouse, Spark, Trino, custom `--cmd`, and a built-in HTTP Range probe.
 //! - [`config`]: Zero-dependency `parqscope.toml` defaults and named profile loader.
 //! - [`gates`]: Declarative multi-metric CI SLO & baseline regression gate evaluator.
 //! - [`report`]: Terminal block-heatmap, dark/light SVG cards, Markdown, PR comments,

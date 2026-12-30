@@ -4,9 +4,10 @@ Welcome! These scoped, self-contained tasks are great ways to make your first co
 
 ## 1. Engine Adapters (`src/engines/`)
 
-- **Apache Spark (`pyspark` / `spark-sql`) adapter:** Add detection in `src/engines/detect.rs` and an execution wrapper in `src/engines/runners.rs` reading the loopback HTTP/S3A URL with result-parity capture.
-- **Trino CLI adapter:** Support tracing Trino external HTTP/S3 queries via `parqscope serve` / `parqscope proxy` and surface version detection in `parqscope doctor`.
+> Spark (`spark-sql` / `pyspark`) and Trino CLI adapters are implemented. Remaining engine work:
+
 - **ClickHouse native HTTP tuning presets:** Capture ClickHouse `SETTINGS remote_filesystem_read_method='read'` vs `'threadpool'` variants and expose comparison notes in reports.
+- **Spark S3A loopback hardening:** Verify Spark Hadoop HTTP/`s3a` reads against Hive-partitioned directories and `parqscope proxy`.
 
 ## 2. New Diagnostic Lint Rules (`src/analyze/diagnostics.rs`)
 

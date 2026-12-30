@@ -21,7 +21,7 @@ This roadmap tracks the evolution of `parqscope` chronologically across released
 
 ## v0.3 — Deeper Lakehouse, Distributed Engines & Historical Trends (Planned)
 
-- **Expanded Engine Adapters:** First-class auto-detected adapters for Apache Spark (`pyspark` / `spark-sql`), Trino CLI, Velox/Presto, and Apache Arrow C++/Go readers.
+- **Expanded Engine Adapters:** First-class auto-detected adapters for Apache Spark (`pyspark` / `spark-sql`) and Trino CLI (delivered in Unreleased); remaining: Velox/Presto native adapters and Apache Arrow C++/Go readers.
 - **Iceberg v3 & Delta Deletion Vectors:** Fine-grained Puffin stats, Iceberg v3 Deletion Vector (DV) bitmap attribution, and Delta UniForm / Liquid Clustering layout diagnostics.
 - **Proxy Recording Enhancements:** Optional local disk caching mode, HTTP/2 multiplexing telemetry in `parqscope proxy`, and multi-bucket S3/R2/GCS cost rollups.
 - **Leaderboard & Studio Evolution:** Engine version-over-version regression timelines on the Open Engine I/O Leaderboard, Z-order / Hilbert curve candidates in `parqscope optimize`, and CSV / JSONL summary exporters.

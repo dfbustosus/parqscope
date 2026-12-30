@@ -18,6 +18,10 @@ pub enum EngineKind {
     PyArrow,
     /// ClickHouse Local (`clickhouse local`).
     ClickHouse,
+    /// Apache Spark (`spark-sql` CLI or Python `pyspark` package).
+    Spark,
+    /// Trino CLI (`trino` / `trino-cli`) against a running coordinator.
+    Trino,
     /// Built-in Rust HTTP Range Parquet probe (works with zero external engines).
     BuiltinProbe,
     /// User-supplied shell command (`--cmd`).
@@ -33,10 +37,12 @@ impl EngineKind {
             "datafusion" => Ok(Self::DataFusion),
             "pyarrow" | "arrow" => Ok(Self::PyArrow),
             "clickhouse" | "clickhouse-local" => Ok(Self::ClickHouse),
+            "spark" | "pyspark" | "spark-sql" | "sparksql" => Ok(Self::Spark),
+            "trino" | "trino-cli" | "presto" => Ok(Self::Trino),
             "probe" | "builtin" | "builtin-probe" => Ok(Self::BuiltinProbe),
             "custom" => Ok(Self::Custom),
             other => Err(crate::Error::Config(format!(
-                "unknown engine `{other}` (expected: duckdb, polars, datafusion, pyarrow, clickhouse, probe, custom)"
+                "unknown engine `{other}` (expected: duckdb, polars, datafusion, pyarrow, clickhouse, spark, trino, probe, custom)"
             ))),
         }
     }
@@ -49,6 +55,8 @@ impl EngineKind {
             Self::DataFusion => "datafusion",
             Self::PyArrow => "pyarrow",
             Self::ClickHouse => "clickhouse",
+            Self::Spark => "spark",
+            Self::Trino => "trino",
             Self::BuiltinProbe => "builtin-probe",
             Self::Custom => "custom",
         }
@@ -93,6 +101,8 @@ pub fn detect_engines() -> Vec<DetectedEngine> {
         detect_datafusion(py.as_deref()),
         detect_pyarrow(py.as_deref()),
         detect_clickhouse(),
+        detect_spark(py.as_deref()),
+        detect_trino(),
         DetectedEngine {
             kind: EngineKind::BuiltinProbe,
             available: true,
@@ -217,6 +227,61 @@ fn detect_pyarrow(py: Option<&str>) -> DetectedEngine {
     }
 }
 
+fn detect_spark(py: Option<&str>) -> DetectedEngine {
+    const HINT: &str =
+        "uv pip install pyspark  # or install Apache Spark and put spark-sql on PATH";
+    if let Some(py_bin) = py {
+        if let Some(ver) = probe_python_pkg(py_bin, "pyspark") {
+            return DetectedEngine {
+                kind: EngineKind::Spark,
+                available: true,
+                version: Some(ver),
+                transport: Some(EngineTransport::PythonModule(py_bin.to_string())),
+                install_hint: HINT.into(),
+            };
+        }
+    }
+    if let Some(ver) = probe_cmd("spark-sql", &["--version"]) {
+        return DetectedEngine {
+            kind: EngineKind::Spark,
+            available: true,
+            version: Some(clean_version(&ver)),
+            transport: Some(EngineTransport::CliBinary("spark-sql".into())),
+            install_hint: HINT.into(),
+        };
+    }
+    DetectedEngine {
+        kind: EngineKind::Spark,
+        available: false,
+        version: None,
+        transport: None,
+        install_hint: HINT.into(),
+    }
+}
+
+fn detect_trino() -> DetectedEngine {
+    const HINT: &str =
+        "install the Trino CLI and start a coordinator (default http://127.0.0.1:8080; override PARQSCOPE_TRINO_SERVER)";
+    for bin in ["trino", "trino-cli"] {
+        if let Some(ver) = probe_cmd(bin, &["--version"]) {
+            return DetectedEngine {
+                kind: EngineKind::Trino,
+                available: true,
+                version: Some(clean_version(&ver)),
+                transport: Some(EngineTransport::CliBinary(bin.into())),
+                install_hint: HINT.into(),
+            };
+        }
+    }
+    DetectedEngine {
+        kind: EngineKind::Trino,
+        available: false,
+        version: None,
+        transport: None,
+        install_hint: HINT.into(),
+    }
+}
+
 fn detect_clickhouse() -> DetectedEngine {
     if let Some(ver) = probe_cmd("clickhouse", &["local", "--version"]) {
         return DetectedEngine {
@@ -245,7 +310,11 @@ fn probe_cmd(bin: &str, args: &[&str]) -> Option<String> {
     let first = text.lines().next().unwrap_or("").trim();
     if first.is_empty() {
         let err = String::from_utf8_lossy(&out.stderr);
-        let efirst = err.lines().next().unwrap_or("").trim();
+        let efirst = err
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("");
         if efirst.is_empty() {
             None
         } else {
@@ -270,4 +339,21 @@ fn clean_version(raw: &str) -> String {
         .unwrap_or(raw)
         .trim_start_matches('v')
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EngineKind;
+
+    #[test]
+    fn parse_accepts_spark_and_trino_aliases() {
+        assert_eq!(EngineKind::parse("spark").unwrap(), EngineKind::Spark);
+        assert_eq!(EngineKind::parse("pyspark").unwrap(), EngineKind::Spark);
+        assert_eq!(EngineKind::parse("spark-sql").unwrap(), EngineKind::Spark);
+        assert_eq!(EngineKind::parse("trino").unwrap(), EngineKind::Trino);
+        assert_eq!(EngineKind::parse("trino-cli").unwrap(), EngineKind::Trino);
+        assert_eq!(EngineKind::parse("presto").unwrap(), EngineKind::Trino);
+        assert_eq!(EngineKind::Spark.as_str(), "spark");
+        assert_eq!(EngineKind::Trino.as_str(), "trino");
+    }
 }

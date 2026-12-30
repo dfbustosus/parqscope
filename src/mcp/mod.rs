@@ -450,6 +450,9 @@ fn resolve_mcp_engine(engine_str: &str) -> std::result::Result<EngineKind, Strin
             EngineKind::Polars,
             EngineKind::DataFusion,
             EngineKind::PyArrow,
+            EngineKind::ClickHouse,
+            EngineKind::Spark,
+            EngineKind::Trino,
         ] {
             if detected.iter().any(|d| d.kind == pref && d.available) {
                 return Ok(pref);

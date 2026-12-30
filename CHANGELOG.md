@@ -7,6 +7,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ### Added
 - **Community onboarding:** Contributor Covenant (`CODE_OF_CONDUCT.md`), GitHub Discussions, landing-page animated demos, a 1200×630 social preview image, and `parqscope doctor` next-step hints that point new users at `parqscope demo --ui`.
+- **Spark and Trino engine adapters:** `parqscope doctor` detects `spark-sql` / `pyspark` and the Trino CLI; `parqscope run --engine spark` traces loopback HTTP Parquet reads with result capture; `--engine trino` executes against `PARQSCOPE_TRINO_SERVER` (default `http://127.0.0.1:8080`) with optional catalog/schema/table overrides.
 
 ### Fixed
 - **CI macOS runner:** Run the macOS test matrix on `macos-15-intel` so jobs are not cancelled while waiting for scarce `macos-latest` arm64 runners.
