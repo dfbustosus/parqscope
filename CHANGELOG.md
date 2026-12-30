@@ -14,6 +14,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ### Fixed
 - **CI macOS runner:** Run the macOS test matrix on `macos-15-intel` so jobs are not cancelled while waiting for scarce `macos-latest` arm64 runners.
+- **Release macOS ARM runner:** Cross-compile `aarch64-apple-darwin` on `macos-15-intel` so GitHub Release builds are not cancelled by arm64 runner starvation.
 
 ## [0.2.1] - 2026-12-29
 

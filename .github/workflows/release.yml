@@ -31,7 +31,7 @@ jobs:
             target: aarch64-unknown-linux-musl
             archive: tar.gz
             use_zigbuild: true
-          - os: macos-latest
+          - os: macos-15-intel
             target: aarch64-apple-darwin
             archive: tar.gz
             use_zigbuild: false
