@@ -5,6 +5,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Fixed
+- **Release order:** PyPI is published after the native binaries, so `uvx parqscope` no longer fails for the first minutes of a new release.
+
 ## [0.3.1] - 2026-12-31
 
 ### Added
