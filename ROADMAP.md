@@ -57,4 +57,4 @@ This roadmap tracks the evolution of `parqscope` chronologically across released
 ## v1.0 — Long-Term Schema & Library Stability (Planned)
 
 - Formal `TraceReport` v1 stability guarantee backed by `cargo-semver-checks` across the Rust library (`default-features = false`), Python SDK, MCP tool contracts, and GitHub Action inputs/outputs.
-- Multi-query workload optimization (`parqscope optimize --workload queries.sql`): delivered in v0.3.0. MCP support delivered in v0.3.1; folders as input delivered in Unreleased.
+- Multi-query workload optimization (`parqscope optimize --workload queries.sql`): delivered in v0.3.0. MCP support delivered in v0.3.1; folders as input delivered in v0.3.2.
