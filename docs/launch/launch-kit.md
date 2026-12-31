@@ -12,7 +12,9 @@ One public file, two ordinary queries, DuckDB:
 | :--- | ---: | ---: |
 | Average download per query | 10.33 MiB | **2.05 MiB (-80%)** |
 
-Sorting by location and then time, which looks like the obvious fix, made it 81% **worse**. That surprise is the hook: you have to measure.
+The recommended layout is a Z-order over both filter columns. Sorting by either column helps one query and makes the other worse, and that is the hook: you have to measure.
+
+Quote only the recommended layout. DuckDB changes how it reads depending on timing, so some of the other layouts vary a lot between runs.
 
 ```bash
 curl -O https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2024-01.parquet
@@ -25,10 +27,10 @@ SELECT COUNT(*), SUM(fare_amount) FROM data
 WHERE tpep_pickup_datetime BETWEEN TIMESTAMP '2024-01-15 08:00:00' AND TIMESTAMP '2024-01-15 09:00:00';
 SQL
 
-uvx parqscope optimize yellow_tripdata_2024-01.parquet --workload queries.sql --engine duckdb --out better.parquet
+uvx --with duckdb parqscope optimize yellow_tripdata_2024-01.parquet --workload queries.sql --engine duckdb --out better.parquet
 ```
 
-This needs the `duckdb` CLI or Python package (`parqscope doctor` shows what it found). Exact numbers vary slightly with the DuckDB version.
+`--with duckdb` installs DuckDB for this one command. Measured with DuckDB 2.0.1.
 
 ---
 
@@ -48,7 +50,7 @@ That reads 64 KiB of a 48 MiB file and tells you the NYC taxi data has no min/ma
 
 `parqscope run` executes your query with the real engine (DuckDB, Polars, DataFusion, PyArrow, ClickHouse, Spark, Trino) behind a local HTTP server, records every Range request, and maps each byte to its row group, column, and page.
 
-`parqscope optimize` rewrites the file in several layouts, reruns your queries on each, checks that the results match, and reports what each one downloads. On that taxi file with two queries, Z-ordering cut the average download by 80%. Sorting by the same two columns made it 81% worse, which I would not have guessed.
+`parqscope optimize` rewrites the file in several layouts, reruns your queries on each, checks that the results match, and reports what each one downloads. On that taxi file with two queries, Z-ordering by both filter columns cut the average download by 80%. Sorting by just one of them made the other query worse.
 
 It is a single Rust binary, Apache-2.0, with no telemetry. There is a browser playground at https://dfbustosus.github.io/parqscope/studio/.
 
@@ -58,7 +60,7 @@ Limits: `optimize` holds the file in memory, and it does not rewrite Delta or Ic
 
 ## 3. r/dataengineering
 
-**Title:** I measured how much DuckDB downloads from the NYC taxi Parquet file. A new layout cut it by 80%, and the "obvious" sort made it worse.
+**Title:** I measured how much DuckDB downloads from the NYC taxi Parquet file. Z-ordering cut it by 80%.
 
 **Body:** Use the table and commands from section 1, then add:
 
