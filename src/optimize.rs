@@ -980,11 +980,6 @@ fn common_schema(paths: &[PathBuf], schemas: &[SchemaRef]) -> Result<SchemaRef> 
     )))
 }
 
-/// Reads one file; replaced by [`OptimizeInput`] in the next commit.
-pub(crate) fn load_parquet_as_single_batch(path: &Path) -> Result<RecordBatch> {
-    load_as_single_batch(&[path.to_path_buf()])
-}
-
 fn load_as_single_batch(paths: &[PathBuf]) -> Result<RecordBatch> {
     let arrow_err = |e| Error::Config(format!("failed reading Arrow batch: {e}"));
     let mut readers = Vec::with_capacity(paths.len());
