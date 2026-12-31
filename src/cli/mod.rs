@@ -31,6 +31,7 @@ use crate::trace::{
 };
 use crate::tui::run_tui;
 use crate::ui::StudioServer;
+use crate::workload::{parse_workload, render_workload_terminal, run_workload, WorkloadOptions};
 
 /// Visualize, compare, and CI-gate what SQL and dataframe engines download from Parquet over HTTP.
 #[derive(Debug, Parser)]
@@ -398,9 +399,13 @@ pub enum Commands {
     Optimize {
         /// Path to a local Parquet file.
         path: PathBuf,
-        /// SQL query (or `@file.sql`) to optimize physical layout for.
-        #[arg(short, long)]
-        query: String,
+        /// SQL query, or path to a `.sql` file, to optimize physical layout for.
+        #[arg(short, long, required_unless_present = "workload")]
+        query: Option<String>,
+        /// Optimize for many queries: a file of `;`-separated SQL, where comments may set
+        /// `-- name: daily` and `-- weight: 10` (relative frequency) for the next query.
+        #[arg(short, long, conflicts_with_all = ["query", "card", "html", "ui"])]
+        workload: Option<PathBuf>,
         /// Query engine (`auto`, `duckdb`, `polars`, `datafusion`, `pyarrow`, `clickhouse`, `spark`, `trino`, `probe`).
         #[arg(short, long)]
         engine: Option<String>,
@@ -1244,6 +1249,7 @@ async fn dispatch_command(
         Commands::Optimize {
             path,
             query,
+            workload,
             engine,
             cmd,
             sort_by,
@@ -1266,6 +1272,8 @@ async fn dispatch_command(
                 codecs
             } else if let Some(ref cfg_codecs) = profile_cfg.codecs {
                 cfg_codecs.clone()
+            } else if workload.is_some() {
+                Vec::new() // derived from the input file
             } else {
                 vec!["snappy".to_string(), "gzip".to_string()]
             };
@@ -1279,7 +1287,8 @@ async fn dispatch_command(
                 .unwrap_or_else(|| "local".to_string());
             Box::pin(run_optimize_cmd(OptimizeCmdArgs {
                 path,
-                query,
+                query: query.unwrap_or_default(),
+                workload,
                 engine: effective_engine,
                 cmd,
                 sort_by,
@@ -1441,6 +1450,7 @@ async fn run_proxy_cmd(args: ProxyCmdArgs) -> Result<()> {
 struct OptimizeCmdArgs {
     path: PathBuf,
     query: String,
+    workload: Option<PathBuf>,
     engine: String,
     cmd: Option<String>,
     sort_by: Vec<String>,
@@ -1465,7 +1475,6 @@ async fn run_optimize_cmd(args: OptimizeCmdArgs) -> Result<()> {
             "`optimize` rewrites the file, so it needs a local copy: download it first (e.g. `curl -LO <url>`)".into(),
         ));
     }
-    let resolved_query = resolve_query_arg(&args.query)?;
     let engine_kind = if args.cmd.is_some() {
         EngineKind::Custom
     } else {
@@ -1478,9 +1487,36 @@ async fn run_optimize_cmd(args: OptimizeCmdArgs) -> Result<()> {
         .collect::<Result<_>>()?;
     let profile = NetworkProfile::from_preset(&args.net_profile)?;
 
+    if let Some(workload) = args.workload {
+        let text = std::fs::read_to_string(&workload)
+            .map_err(|e| Error::Config(format!("cannot read `{}`: {e}", workload.display())))?;
+        let report = run_workload(
+            &WorkloadOptions {
+                input_path: args.path,
+                queries: parse_workload(&text)?,
+                engine: engine_kind,
+                custom_cmd: args.cmd,
+                sort_by: args.sort_by,
+                codecs: parsed_codecs,
+                row_group_rows: args.row_group_rows,
+                test_bloom: args.bloom,
+                queries_per_day: args.queries_per_day,
+                network_profile: profile,
+                out_parquet: args.out,
+            },
+            &|step| eprintln!("tracing {step}"),
+        )
+        .await?;
+        print!("{}", render_workload_terminal(&report));
+        if let Some(p) = args.json {
+            std::fs::write(&p, serde_json::to_string_pretty(&report)?)?;
+        }
+        return Ok(());
+    }
+
     let opt_report = run_optimize(&OptimizeOptions {
         input_path: args.path,
-        query: resolved_query,
+        query: resolve_query_arg(&args.query)?,
         engine: engine_kind,
         custom_cmd: args.cmd,
         sort_by: args.sort_by,
