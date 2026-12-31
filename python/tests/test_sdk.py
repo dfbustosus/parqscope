@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, Dict, List
@@ -17,6 +19,7 @@ if str(PYTHON_PKG_ROOT) not in sys.path:
 
 import parqscope as ps  # noqa: E402
 from parqscope import ParqscopeError, TraceResult, assert_gate_passes  # noqa: E402
+from parqscope import api  # noqa: E402
 
 
 def _sample_trace_raw() -> Dict[str, Any]:
@@ -360,6 +363,78 @@ class TestCliInvocationBuilders(unittest.TestCase):
         for sym in ("trace", "compare", "optimize", "demo", "doctor", "inspect", "assert_gate_passes"):
             self.assertIn(sym, ps.__all__)
             self.assertTrue(hasattr(ps, sym))
+
+
+class FindBinaryTests(unittest.TestCase):
+    LAUNCHER = b"#!/usr/bin/env python3\nimport sys\nfrom parqscope.cli import main\nsys.exit(main())\n"
+    WINDOWS_LAUNCHER = b"MZ\x90\x00PK\x03\x04__main__.py from parqscope.cli import main"
+    NATIVE = b"MZ\x7fELF native code"
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def install(self, directory: str, content: bytes) -> str:
+        name = "parqscope.exe" if os.name == "nt" else "parqscope"
+        path = self.root / directory / name
+        path.parent.mkdir()
+        path.write_bytes(content)
+        path.chmod(0o755)
+        return str(path)
+
+    def find(self, *directories: str, version: str = api.__version__, **env: str) -> str:
+        path = os.pathsep.join(str(self.root / d) for d in directories)
+        with mock.patch.dict(os.environ, {"PATH": path, **env}), mock.patch.object(
+            api, "_binary_version", return_value=version
+        ), mock.patch.object(api, "_download_verified_binary", self.download):
+            if "PARQSCOPE_BIN" not in env:
+                os.environ.pop("PARQSCOPE_BIN", None)
+            return api.find_binary()
+
+    @staticmethod
+    def download() -> str:
+        return "downloaded"
+
+    def test_never_returns_its_own_launcher(self) -> None:
+        for i, launcher in enumerate((self.LAUNCHER, self.WINDOWS_LAUNCHER)):
+            self.install(f"venv{i}", launcher)
+            self.assertEqual(self.find(f"venv{i}"), "downloaded")
+
+    def test_looks_past_its_launcher_for_a_native_binary(self) -> None:
+        self.install("venv", self.LAUNCHER)
+        native = self.install("native", self.NATIVE)
+        self.assertEqual(os.path.normcase(self.find("venv", "native")), os.path.normcase(native))
+
+    def test_other_version_on_path_is_only_a_fallback(self) -> None:
+        native = self.install("native", self.NATIVE)
+        self.assertEqual(self.find("native", version="0.0.1"), "downloaded")
+        with mock.patch.object(self, "download", side_effect=OSError("offline")):
+            found = self.find("native", version="0.0.1")
+        self.assertEqual(os.path.normcase(found), os.path.normcase(native))
+
+    def test_rejects_a_launcher_in_parqscope_bin(self) -> None:
+        launcher = self.install("venv", self.LAUNCHER)
+        with self.assertRaisesRegex(ParqscopeError, "native parqscope binary"):
+            self.find(PARQSCOPE_BIN=launcher)
+
+    @unittest.skipIf(os.name == "nt", "uses a POSIX console script")
+    def test_console_script_does_not_start_itself(self) -> None:
+        script = self.LAUNCHER.replace(b"/usr/bin/env python3", sys.executable.encode())
+        launcher = self.install("venv", script)
+        cached = self.root / "cache" / "parqscope" / f"v{api.__version__}" / "parqscope"
+        cached.parent.mkdir(parents=True)
+        cached.write_text('#!/bin/sh\necho "native $1"\n', encoding="utf-8")
+        cached.chmod(0o755)
+        env = {
+            "PATH": str(Path(launcher).parent),
+            "PYTHONPATH": str(PYTHON_PKG_ROOT),
+            "XDG_CACHE_HOME": str(self.root / "cache"),
+        }
+        proc = subprocess.run(
+            [launcher, "--version"], env=env, capture_output=True, text=True, timeout=30
+        )
+        self.assertEqual(proc.stdout, "native --version\n", proc.stderr)
 
 
 if __name__ == "__main__":

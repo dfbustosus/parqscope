@@ -58,6 +58,16 @@ jobs:
           cargo build --locked --all-features
           python tests/contracts.py
           python -m unittest tests/test_leaderboard_submission.py -v
+          python -m unittest python/tests/test_sdk.py -v
+      - name: Installed Python command runs the native binary
+        shell: bash
+        timeout-minutes: 3
+        run: |
+          python -m pip install ./python
+          # The pip launcher comes first on PATH, as it does under uvx.
+          export PATH="$PATH:$PWD/target/debug"
+          python -c "import shutil, parqscope.api as a; assert a._is_python_launcher(shutil.which('parqscope'))"
+          parqscope --version
 
   web-studio:
     name: Web Studio
