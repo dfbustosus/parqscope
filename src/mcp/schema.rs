@@ -67,7 +67,7 @@ pub fn tool_definitions() -> Value {
                 "type": "object",
                 "required": ["path", "query"],
                 "properties": {
-                    "path": { "type": "string", "description": "Path to a local .parquet file." },
+                    "path": { "type": "string", "description": "Path to a local .parquet file, or a folder of files with the same columns to combine into one." },
                     "query": { "type": "string", "description": "SQL query to optimize physical layout for." },
                     "engine": { "type": "string", "default": "auto", "description": "Engine adapter (`auto`, `duckdb`, `polars`, `datafusion`, `pyarrow`, `clickhouse`, `spark`, `trino`, `probe`)." },
                     "sort_by": { "type": "array", "items": { "type": "string" }, "description": "Optional explicit sort columns (auto-inferred from SQL WHERE when omitted)." },
@@ -86,7 +86,7 @@ pub fn tool_definitions() -> Value {
                 "type": "object",
                 "required": ["path", "queries"],
                 "properties": {
-                    "path": { "type": "string", "description": "Path to a local .parquet file." },
+                    "path": { "type": "string", "description": "Path to a local .parquet file, or a folder of files with the same columns to combine into one." },
                     "queries": {
                         "type": "array",
                         "minItems": 1,
