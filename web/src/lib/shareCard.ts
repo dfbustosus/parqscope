@@ -338,7 +338,7 @@ export function buildShareSvg(reports: TraceReport[], theme: 'dark' | 'light'): 
   }
 
   const first = reports[0];
-  const ver = first.environment?.parqscope_version || '0.3.0';
+  const ver = first.environment?.parqscope_version || '0.3.1';
   const os = first.environment?.os || 'web';
   const arch = first.environment?.arch || 'studio';
   const tid = first.trace_id || 'trace';
