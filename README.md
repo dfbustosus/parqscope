@@ -244,7 +244,7 @@ parqscope optimize shuffled.parquet \
 $ parqscope optimize yellow_tripdata_2024-01.parquet --workload queries.sql --engine duckdb
 
   LAYOUT                                                    AVG / QUERY    DELTA   WORSE
-    original file                                            10.331 MiB
+    original                                                 10.331 MiB
   ★ zorder(PULocationID,tpep_pickup_datetime)+zstd+rg46322    2.054 MiB   -80.1%     0/2
     sorted(tpep_pickup_datetime)+zstd+rg92644                 3.963 MiB   -61.6%     1/2
     sorted(PULocationID)+zstd+rg92644                         9.758 MiB    -5.5%     1/2
