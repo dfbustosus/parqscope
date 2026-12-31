@@ -10,6 +10,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **`parqscope <file-or-url>`** is shorthand for `parqscope inspect <file-or-url>`.
 - **Layout findings:** `inspect` now lists layout problems and suggests a query to run next.
 - **`MISSING_STATISTICS` diagnostic (22 rules total):** Flags files, or `WHERE` columns, without min/max statistics to prune row groups with.
+- **`parqscope optimize --workload queries.sql`:** Finds one layout for many weighted queries. Tries each query's sort key, combined keys, and Z-order, verifies results, and names any query that gets worse. Also `parqscope::workload` in Rust and `optimize_workload()` in Python.
 - **Library:** `parqscope::remote` (`RemoteParquet`, `fetch_remote_map`, `trace_remote_query`) and `ReverseProxy::bind_object`.
 
 ### Changed
@@ -17,6 +18,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **`POOR_ROW_GROUP_PRUNING`** names the query's own filter columns when the file is not sorted by them.
 
 ### Fixed
+- **`optimize` with changed results:** A layout whose query results differ from the input's is no longer recommended or written to `--out`.
 - **Sort order in `inspect`:** Shuffled files with one page per column chunk were reported as `ASC`. Order now also compares min/max ranges across row groups, and works for files without a Page Index.
 - **False positives:** `DICTIONARY_FALLBACK_BLOAT` and `UNCOMPRESSED_LARGE_COLUMN` no longer blame columns that only a speculative footer read touched, and the former ignores columns the query does not name.
 
