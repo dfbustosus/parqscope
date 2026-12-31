@@ -42,7 +42,7 @@ use crate::runner::{trace_query, TraceRunOptions};
 use crate::trace::{NetworkProfile, TraceReport};
 
 const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-const DAYS_PER_MONTH: f64 = 30.0;
+pub(crate) const DAYS_PER_MONTH: f64 = 30.0;
 
 /// Supported pure-Rust Parquet compression codecs for counterfactual layout trials.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -286,7 +286,8 @@ pub struct OptimizeReport {
     pub baseline: TraceReport,
     /// Evaluated candidates sorted from best to worst.
     pub candidates: Vec<EvaluatedCandidate>,
-    /// Index of the best candidate inside `candidates` (always `Some(0)` when non-empty).
+    /// Index of the best candidate inside `candidates`, or `None` when every candidate's
+    /// results differ from the input file's.
     pub recommended_index: Option<usize>,
     /// Path where the winning optimized Parquet file was saved, if `--out` was supplied.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -439,7 +440,7 @@ fn strip_ident_quotes(tok: &str) -> &str {
     tok.trim_matches(|c| matches!(c, '"' | '`' | '[' | ']'))
 }
 
-fn find_phrase(lower_sql: &str, words: &[&str]) -> Option<(usize, usize)> {
+pub(crate) fn find_phrase(lower_sql: &str, words: &[&str]) -> Option<(usize, usize)> {
     let first = *words.first()?;
     if first == ";" {
         return lower_sql.find(';').map(|pos| (pos, 1));
@@ -534,7 +535,7 @@ fn tokenize_sql_clause(clause: &str) -> Vec<String> {
 
 /// Computes an optimal target row-group row count aiming for ~16–32 pruneable
 /// row groups (clamped to `[500, 131_072]` for practical Parquet files).
-fn auto_tune_row_group_rows(total_rows: u64) -> usize {
+pub(crate) fn auto_tune_row_group_rows(total_rows: u64) -> usize {
     if total_rows == 0 {
         return 32_768;
     }
@@ -548,7 +549,7 @@ fn auto_tune_row_group_rows(total_rows: u64) -> usize {
 /// Computes a finer-grained counterfactual row-group size (`target_rg / 2`,
 /// clamped to `>= 4_096` for large datasets and `>= 512` for medium datasets)
 /// to test pruning precision vs. Thrift footer overhead.
-fn finer_row_group_rows(target_rg: usize) -> Option<usize> {
+pub(crate) fn finer_row_group_rows(target_rg: usize) -> Option<usize> {
     let fine = if target_rg >= 8_192 {
         (target_rg / 2).max(4_096)
     } else {
@@ -770,8 +771,17 @@ pub async fn run_optimize(opts: &OptimizeOptions) -> Result<OptimizeReport> {
             .then_with(|| a.file_size_bytes.cmp(&b.file_size_bytes))
     });
 
+    // A layout whose results differ from the input's is never recommended or written.
+    let recommended_index = evaluated
+        .first()
+        .filter(|(best, _)| best.parity_verified != Some(false))
+        .map(|_| 0);
+
     let mut written_output_path = None;
-    if let (Some(dest), Some((_, best_path))) = (&opts.out_parquet, evaluated.first()) {
+    if let (Some(dest), Some((_, best_path))) = (
+        &opts.out_parquet,
+        recommended_index.and_then(|i: usize| evaluated.get(i)),
+    ) {
         if let Some(parent) = dest.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
@@ -785,9 +795,7 @@ pub async fn run_optimize(opts: &OptimizeOptions) -> Result<OptimizeReport> {
     drop(work_dir);
 
     let candidates: Vec<EvaluatedCandidate> = evaluated.into_iter().map(|(c, _)| c).collect();
-    let recommended_index = if candidates.is_empty() { None } else { Some(0) };
-
-    let cost_projections = if let Some(best) = candidates.first() {
+    let cost_projections = if let Some(best) = recommended_index.and_then(|i| candidates.get(i)) {
         compute_cost_projections(
             baseline.analysis.total_bytes_downloaded,
             baseline.analysis.http_request_count,
@@ -846,11 +854,11 @@ pub fn compute_cost_projections(
         .collect()
 }
 
-fn round_cents(v: f64) -> f64 {
+pub(crate) fn round_cents(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
-fn load_parquet_as_single_batch(path: &Path) -> Result<RecordBatch> {
+pub(crate) fn load_parquet_as_single_batch(path: &Path) -> Result<RecordBatch> {
     let file = File::open(path)?;
     let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
     let schema = Arc::clone(builder.schema());
@@ -875,16 +883,7 @@ pub fn sort_record_batch(batch: &RecordBatch, sort_columns: &[String]) -> Result
     if sort_columns.is_empty() || batch.num_rows() <= 1 {
         return Ok(batch.clone());
     }
-    let schema = batch.schema();
-    let mut col_refs: Vec<ArrayRef> = Vec::with_capacity(sort_columns.len());
-    for col_name in sort_columns {
-        let idx = schema.index_of(col_name).map_err(|_| {
-            Error::Config(format!(
-                "sort column `{col_name}` missing from Arrow schema"
-            ))
-        })?;
-        col_refs.push(Arc::clone(batch.column(idx)));
-    }
+    let col_refs = resolve_sort_arrays(batch, sort_columns)?;
 
     let n = batch.num_rows();
     let mut order: Vec<u32> = (0..n as u32).collect();
@@ -900,6 +899,65 @@ pub fn sort_record_batch(batch: &RecordBatch, sort_columns: &[String]) -> Result
         ia.cmp(&ib)
     });
 
+    take_rows(batch, order)
+}
+
+/// Orders an Arrow [`RecordBatch`] along a Z-order curve over `columns` (at most 4).
+///
+/// Values are replaced by their dense rank scaled to 16 bits, so columns of any type and
+/// cardinality contribute equally, then the bits are interleaved. Neighbouring rows end up
+/// close in every column, which lets min/max statistics prune filters on any of them.
+pub fn sort_record_batch_zorder(batch: &RecordBatch, columns: &[String]) -> Result<RecordBatch> {
+    const RANK_BITS: u32 = 16;
+    if columns.len() > 4 {
+        return Err(Error::Config(
+            "Z-order supports at most 4 columns; more would dilute pruning on each".into(),
+        ));
+    }
+    if columns.is_empty() || batch.num_rows() <= 1 {
+        return Ok(batch.clone());
+    }
+    let mut keys = vec![0_u64; batch.num_rows()];
+    let stride = columns.len() as u32;
+    for (offset, array) in resolve_sort_arrays(batch, columns)?.iter().enumerate() {
+        let mut order: Vec<u32> = (0..batch.num_rows() as u32).collect();
+        let compare = |a: u32, b: u32| compare_array_values(array.as_ref(), a as usize, b as usize);
+        order.sort_by(|&a, &b| compare(a, b));
+        let mut ranks = vec![0_u64; order.len()];
+        for pair in order.windows(2) {
+            let step = u64::from(compare(pair[0], pair[1]) != Ordering::Equal);
+            ranks[pair[1] as usize] = ranks[pair[0] as usize] + step;
+        }
+        let highest = order.last().map_or(0, |&i| ranks[i as usize]).max(1);
+        for (key, rank) in keys.iter_mut().zip(ranks) {
+            let scaled = rank * ((1 << RANK_BITS) - 1) / highest;
+            for bit in 0..RANK_BITS {
+                *key |= ((scaled >> bit) & 1) << (bit * stride + (stride - 1 - offset as u32));
+            }
+        }
+    }
+    let mut order: Vec<u32> = (0..batch.num_rows() as u32).collect();
+    order.sort_by_key(|&i| keys[i as usize]);
+    take_rows(batch, order)
+}
+
+fn resolve_sort_arrays(batch: &RecordBatch, sort_columns: &[String]) -> Result<Vec<ArrayRef>> {
+    let schema = batch.schema();
+    sort_columns
+        .iter()
+        .map(|col_name| {
+            let idx = schema.index_of(col_name).map_err(|_| {
+                Error::Config(format!(
+                    "sort column `{col_name}` missing from Arrow schema"
+                ))
+            })?;
+            Ok(Arc::clone(batch.column(idx)))
+        })
+        .collect()
+}
+
+fn take_rows(batch: &RecordBatch, order: Vec<u32>) -> Result<RecordBatch> {
+    let schema = batch.schema();
     let indices = UInt32Array::from(order);
     let mut sorted_cols: Vec<ArrayRef> = Vec::with_capacity(batch.num_columns());
     for col in batch.columns() {
@@ -986,7 +1044,7 @@ where
         .map_or(Ordering::Equal, |v| f(v.value(a), v.value(b)))
 }
 
-fn write_parquet_candidate(
+pub(crate) fn write_parquet_candidate(
     batch: &RecordBatch,
     out_path: &Path,
     spec: &LayoutCandidateSpec,
@@ -1024,10 +1082,10 @@ static NEXT_TEMP_DIR_ID: AtomicU64 = AtomicU64::new(0);
 
 /// RAII guard that removes its temporary candidate workspace on drop (including
 /// early error returns or panics).
-struct TempDirGuard(PathBuf);
+pub(crate) struct TempDirGuard(PathBuf);
 
 impl TempDirGuard {
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.0
     }
 }
@@ -1038,7 +1096,7 @@ impl Drop for TempDirGuard {
     }
 }
 
-fn create_temp_work_dir() -> Result<TempDirGuard> {
+pub(crate) fn create_temp_work_dir() -> Result<TempDirGuard> {
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -1170,6 +1228,12 @@ pub fn render_optimize_terminal(report: &OptimizeReport) -> String {
         if let Some(ref saved) = report.written_output_path {
             let _ = writeln!(out, "Wrote optimized Parquet file to: {saved}");
         }
+    } else if !report.candidates.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nNo layout recommended: query results changed when rows were reordered. \
+             If the query uses LIMIT, add an ORDER BY so its result is well defined."
+        );
     }
 
     if !report.cost_projections.is_empty() {
@@ -1202,7 +1266,7 @@ pub fn render_optimize_terminal(report: &OptimizeReport) -> String {
     out
 }
 
-fn truncate_str(s: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_str(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         return s.to_string();
     }
@@ -1412,6 +1476,62 @@ mod tests {
         assert!(winner.rtt_delta_ms <= 0);
         let rendered = render_optimize_terminal(&report);
         assert!(rendered.contains(&format!("~{}ms", winner.projected_s3_rtt_ms)));
+    }
+
+    #[test]
+    fn zorder_keeps_every_row_and_tightens_ranges_on_both_columns() {
+        use arrow_array::{Int64Array, StringArray};
+        use arrow_schema::{Field, Schema};
+        let n = 4_096_i64;
+        let a: Vec<i64> = (0..n).map(|i| (i * 1_103) % n).collect();
+        let b: Vec<Option<String>> = (0..n)
+            .map(|i| (i % 97 != 0).then(|| format!("{:05}", (i * 2_741) % n)))
+            .collect();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(a)),
+                Arc::new(StringArray::from(b)),
+            ],
+        )
+        .unwrap();
+        let cols = ["a".to_string(), "b".to_string()];
+        let z = sort_record_batch_zorder(&batch, &cols).unwrap();
+        let by_a = |rb: &RecordBatch| sort_record_batch(rb, &cols[..1]).unwrap();
+        assert_eq!(by_a(&z), by_a(&batch), "rows must be a permutation");
+
+        // Row groups a point lookup must read, out of 16.
+        let touched = |rb: &RecordBatch, col: usize| {
+            let sorted = sort_record_batch(rb, &cols[col..=col]).unwrap();
+            let probe = sorted.column(col).slice(1_000, 1);
+            (0..16)
+                .filter(|g| {
+                    let chunk = rb.slice(g * 256, 256);
+                    let chunk = sort_record_batch(&chunk, &cols[col..=col]).unwrap();
+                    let valid = 256 - chunk.column(col).null_count();
+                    let ends = concat_batches(
+                        &chunk.schema(),
+                        &[
+                            chunk.slice(0, 1),
+                            sorted.slice(1_000, 1),
+                            chunk.slice(valid - 1, 1),
+                        ],
+                    )
+                    .unwrap();
+                    assert_eq!(ends.column(col).slice(1, 1).as_ref(), probe.as_ref());
+                    let c = ends.column(col).as_ref();
+                    compare_array_values(c, 0, 1).is_le() && compare_array_values(c, 1, 2).is_le()
+                })
+                .count()
+        };
+        let sorted = sort_record_batch(&batch, &cols).unwrap();
+        assert!(touched(&sorted, 1) >= 14, "sorting by a leaves b scattered");
+        assert!(touched(&z, 0) <= 6 && touched(&z, 1) <= 6);
+        assert!(sort_record_batch_zorder(&batch, &vec!["a".to_string(); 5]).is_err());
     }
 
     #[test]

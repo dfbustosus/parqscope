@@ -46,9 +46,9 @@ This roadmap tracks the evolution of `parqscope` chronologically across released
 - **Expanded Engine Adapters:** First-class auto-detected adapters for Apache Spark (`pyspark` / `spark-sql`) and Trino CLI (delivered in Unreleased); remaining: Velox/Presto native adapters and Apache Arrow C++/Go readers.
 - **Iceberg v3 & Delta Deletion Vectors:** Fine-grained Puffin stats, Iceberg v3 Deletion Vector (DV) bitmap attribution (delivered in Unreleased), and Delta UniForm / Liquid Clustering layout diagnostics (delivered in Unreleased).
 - **Proxy Recording Enhancements:** Optional local disk caching mode, HTTP/2 multiplexing telemetry in `parqscope proxy`, and multi-bucket S3/R2/GCS cost rollups.
-- **Leaderboard & Studio Evolution:** Engine version-over-version regression timelines on the Open Engine I/O Leaderboard, Z-order / Hilbert curve candidates in `parqscope optimize`, and CSV / JSONL summary exporters.
+- **Leaderboard & Studio Evolution:** Engine version-over-version regression timelines on the Open Engine I/O Leaderboard, Z-order for single-query `parqscope optimize` (delivered for `--workload` in Unreleased), Hilbert curve candidates, and CSV / JSONL summary exporters.
 
 ## v1.0 — Long-Term Schema & Library Stability (Planned)
 
 - Formal `TraceReport` v1 stability guarantee backed by `cargo-semver-checks` across the Rust library (`default-features = false`), Python SDK, MCP tool contracts, and GitHub Action inputs/outputs.
-- Multi-query workload optimization (`parqscope optimize --workload queries.sql`) finding Pareto-optimal Parquet layouts across mixed analytical and point-lookup query suites.
+- Multi-query workload optimization (`parqscope optimize --workload queries.sql`): delivered in Unreleased. Remaining: directories as input and MCP support.

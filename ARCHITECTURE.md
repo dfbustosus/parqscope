@@ -69,6 +69,7 @@ flowchart LR
 | `src/analyze/` | Sweep-line interval union and overlap analysis (`intervals.rs`), structural byte attribution and coalescing gap computation (`metrics.rs`), Iceberg/Delta/Hive classification (`lakehouse.rs`), 22-rule diagnostic linter (`diagnostics.rs`), and baseline diffing (`diff.rs`). |
 | `src/engines/` | Host engine discovery (`detect.rs`) and cold-execution adapters (`runners.rs`) for DuckDB, Polars, Apache DataFusion, PyArrow, ClickHouse, Spark, Trino, arbitrary `--cmd`, and the zero-dependency wire-only `BuiltinProbe`. |
 | `src/optimize.rs` | Counterfactual Parquet physical layout optimizer (`parqscope optimize` / `advise`): SQL `WHERE` sort-key inference, pure-Rust Arrow sorting, codec/row-group/Bloom candidate materialization, re-tracing with SHA-256 parity verification, and S3/R2/GCS USD cost modeling. |
+| `src/workload.rs` | Multi-query layout optimizer (`optimize --workload`): parses weighted SQL files, compares sort and Z-order row orders across all queries, tunes the best one, and reports per-query regressions. |
 | `src/gates.rs` | Declarative multi-metric `SloPolicy` parser, baseline regression gate evaluator (`evaluate_gate`), and `assert_gate_passes` helper for `cargo test`. |
 | `src/config.rs` | Zero-dependency `parqscope.toml` parser with `[defaults]` and named `[profiles.<name>]` inheritance (`ParqscopeConfig`). |
 | `src/report/` | Deterministic exporters: terminal block heatmaps, dark/light SVG cards, offline HTML, Markdown, sticky GitHub PR comments (`<!-- parqscope-ci-gate -->`), JUnit XML, and SARIF 2.1.0. |

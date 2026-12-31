@@ -254,6 +254,26 @@ class TestCliInvocationBuilders(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--net-profile") + 1], "s3-cross-region")
         self.assertEqual(cmd[cmd.index("--out") + 1], "optimized.parquet")
 
+    def test_optimize_workload_builds_expected_cli_args(self) -> None:
+        captured: List[List[str]] = []
+
+        def fake_run(cmd: List[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            captured.append(cmd)
+            Path(cmd[cmd.index("--json") + 1]).write_text('{"recommended_index": null}', encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with mock.patch("parqscope.api.subprocess.run", side_effect=fake_run):
+            report = ps.optimize_workload(
+                "a.parquet", "queries.sql", engine="duckdb", codecs=["zstd"], out="b.parquet", binary="/fake/parqscope"
+            )
+        self.assertIsNone(report["recommended_index"])
+        cmd = captured[0]
+        self.assertEqual(cmd[:5], ["/fake/parqscope", "optimize", "a.parquet", "--workload", "queries.sql"])
+        self.assertEqual(cmd[cmd.index("--codecs") + 1], "zstd")
+        self.assertEqual(cmd[cmd.index("--out") + 1], "b.parquet")
+        self.assertNotIn("--sort-by", cmd)
+        self.assertNotIn("--query", cmd)
+
     def test_optimize_raises_parqscope_error_on_nonzero_exit(self) -> None:
         def fake_run(cmd: List[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="sort column missing")

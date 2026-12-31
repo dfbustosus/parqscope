@@ -84,6 +84,7 @@ parqscope run https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_20
 | Audit a file's layout | `parqscope data.parquet` |
 | See what a query downloads | `parqscope run data.parquet --query "SELECT ..."` |
 | Find a cheaper layout for a query | `parqscope optimize data.parquet --query "SELECT ..."` |
+| Find one layout for all your queries | `parqscope optimize data.parquet --workload queries.sql` |
 | Watch live S3 / R2 / GCS traffic | `parqscope proxy https://s3.us-east-1.amazonaws.com` |
 | Fail a PR that increases egress | `parqscope init-ci` |
 | Explore visually | add `--ui` (browser) or `--tui` (terminal) |
@@ -234,6 +235,19 @@ parqscope optimize shuffled.parquet \
   --query "SELECT COUNT(*), SUM(amount) FROM data WHERE event_date = 20250115" \
   --engine duckdb --codecs snappy,lz4,gzip --bloom \
   --queries-per-day 10000 --out optimized.parquet --card before-after.svg
+```
+
+**Many queries, one file.** Sorting for one query can make another slower. `--workload` measures every query on every candidate layout, including Z-order, and tells you if any query gets worse. On the NYC taxi file, for "pickups at one location" and "trips in one hour" with DuckDB:
+
+```text
+$ parqscope optimize yellow_tripdata_2024-01.parquet --workload queries.sql --engine duckdb
+
+  LAYOUT                                                    AVG / QUERY    DELTA   WORSE
+    original file                                            10.331 MiB
+  ★ zorder(PULocationID,tpep_pickup_datetime)+zstd+rg46322    2.054 MiB   -80.1%     0/2
+    sorted(tpep_pickup_datetime)+zstd+rg92644                 3.963 MiB   -61.6%     1/2
+    sorted(PULocationID)+zstd+rg92644                         9.758 MiB    -5.5%     1/2
+    sorted(PULocationID,tpep_pickup_datetime)+zstd+rg92644   18.723 MiB   +81.2%     1/2
 ```
 
 ### 5. Passive live S3, Cloudflare R2, GCS & Lakehouse X-Ray (`parqscope proxy`)

@@ -19,6 +19,7 @@
 //! - [`remote`]: Inspects and traces public or presigned `https://` Parquet objects in place.
 //! - [`report`]: Terminal block-heatmap, dark/light SVG cards, Markdown, PR comments,
 //!   offline HTML, JUnit XML, and SARIF 2.1.0 exporters.
+//! - [`workload`]: Finds one physical layout for a whole set of weighted queries.
 //! - [`prelude`]: Ergonomic re-exports for Rust library embedders and integration tests.
 
 pub mod analyze;
@@ -38,6 +39,7 @@ pub mod server;
 pub mod synth;
 pub mod trace;
 pub mod ui;
+pub mod workload;
 
 #[cfg(feature = "cli")]
 pub mod cli;

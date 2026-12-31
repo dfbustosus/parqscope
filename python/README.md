@@ -71,6 +71,15 @@ print(
 )
 ```
 
+To find one layout for many queries, put them in a `;`-separated SQL file and call `optimize_workload`:
+
+```python
+report = ps.optimize_workload("sales.parquet", "queries.sql", engine="duckdb", out="optimized.parquet")
+if report["recommended_index"] is not None:
+    best = report["candidates"][report["recommended_index"]]
+    print(f"{best['bytes_reduction_pct']:.1f}% less per query, worse for: {best['regressed_queries']}")
+```
+
 ## Zero-Install Demo (`demo`)
 
 ```python
