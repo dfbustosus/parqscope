@@ -1,6 +1,7 @@
 //! Command-line interface definition and dispatch for `parqscope`.
 
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
 
@@ -14,10 +15,12 @@ use crate::mcp::run_mcp_stdio;
 use crate::optimize::{render_optimize_terminal, run_optimize, CodecChoice, OptimizeOptions};
 use crate::parquet_map::decode_parquet_file;
 use crate::proxy::{build_proxy_trace_report, ReverseProxy};
+use crate::remote::{fetch_remote_map, trace_remote_query, RemoteParquet};
 use crate::report::{
-    render_comparison_terminal, render_diff_terminal, render_html_report, render_inspect_terminal,
-    render_junit_xml, render_markdown_report, render_pr_comment, render_sarif_json,
-    render_summary_csv, render_summary_jsonl, render_svg_card, render_trace_terminal, CardTheme,
+    render_comparison_terminal, render_diff_terminal, render_html_report, render_inspect_findings,
+    render_inspect_terminal, render_junit_xml, render_markdown_report, render_pr_comment,
+    render_remote_inspect_terminal, render_sarif_json, render_summary_csv, render_summary_jsonl,
+    render_svg_card, render_trace_terminal, CardTheme,
 };
 use crate::runner::{run_demo, trace_query, write_init_ci, TraceRunOptions};
 use crate::server::ParquetServer;
@@ -66,10 +69,34 @@ pub struct Cli {
     pub command: Option<Commands>,
 }
 
+impl Cli {
+    /// Parses process arguments, accepting `parqscope <file-or-url>` as shorthand for
+    /// `parqscope inspect <file-or-url>`.
+    pub fn parse_args() -> Self {
+        Self::parse_from(expand_shorthand(std::env::args_os().collect()))
+    }
+}
+
+fn expand_shorthand(mut args: Vec<OsString>) -> Vec<OsString> {
+    let is_target = args.get(1).and_then(|a| a.to_str()).is_some_and(|first| {
+        let is_command = first == "help"
+            || Cli::command()
+                .get_subcommands()
+                .any(|c| c.get_name() == first || c.get_all_aliases().any(|a| a == first));
+        let looks_like_parquet =
+            first.contains("://") || first.to_ascii_lowercase().ends_with(".parquet");
+        !first.starts_with('-') && !is_command && looks_like_parquet
+    });
+    if is_target {
+        args.insert(1, "inspect".into());
+    }
+    args
+}
+
 /// Arguments for `parqscope run`.
 #[derive(Debug, Args)]
 pub struct RunArgs {
-    /// Path to a `.parquet` file or directory of Parquet files.
+    /// Parquet file, directory of Parquet files, or URL of one file (`https://`, `s3://`, `gs://`, `hf://`).
     pub path: PathBuf,
     /// SQL query string or path to a `.sql` file (`FROM data` or `{{url}}`).
     #[arg(short, long)]
@@ -164,7 +191,7 @@ pub struct RunArgs {
 /// Top-level `parqscope` subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Run a SQL query against a local Parquet file/dir over a traced loopback HTTP Range server.
+    /// Run a SQL query against a Parquet file, directory, or URL and trace every HTTP Range request.
     Run(Box<RunArgs>),
 
     /// Reproduce the flagship sorted-vs-shuffled Parquet HTTP download experiment locally.
@@ -258,9 +285,9 @@ pub enum Commands {
         seed: u64,
     },
 
-    /// Inspect static byte layout, row groups, page indexes, and Bloom filters of a Parquet file.
+    /// Inspect the layout of a Parquet file or URL and lint it (reads only metadata over HTTP).
     Inspect {
-        /// Path to a local `.parquet` file.
+        /// Parquet file, or URL of one (`https://`, `s3://`, `gs://`, `hf://`).
         path: PathBuf,
         /// Output raw decoded `ParquetFileMap` as JSON.
         #[arg(long)]
@@ -523,11 +550,15 @@ async fn dispatch_command(
             Ok(())
         }
         Commands::Inspect { path, json } => {
+            if let Some(remote) = parse_remote(&path)? {
+                return Box::pin(run_remote_inspect(&path, &remote, json)).await;
+            }
             let map = decode_parquet_file(&path)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&map)?);
             } else {
                 print!("{}", render_inspect_terminal(&map));
+                print!("{}", render_inspect_findings(&map, &path.to_string_lossy()));
             }
             Ok(())
         }
@@ -606,6 +637,14 @@ async fn dispatch_command(
             } = *boxed;
             let summary_format = parse_summary_format(&format)?;
             let sql = resolve_query_arg(&query)?;
+            let remote = parse_remote(&path)?;
+            if remote.is_some()
+                && (net_profile.is_some() || latency_ms.is_some() || bandwidth_mbps.is_some())
+            {
+                return Err(Error::Config(
+                    "--net-profile, --latency-ms, and --bandwidth-mbps simulate a network for local files; a URL is traced over the real one".into(),
+                ));
+            }
             let effective_engines: Vec<String> = if !engine.is_empty() {
                 engine
             } else if let Some(ref cfg_engine) = profile_cfg.engine {
@@ -649,7 +688,10 @@ async fn dispatch_command(
             let multi_engine = engine_targets.len() > 1;
             let mut reports: Vec<TraceReport> = Vec::with_capacity(engine_targets.len());
 
-            for target in engine_targets {
+            let engine_count = engine_targets.len();
+            let mut engine_failures: Vec<(&'static str, Error)> = Vec::new();
+
+            'engines: for target in engine_targets {
                 let engine_kind = target.kind;
                 let engine_label = target.display_name();
                 let run_label = match (&label, multi_engine) {
@@ -659,7 +701,7 @@ async fn dispatch_command(
                 };
                 let mut runs = Vec::with_capacity(repeats);
                 for _ in 0..repeats {
-                    let rep = trace_query(&TraceRunOptions {
+                    let opts = TraceRunOptions {
                         path: path.clone(),
                         query: sql.clone(),
                         engine: engine_kind,
@@ -668,9 +710,20 @@ async fn dispatch_command(
                         net_profile: profile.clone(),
                         verify_results: effective_verify,
                         clickhouse_read_method: target.clickhouse_read_method,
-                    })
-                    .await?;
-                    runs.push(rep);
+                    };
+                    let traced = match &remote {
+                        Some(remote) => Box::pin(trace_remote_query(remote, &opts)).await,
+                        None => trace_query(&opts).await,
+                    };
+                    match traced {
+                        Ok(report) => runs.push(report),
+                        // One engine rejecting the query must not discard the others' results.
+                        Err(err) if multi_engine => {
+                            engine_failures.push((engine_label, err));
+                            continue 'engines;
+                        }
+                        Err(err) => return Err(err),
+                    }
                 }
                 if runs.len() > 1 {
                     runs.sort_by_key(|r| r.analysis.total_bytes_downloaded);
@@ -705,7 +758,19 @@ async fn dispatch_command(
                 }
             }
 
+            if reports.is_empty() {
+                if let Some((_, err)) = engine_failures.into_iter().next() {
+                    return Err(err);
+                }
+                return Err(Error::Config("no engine selected".into()));
+            }
             emit_human_or_summary(&reports, summary_format, multi_engine)?;
+            for (name, err) in &engine_failures {
+                eprintln!(
+                    "\n{name} failed: {}",
+                    concise_engine_error(&err.to_string())
+                );
+            }
 
             // Cross-engine result checksum parity check when --verify-results is active.
             let mut parity_failed = false;
@@ -869,6 +934,16 @@ async fn dispatch_command(
                     ));
                 }
             }
+            if !engine_failures.is_empty() {
+                let names: Vec<&str> = engine_failures.iter().map(|(n, _)| *n).collect();
+                return Err(Error::Engine {
+                    engine: names.join(", "),
+                    message: format!(
+                        "{} of {engine_count} engines failed; the results above cover the rest",
+                        engine_failures.len()
+                    ),
+                });
+            }
             Ok(())
         }
         Commands::Demo {
@@ -899,6 +974,11 @@ async fn dispatch_command(
             print!(
                 "{}",
                 render_comparison_terminal(&reports, Some("event_date"))
+            );
+            println!(
+                "\nSame rows, same query: only the sort order differs. Try your own data:\n  \
+                 parqscope data.parquet                          audit a file's layout\n  \
+                 parqscope run data.parquet --query \"SELECT ...\"  trace a query (paths or https:// URLs)"
             );
 
             if let Some(p) = card {
@@ -1239,6 +1319,41 @@ async fn dispatch_command(
     }
 }
 
+/// Picks the line that explains a failure out of a multi-line engine traceback.
+fn concise_engine_error(message: &str) -> &str {
+    message
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| line.contains("Error: ") || line.contains("error: "))
+        .or_else(|| message.lines().next())
+        .unwrap_or(message)
+}
+
+fn parse_remote(path: &Path) -> Result<Option<RemoteParquet>> {
+    path.to_str().map_or(Ok(None), RemoteParquet::parse)
+}
+
+async fn run_remote_inspect(path: &Path, remote: &RemoteParquet, json: bool) -> Result<()> {
+    let fetched = fetch_remote_map(remote).await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&fetched.map)?);
+        return Ok(());
+    }
+    print!(
+        "{}",
+        render_remote_inspect_terminal(&fetched, &remote.display_url())
+    );
+    // Never echo presigned credentials back to the terminal or CI logs.
+    let target = if remote.has_secrets() {
+        "<url>".into()
+    } else {
+        path.to_string_lossy()
+    };
+    print!("{}", render_inspect_findings(&fetched.map, &target));
+    Ok(())
+}
+
 struct ProxyCmdArgs {
     upstream: String,
     port: u16,
@@ -1345,6 +1460,11 @@ struct OptimizeCmdArgs {
 }
 
 async fn run_optimize_cmd(args: OptimizeCmdArgs) -> Result<()> {
+    if parse_remote(&args.path)?.is_some() {
+        return Err(Error::Config(
+            "`optimize` rewrites the file, so it needs a local copy: download it first (e.g. `curl -LO <url>`)".into(),
+        ));
+    }
     let resolved_query = resolve_query_arg(&args.query)?;
     let engine_kind = if args.cmd.is_some() {
         EngineKind::Custom
@@ -1708,6 +1828,43 @@ mod tests {
             size < 8192,
             "run_cli future is too large ({size} bytes) — box heavy subcommand futures"
         );
+    }
+
+    #[test]
+    fn engine_tracebacks_are_reduced_to_their_cause() {
+        let traceback = "engine `x` error: Traceback (most recent call last):\n  File \"a\"\nValueError: No field named foo.\nValid fields are bar.";
+        assert_eq!(
+            concise_engine_error(traceback),
+            "ValueError: No field named foo."
+        );
+        assert_eq!(concise_engine_error("not installed"), "not installed");
+    }
+
+    #[test]
+    fn bare_file_or_url_is_shorthand_for_inspect() {
+        let expand = |args: &[&str]| -> Vec<String> {
+            expand_shorthand(args.iter().map(OsString::from).collect())
+                .into_iter()
+                .map(|a| a.into_string().unwrap())
+                .collect()
+        };
+        assert_eq!(
+            expand(&["parqscope", "a.parquet", "--json"]),
+            ["parqscope", "inspect", "a.parquet", "--json"]
+        );
+        assert_eq!(
+            expand(&["parqscope", "https://h/x"]),
+            ["parqscope", "inspect", "https://h/x"]
+        );
+        for unchanged in [
+            &["parqscope"][..],
+            &["parqscope", "run", "a.parquet"],
+            &["parqscope", "advise", "a.parquet"],
+            &["parqscope", "--ui"],
+            &["parqscope", "typo"],
+        ] {
+            assert_eq!(expand(unchanged), unchanged);
+        }
     }
 
     #[test]
