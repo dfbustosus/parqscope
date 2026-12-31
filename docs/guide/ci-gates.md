@@ -50,7 +50,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - id: gate
-        uses: dfbustosus/parqscope@v0.3.1
+        uses: dfbustosus/parqscope@v0.3.2
         with:
           file: data/sales.parquet
           query: "SELECT COUNT(*), SUM(amount) FROM data WHERE event_date = 20250115"
@@ -158,7 +158,7 @@ Block layout regressions locally before code even reaches CI. Add `parqscope-gat
 ```yaml
 repos:
   - repo: https://github.com/dfbustosus/parqscope
-    rev: v0.3.1
+    rev: v0.3.2
     hooks:
       - id: parqscope-gate
         args:
