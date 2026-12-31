@@ -21,7 +21,7 @@ use crate::report::{
 };
 use crate::runner::{run_demo, trace_query, write_init_ci, TraceRunOptions};
 use crate::server::ParquetServer;
-use crate::synth::{generate_parquet, SynthConfig, SynthLayout, DEFAULT_DEMO_QUERY};
+use crate::synth::{generate_synth, SynthConfig, SynthLayout, DEFAULT_DEMO_QUERY};
 use crate::trace::{
     encode_share_token, load_trace_json, save_trace_json, trace_report_json_schema, NetworkProfile,
     TraceReport,
@@ -237,11 +237,11 @@ pub enum Commands {
         format: String,
     },
 
-    /// Generate a deterministic synthetic Parquet file for benchmarking and layout testing.
+    /// Generate a deterministic synthetic Parquet file or Hive directory for benchmarking.
     Synth {
-        /// Output `.parquet` file path.
+        /// Output `.parquet` file path, or a directory when `--layout hive`.
         out: PathBuf,
-        /// Layout preset (`sorted`, `shuffled`, `clustered`, `no-page-index`, `with-bloom`, `wide`).
+        /// Layout preset (`sorted`, `shuffled`, `clustered`, `no-page-index`, `with-bloom`, `wide`, `nested`, `hive`).
         #[arg(long, default_value = "sorted")]
         layout: String,
         /// Total logical rows to generate.
@@ -540,7 +540,7 @@ async fn dispatch_command(
             seed,
         } => {
             let layout_enum = SynthLayout::parse(&layout)?;
-            generate_parquet(
+            generate_synth(
                 &out,
                 &SynthConfig {
                     rows,
@@ -550,16 +550,25 @@ async fn dispatch_command(
                     seed,
                 },
             )?;
-            let map = decode_parquet_file(&out)?;
-            println!(
-                "Generated {} ({}, {} rows, {} row groups, {} columns, layout={})",
-                out.display(),
-                crate::report::format_bytes(map.file_size),
-                map.num_rows,
-                map.num_row_groups,
-                map.num_columns,
-                layout_enum.as_str()
-            );
+            if layout_enum.is_directory() {
+                println!(
+                    "Generated Hive directory {} ({} rows, layout={})",
+                    out.display(),
+                    rows,
+                    layout_enum.as_str()
+                );
+            } else {
+                let map = decode_parquet_file(&out)?;
+                println!(
+                    "Generated {} ({}, {} rows, {} row groups, {} columns, layout={})",
+                    out.display(),
+                    crate::report::format_bytes(map.file_size),
+                    map.num_rows,
+                    map.num_row_groups,
+                    map.num_columns,
+                    layout_enum.as_str()
+                );
+            }
             Ok(())
         }
         Commands::Run(boxed) => {

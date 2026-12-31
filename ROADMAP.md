@@ -21,7 +21,7 @@ This roadmap tracks the evolution of `parqscope` chronologically across released
 
 ## v0.2.4 — Leaderboard suites, ClickHouse read-method presets & PyArrow parity (Delivered)
 
-- **Leaderboard:** Seeded `point-lookup-bloom`, `wide-projection`, and `limit-early-stop` with verified 1M-row traces.
+- **Leaderboard:** Seeded `point-lookup-bloom`, `wide-projection`, and `limit-early-stop` with verified 1M-row traces. Unreleased: `nested-struct` and `multi-file-partition`.
 - **ClickHouse / PyArrow:** `read` vs `threadpool` comparison presets, and PyArrow `--verify-results` now captures projection and `LIMIT` rows.
 
 ## v0.2.3 — First-run UX, CSV/JSONL export, ZSTD, TUI cards & Iceberg v3 attribution (Delivered)

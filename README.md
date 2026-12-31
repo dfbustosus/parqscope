@@ -219,7 +219,7 @@ parqscope view trace-a.json trace-b.json --ui
 parqscope view trace-a.json trace-b.json --tui
 parqscope view trace-a.json trace-b.json --card diff.svg --html report.html
 
-# Generate deterministic benchmark layouts: sorted | shuffled | clustered | no-page-index | with-bloom | wide
+# Generate deterministic benchmark layouts: sorted | shuffled | clustered | no-page-index | with-bloom | wide | nested | hive
 parqscope synth out.parquet --layout sorted --rows 1048576 --row-group-rows 32768 --compression snappy
 
 # Shell completions & Unix man page
@@ -478,7 +478,7 @@ assert_eq!(report.analysis.category_breakdown.total(), report.analysis.total_byt
 
 ## Community, Leaderboard & Stability
 
-- **Open Benchmark Leaderboard:** Submit reproducible engine comparisons via PR to [`benchmarks/submissions/`](benchmarks/submissions/) (auto-verified by `scripts/verify_submission.py`) and browse live results at [dfbustosus.github.io/parqscope/leaderboard/](https://dfbustosus.github.io/parqscope/leaderboard/). Seeded suites: `sorted-vs-shuffled-1m`, `point-lookup-bloom`, `wide-projection`, and `limit-early-stop`.
+- **Open Benchmark Leaderboard:** Submit reproducible engine comparisons via PR to [`benchmarks/submissions/`](benchmarks/submissions/) (auto-verified by `scripts/verify_submission.py`) and browse live results at [dfbustosus.github.io/parqscope/leaderboard/](https://dfbustosus.github.io/parqscope/leaderboard/). Seeded suites: `sorted-vs-shuffled-1m`, `point-lookup-bloom`, `wide-projection`, `limit-early-stop`, `nested-struct`, and `multi-file-partition`.
 - **Canonical JSON Schema:** Inspect [`docs/schema.json`](docs/schema.json) or run `parqscope --schema`. Additive fields inside `schema_version: "1"` preserve backward compatibility; breaking changes bump `schema_version`.
 - **Discussions & starter tasks:** Ask questions in [GitHub Discussions](https://github.com/dfbustosus/parqscope/discussions) and pick up a scoped task from [Good First Issues](docs/contributing/good-first-issues.md).
 - **Contributing:** Run `./scripts/check.sh` locally to execute formatting, strict clippy across feature matrices, full Rust & Python SDK tests, `cargo doc -D warnings`, example compilation, JSON Schema diff verification, Criterion bench compilation, and end-to-end CLI/MCP/Python contract tests. See [`CONTRIBUTING.md`](CONTRIBUTING.md), [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md), [`ROADMAP.md`](ROADMAP.md), and [`SECURITY.md`](SECURITY.md).

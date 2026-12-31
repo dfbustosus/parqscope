@@ -117,7 +117,7 @@ parqscope inspect sales.parquet
 parqscope view trace-a.json trace-b.json --ui
 parqscope view trace-a.json trace-b.json --card diff.svg --html report.html
 
-# Generate deterministic benchmark layouts (sorted, shuffled, clustered, no-page-index, with-bloom, wide)
+# Generate deterministic benchmark layouts (sorted, shuffled, clustered, no-page-index, with-bloom, wide, nested, hive)
 parqscope synth bench.parquet --layout wide --rows 262144 --row-group-rows 16384 --compression snappy
 ```
 

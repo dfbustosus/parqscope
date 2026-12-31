@@ -61,6 +61,18 @@ jobs:
             --query "SELECT * FROM data LIMIT 100" \
             --engine duckdb --engine polars --engine datafusion --engine pyarrow \
             --label limit --json bench_limit.json
+      - name: Trace nested-struct and Hive partition suites
+        run: |
+          ./target/release/parqscope synth bench_nested.parquet --layout nested --rows 1048576 --row-group-rows 32768
+          ./target/release/parqscope synth bench_hive --layout hive --rows 1048576 --row-group-rows 32768
+          ./target/release/parqscope run bench_nested.parquet \
+            --query "SELECT order_id, event_date, amount FROM data" \
+            --engine duckdb --engine polars --engine datafusion --engine pyarrow \
+            --label nested --verify-results --json bench_nested.json
+          ./target/release/parqscope run bench_hive \
+            --query "SELECT COUNT(*), SUM(amount) FROM data WHERE event_date = 20250115" \
+            --engine duckdb --engine polars --engine datafusion --engine pyarrow \
+            --label hive --verify-results --json bench_hive.json
       - name: Verify existing leaderboard submissions
         run: python scripts/verify_submission.py benchmarks/submissions/*.json
       - uses: actions/upload-artifact@v4
@@ -75,3 +87,5 @@ jobs:
             bench_bloom.json
             bench_wide.json
             bench_limit.json
+            bench_nested.json
+            bench_hive.json

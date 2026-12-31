@@ -16,12 +16,7 @@ Welcome! These scoped, self-contained tasks are great ways to make your first co
 
 ## 4. Benchmark Suites (`benchmarks/submissions/`)
 
-> Seeded suites now include `sorted-vs-shuffled-1m`, `point-lookup-bloom`, `wide-projection`, and `limit-early-stop`.
-
-Run and submit verified multi-engine traces (validated automatically by `scripts/verify_submission.py`):
-
-- **`nested-struct`:** Trace a nested/list Parquet schema and compare projection pruning across engines.
-- **`multi-file-partition`:** Trace a Hive-partitioned directory and measure file-level pruning.
+> Seeded suites now include `sorted-vs-shuffled-1m`, `point-lookup-bloom`, `wide-projection`, `limit-early-stop`, `nested-struct`, and `multi-file-partition`. Additional engine versions and layouts are welcome as new JSON submissions.
 
 ## 5. Reporting, TUI & Ergonomics (`src/report/`, `src/tui/`)
 

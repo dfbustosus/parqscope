@@ -35,6 +35,8 @@ pub struct RunSpec {
     pub clickhouse_read_method: Option<ClickHouseReadMethod>,
     /// True when the traced path is a directory dataset rather than a single file.
     pub directory_dataset: bool,
+    /// HTTP URLs of every Parquet object in a directory dataset.
+    pub file_urls: Vec<String>,
 }
 
 /// Executes the configured query engine against `spec.url` and returns [`EngineMetadata`].
@@ -117,12 +119,12 @@ async fn run_duckdb_cli(
     spec: &RunSpec,
 ) -> Result<EngineMetadata> {
     let query = resolve_sql_url(&spec.query, &spec.url);
+    let source = duckdb_parquet_source(spec);
     let script = format!(
         "SET enable_object_cache=false;\n\
          SET enable_http_metadata_cache=false;\n\
-         CREATE OR REPLACE VIEW data AS SELECT * FROM read_parquet('{}');\n\
-         {query};",
-        escape_sql_single(&spec.url)
+         CREATE OR REPLACE VIEW data AS SELECT * FROM read_parquet({source});\n\
+         {query};"
     );
     let started = Instant::now();
     let out = Command::new(bin)
@@ -149,8 +151,9 @@ async fn run_duckdb_python(
     spec: &RunSpec,
 ) -> Result<EngineMetadata> {
     let py_script = r#"
-import sys, duckdb
-url, query = sys.argv[1], sys.argv[2]
+import json, sys, duckdb
+url, query, urls_json = sys.argv[1], sys.argv[2], sys.argv[3]
+urls = json.loads(urls_json) or [url]
 con = duckdb.connect()
 for pragma in ("LOAD httpfs", "SET enable_object_cache=false", "SET enable_http_metadata_cache=false"):
     try:
@@ -161,16 +164,21 @@ for pragma in ("LOAD httpfs", "SET enable_object_cache=false", "SET enable_http_
                 con.execute("INSTALL httpfs; LOAD httpfs;")
             except Exception:
                 pass
-escaped = url.replace("'", "''")
-con.execute(f"CREATE VIEW data AS SELECT * FROM read_parquet('{escaped}')")
+if len(urls) == 1:
+    escaped = urls[0].replace("'", "''")
+    con.execute(f"CREATE VIEW data AS SELECT * FROM read_parquet('{escaped}')")
+else:
+    listed = ", ".join("'" + u.replace("'", "''") + "'" for u in urls)
+    con.execute(f"CREATE VIEW data AS SELECT * FROM read_parquet([{listed}])")
 rows = con.execute(query).fetchall()
 for r in rows:
     print(",".join("" if v is None else str(v) for v in r))
 "#;
     let query = resolve_sql_url(&spec.query, &spec.url);
+    let urls_json = dataset_urls_json(spec)?;
     let started = Instant::now();
     let out = Command::new(py)
-        .args(["-c", py_script, &spec.url, &query])
+        .args(["-c", py_script, &spec.url, &query, &urls_json])
         .output()
         .await
         .map_err(|e| Error::Engine {
@@ -193,18 +201,20 @@ async fn run_polars_python(
     spec: &RunSpec,
 ) -> Result<EngineMetadata> {
     let py_script = r#"
-import sys, polars as pl
-url, query = sys.argv[1], sys.argv[2]
-lf = pl.scan_parquet(url)
+import json, sys, polars as pl
+url, query, urls_json = sys.argv[1], sys.argv[2], sys.argv[3]
+urls = json.loads(urls_json) or [url]
+lf = pl.scan_parquet(urls if len(urls) > 1 else urls[0])
 ctx = pl.SQLContext(data=lf)
 df = ctx.execute(query).collect()
 for row in df.iter_rows():
     print(",".join("" if v is None else str(v) for v in row))
 "#;
     let query = resolve_sql_url(&spec.query, &spec.url);
+    let urls_json = dataset_urls_json(spec)?;
     let started = Instant::now();
     let out = Command::new(py)
-        .args(["-c", py_script, &spec.url, &query])
+        .args(["-c", py_script, &spec.url, &query, &urls_json])
         .output()
         .await
         .map_err(|e| Error::Engine {
@@ -272,7 +282,7 @@ key = "/".join(
     for seg in raw_key.split("/")
     if seg
 )
-s3_url = f"s3://{bucket}/{key}"
+s3_url = f"s3://{bucket}/{key}" if key else f"s3://{bucket}/"
 store = AmazonS3(
     bucket_name=bucket,
     region="us-east-1",
@@ -318,13 +328,15 @@ async fn run_pyarrow_python(
     // (zero duplicate footer downloads), row-group min/max pruning, column projection,
     // and row-level pyarrow.compute evaluation for COUNT(*)/SUM/MIN/MAX parity.
     let py_script = r#"
-import http.client, io, re, sys, urllib.parse
+import http.client, io, json, re, sys, urllib.parse
+import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 url, sql = sys.argv[1], sys.argv[2]
-parsed = urllib.parse.urlparse(url)
-path_q = parsed.path + (("?" + parsed.query) if parsed.query else "")
+urls = json.loads(sys.argv[3]) if len(sys.argv) > 3 else [url]
+if not urls:
+    urls = [url]
 
 class KeepAliveHttpRangeFile(io.RawIOBase):
     def __init__(self, parsed_url, req_path):
@@ -400,40 +412,43 @@ def stats_may_match(lo, hi, op, val):
     if op == ">=": return hi >= val
     return True
 
-f = KeepAliveHttpRangeFile(parsed, path_q)
-try:
-    pf = pq.ParquetFile(f)
-    schema_cols = [pf.schema_arrow.field(i).name for i in range(len(pf.schema_arrow))]
-    col_to_idx = {c: i for i, c in enumerate(schema_cols)}
-    sql_low = sql.lower()
-    if "select *" in sql_low:
-        cols = schema_cols
-    else:
-        cols = [c for c in schema_cols if re.search(rf"\b{re.escape(c.lower())}\b", sql_low)]
-        if not cols:
-            cols = None
+def read_filtered_table(file_url):
+    parsed = urllib.parse.urlparse(file_url)
+    path_q = parsed.path + (("?" + parsed.query) if parsed.query else "")
+    f = KeepAliveHttpRangeFile(parsed, path_q)
+    try:
+        pf = pq.ParquetFile(f)
+        schema_cols = [pf.schema_arrow.field(i).name for i in range(len(pf.schema_arrow))]
+        col_to_idx = {c: i for i, c in enumerate(schema_cols)}
+        sql_low = sql.lower()
+        if "select *" in sql_low:
+            cols = schema_cols
+        else:
+            cols = [c for c in schema_cols if re.search(rf"\b{re.escape(c.lower())}\b", sql_low)]
+            if not cols:
+                cols = None
 
-    filters = []
-    m_where = re.search(r"\bwhere\b(.+?)(?:\bgroup\s+by\b|\border\s+by\b|\blimit\b|$)", sql, re.I | re.S)
-    if m_where:
-        for clause in re.split(r"\band\b", m_where.group(1), flags=re.I):
-            mb = re.search(r"\b([A-Za-z_][A-Za-z0-9_]*)\s+between\s+(-?\d+)\s+and\s+(-?\d+)", clause, re.I)
-            if mb:
-                c, lo, hi = mb.group(1), int(mb.group(2)), int(mb.group(3))
-                if c in col_to_idx:
-                    filters.append((c, ">=", lo))
-                    filters.append((c, "<=", hi))
-                continue
-            mc = re.search(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*(=|!=|<=|>=|<|>)\s*(?:'([^']*)'|(-?\d+(?:\.\d+)?))", clause)
-            if mc:
-                c, op, sval, nval = mc.group(1), mc.group(2), mc.group(3), mc.group(4)
-                if c in col_to_idx:
-                    val = sval if sval is not None else (float(nval) if "." in nval else int(nval))
-                    filters.append((c, op, val))
+        filters = []
+        m_where = re.search(r"\bwhere\b(.+?)(?:\bgroup\s+by\b|\border\s+by\b|\blimit\b|$)", sql, re.I | re.S)
+        if m_where:
+            for clause in re.split(r"\band\b", m_where.group(1), flags=re.I):
+                mb = re.search(r"\b([A-Za-z_][A-Za-z0-9_]*)\s+between\s+(-?\d+)\s+and\s+(-?\d+)", clause, re.I)
+                if mb:
+                    c, lo, hi = mb.group(1), int(mb.group(2)), int(mb.group(3))
+                    if c in col_to_idx:
+                        filters.append((c, ">=", lo))
+                        filters.append((c, "<=", hi))
+                    continue
+                mc = re.search(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*(=|!=|<=|>=|<|>)\s*(?:'([^']*)'|(-?\d+(?:\.\d+)?))", clause)
+                if mc:
+                    c, op, sval, nval = mc.group(1), mc.group(2), mc.group(3), mc.group(4)
+                    if c in col_to_idx:
+                        val = sval if sval is not None else (float(nval) if "." in nval else int(nval))
+                        filters.append((c, op, val))
 
-    if cols is None and not filters and "count(" in sql_low:
-        print(pf.metadata.num_rows)
-    else:
+        if cols is None and not filters and "count(" in sql_low:
+            return None, pf.metadata.num_rows, cols, filters, schema_cols
+
         surviving_rgs = []
         for rg_i in range(pf.metadata.num_row_groups):
             rg = pf.metadata.row_group(rg_i)
@@ -454,39 +469,57 @@ try:
                 m = op_map[op](tbl[c], val)
                 mask = m if mask is None else pc.and_(mask, m)
             tbl = tbl.filter(mask)
+        return tbl, pf.metadata.num_rows, cols, filters, schema_cols
+    finally:
+        f.close()
 
-        m_sel = re.search(r"\bselect\b(.+?)\bfrom\b", sql, re.I | re.S)
-        if m_sel and "group by" not in sql_low and any(fn in m_sel.group(1).lower() for fn in ("count(", "sum(", "min(", "max(", "avg(")):
-            out_vals = []
-            for expr in m_sel.group(1).split(","):
-                el = expr.strip().lower()
-                if el.startswith("count("):
-                    out_vals.append(str(tbl.num_rows))
-                elif el.startswith("sum("):
-                    cname = re.sub(r"^sum\(\s*|\s*\)$", "", expr.strip(), flags=re.I)
-                    out_vals.append(str(pc.sum(tbl[cname]).as_py()))
-                elif el.startswith("min("):
-                    cname = re.sub(r"^min\(\s*|\s*\)$", "", expr.strip(), flags=re.I)
-                    out_vals.append(str(pc.min(tbl[cname]).as_py()))
-                elif el.startswith("max("):
-                    cname = re.sub(r"^max\(\s*|\s*\)$", "", expr.strip(), flags=re.I)
-                    out_vals.append(str(pc.max(tbl[cname]).as_py()))
-                elif el.startswith("avg("):
-                    cname = re.sub(r"^avg\(\s*|\s*\)$", "", expr.strip(), flags=re.I)
-                    out_vals.append(str(pc.mean(tbl[cname]).as_py()))
-            print(",".join(out_vals))
-        else:
-            m_lim = re.search(r"\blimit\s+(\d+)", sql, re.I)
-            if m_lim:
-                tbl = tbl.slice(0, int(m_lim.group(1)))
-            for row in tbl.to_pylist():
-                print(",".join("" if v is None else str(v) for v in row.values()))
-finally:
-    f.close()
+tables = []
+meta_rows = 0
+cols = None
+filters = []
+schema_cols = []
+for file_url in urls:
+    tbl, n, cols, filters, schema_cols = read_filtered_table(file_url)
+    meta_rows += n
+    if tbl is not None:
+        tables.append(tbl)
+
+sql_low = sql.lower()
+if not tables and not filters and "count(" in sql_low:
+    print(meta_rows)
+else:
+    tbl = pa.concat_tables(tables) if tables else pa.table({})
+    m_sel = re.search(r"\bselect\b(.+?)\bfrom\b", sql, re.I | re.S)
+    if m_sel and "group by" not in sql_low and any(fn in m_sel.group(1).lower() for fn in ("count(", "sum(", "min(", "max(", "avg(")):
+        out_vals = []
+        for expr in m_sel.group(1).split(","):
+            el = expr.strip().lower()
+            if el.startswith("count("):
+                out_vals.append(str(tbl.num_rows))
+            elif el.startswith("sum("):
+                cname = re.sub(r"^sum\(\s*|\s*\)$", "", expr.strip(), flags=re.I)
+                out_vals.append(str(pc.sum(tbl[cname]).as_py()))
+            elif el.startswith("min("):
+                cname = re.sub(r"^min\(\s*|\s*\)$", "", expr.strip(), flags=re.I)
+                out_vals.append(str(pc.min(tbl[cname]).as_py()))
+            elif el.startswith("max("):
+                cname = re.sub(r"^max\(\s*|\s*\)$", "", expr.strip(), flags=re.I)
+                out_vals.append(str(pc.max(tbl[cname]).as_py()))
+            elif el.startswith("avg("):
+                cname = re.sub(r"^avg\(\s*|\s*\)$", "", expr.strip(), flags=re.I)
+                out_vals.append(str(pc.mean(tbl[cname]).as_py()))
+        print(",".join(out_vals))
+    else:
+        m_lim = re.search(r"\blimit\s+(\d+)", sql, re.I)
+        if m_lim:
+            tbl = tbl.slice(0, int(m_lim.group(1)))
+        for row in tbl.to_pylist():
+            print(",".join("" if v is None else str(v) for v in row.values()))
 "#;
+    let urls_json = dataset_urls_json(spec)?;
     let started = Instant::now();
     let out = Command::new(py)
-        .args(["-c", py_script, &spec.url, &spec.query])
+        .args(["-c", py_script, &spec.url, &spec.query, &urls_json])
         .output()
         .await
         .map_err(|e| Error::Engine {
@@ -833,9 +866,18 @@ async fn run_builtin_probe(spec: &RunSpec) -> Result<EngineMetadata> {
         .build()
         .map_err(|e| Error::Http(e.to_string()))?;
 
+    let probe_url = if spec.directory_dataset {
+        spec.file_urls
+            .first()
+            .cloned()
+            .unwrap_or_else(|| spec.url.clone())
+    } else {
+        spec.url.clone()
+    };
+
     // 1. HEAD to discover file size
     let head = client
-        .head(&spec.url)
+        .head(&probe_url)
         .send()
         .await
         .map_err(|e| Error::Http(e.to_string()))?;
@@ -856,7 +898,7 @@ async fn run_builtin_probe(spec: &RunSpec) -> Result<EngineMetadata> {
     let tail_size = (64 * 1024_u64).min(file_size);
     let mut cached_start = file_size - tail_size;
     let tail_resp = client
-        .get(&spec.url)
+        .get(&probe_url)
         .header("Range", format!("bytes={cached_start}-{}", file_size - 1))
         .send()
         .await
@@ -884,7 +926,7 @@ async fn run_builtin_probe(spec: &RunSpec) -> Result<EngineMetadata> {
     // 3. If Thrift footer extends earlier than the 64 KiB speculative tail, fetch the exact missing prefix
     if footer_offset < cached_start {
         let prefix_resp = client
-            .get(&spec.url)
+            .get(&probe_url)
             .header(
                 "Range",
                 format!("bytes={footer_offset}-{}", cached_start - 1),
@@ -966,7 +1008,7 @@ async fn run_builtin_probe(spec: &RunSpec) -> Result<EngineMetadata> {
                     continue;
                 }
                 let resp = client
-                    .get(&spec.url)
+                    .get(&probe_url)
                     .header("Range", format!("bytes={chunk_start}-{}", fetch_end - 1))
                     .send()
                     .await
@@ -1327,6 +1369,35 @@ fn resolve_sql_url(query: &str, url: &str) -> String {
     query.replace("{{url}}", &format!("'{}'", escape_sql_single(url)))
 }
 
+fn dataset_urls(spec: &RunSpec) -> Vec<String> {
+    if spec.directory_dataset && !spec.file_urls.is_empty() {
+        spec.file_urls.clone()
+    } else {
+        vec![spec.url.clone()]
+    }
+}
+
+fn dataset_urls_json(spec: &RunSpec) -> Result<String> {
+    serde_json::to_string(&dataset_urls(spec)).map_err(|e| Error::Engine {
+        engine: spec.engine.as_str().into(),
+        message: format!("failed to encode dataset URLs: {e}"),
+    })
+}
+
+fn duckdb_parquet_source(spec: &RunSpec) -> String {
+    let urls = dataset_urls(spec);
+    if urls.len() == 1 {
+        format!("'{}'", escape_sql_single(&urls[0]))
+    } else {
+        let list = urls
+            .iter()
+            .map(|u| format!("'{}'", escape_sql_single(u)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("[{list}]")
+    }
+}
+
 fn spark_http_endpoint(url: &str) -> String {
     if let Some(idx) = url.find("://") {
         let rest = &url[idx + 3..];
@@ -1534,6 +1605,7 @@ mod tests {
             file_map: None, // Prove zero reliance on local file_map!
             clickhouse_read_method: None,
             directory_dataset: false,
+            file_urls: vec![server.primary_url()],
         };
         let meta = execute_engine(&spec).await.unwrap();
         assert_eq!(meta.exit_code, 0);

@@ -10,6 +10,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **Spark S3A Hive and proxy reads:** `--engine spark` now reads directory datasets from the S3A bucket root, matches `hadoop-aws` to the local Spark Hadoop client, and works through `parqscope proxy`. The loopback S3 server emits `Last-Modified` on HEAD/GET and ListObjects responses.
 - **Delta lakehouse diagnostics (21 rules total):** `DELTA_UNIFORM_MIXED_METADATA` flags traces that fetch both Delta and Iceberg metadata; `LIQUID_CLUSTERING_WHERE_MISMATCH` flags Delta tables that prune `< 25%` of files for a `WHERE` query.
 - **TUI HTML export:** Press `H` in the Ratatui inspector to write a standalone HTML report for the current trace (or Diff pair).
+- **Nested and Hive synth layouts:** `parqscope synth --layout nested` writes struct/list columns; `--layout hive` writes a date-aligned `year=2025/month=MM` directory.
+- **Directory dataset reads:** DuckDB, Polars, DataFusion, and PyArrow now list and read every Parquet object when `run`/`trace` is pointed at a directory.
+- **Leaderboard suites:** Verified 1M-row submissions for `nested-struct` and `multi-file-partition`.
 
 ## [0.2.4] - 2026-12-30
 

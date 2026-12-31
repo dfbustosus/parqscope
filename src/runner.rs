@@ -35,8 +35,12 @@ pub struct TraceRunOptions {
 /// Runs a single traced query against `opts.path` over an ephemeral loopback HTTP Range server.
 pub async fn trace_query(opts: &TraceRunOptions) -> Result<TraceReport> {
     let server = ParquetServer::bind_path(&opts.path, opts.net_profile.clone()).await?;
-    let url = server.primary_url();
     let base_url = server.base_url();
+    let url = if opts.path.is_dir() {
+        format!("{base_url}/data/")
+    } else {
+        server.primary_url()
+    };
     let file_maps = server.file_maps();
 
     let spec = RunSpec {
@@ -49,6 +53,10 @@ pub async fn trace_query(opts: &TraceRunOptions) -> Result<TraceReport> {
         file_map: file_maps.first().cloned(),
         clickhouse_read_method: opts.clickhouse_read_method,
         directory_dataset: opts.path.is_dir(),
+        file_urls: file_maps
+            .iter()
+            .map(|m| server.file_url(&m.file_name))
+            .collect(),
     };
 
     let engine_meta = execute_engine(&spec).await;
