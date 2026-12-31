@@ -31,7 +31,7 @@
   &nbsp;&middot;&nbsp;
   <a href="#quick-start"><strong>Quick Start</strong></a>
   &nbsp;&middot;&nbsp;
-  <a href="#21-automated-io-diagnostics"><strong>21 Diagnostics</strong></a>
+  <a href="#22-automated-io-diagnostics"><strong>22 Diagnostics</strong></a>
   &nbsp;&middot;&nbsp;
   <a href="#ci-egress-regression-gate"><strong>CI Gate</strong></a>
   &nbsp;&middot;&nbsp;
@@ -44,9 +44,51 @@
 
 ---
 
-**`parqscope`** is `strace` + an interactive Parquet X-Ray Studio + a counterfactual layout optimizer + a CI egress regression gate for **DuckDB, Polars, Apache DataFusion, PyArrow, ClickHouse, Spark, Trino, or any custom reader**.
+**See exactly which bytes your SQL engine downloads from a Parquet file, and why.** Slow or expensive queries on S3 usually come from the file's layout: unsorted data, missing statistics, tiny row groups. `parqscope` shows you the problem, tells you the fix, and stops it from coming back in CI.
 
-Point any query engine at a local Parquet file, Hive directory, or live S3 / Cloudflare R2 / GCS bucket (`parqscope proxy`) and `parqscope` intercepts every HTTP `HEAD` and RFC 9110 `Range` request, maps every delivered byte back to exact **Row Groups, Column Chunks, Dictionary Pages, Data Pages (`OffsetIndex`), Page Indexes (`ColumnIndex`), Bloom Filters, and Thrift Footers**, computes exact overlap and causal S3 RTT waves, runs **21 automated I/O diagnostics**, counterfactually optimizes layouts with USD cloud savings projections, and fails CI before a PR blows up cloud egress.
+Point it at any Parquet file, local or remote. Nothing to configure, and a remote file is never downloaded in full:
+
+```bash
+uvx parqscope https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2024-01.parquet
+```
+
+```text
+Read 64.00 KiB of 47.647 MiB in 1 HTTP request(s); no column data was downloaded.
+
+Layout findings:
+  [WARN] MISSING_STATISTICS: No min/max statistics to prune row groups with
+         yellow_tripdata_2024-01.parquet stores no min/max statistics for any column, so a WHERE
+         clause cannot use them to skip any of its 3 row groups.
+         Fix: Rewrite the file with column statistics enabled (the default in current DuckDB, ...
+```
+
+Then trace a real query, and compare engines side by side:
+
+```bash
+parqscope run https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2024-01.parquet \
+  --query "SELECT COUNT(*), MAX(passenger_count) FROM data WHERE passenger_count = 3" \
+  --engine duckdb,polars,datafusion,pyarrow --verify-results
+```
+
+```text
+  Run                    Downloaded    Reqs   Overlap    Pruned
+  -------------------------------------------------------------
+  duckdb (2.0.1)         582.67 KiB       6      0.0%      0.0%
+  polars (2.2.0)         763.71 KiB       4      0.0%      0.0%
+  datafusion (56.0.0)   1019.71 KiB       6      0.0%      0.0%
+  pyarrow (27.0.0)       571.71 KiB       5      0.0%      0.0%
+```
+
+| I want to... | Run |
+| :--- | :--- |
+| Audit a file's layout | `parqscope data.parquet` |
+| See what a query downloads | `parqscope run data.parquet --query "SELECT ..."` |
+| Find a cheaper layout for a query | `parqscope optimize data.parquet --query "SELECT ..."` |
+| Watch live S3 / R2 / GCS traffic | `parqscope proxy https://s3.us-east-1.amazonaws.com` |
+| Fail a PR that increases egress | `parqscope init-ci` |
+| Explore visually | add `--ui` (browser) or `--tui` (terminal) |
+
+Works with **DuckDB, Polars, Apache DataFusion, PyArrow, ClickHouse, Spark, Trino, or any reader** you can start from a command line. Every delivered byte is mapped to its row group, column chunk, page, index, or footer.
 
 <div align="center">
   <a href="https://dfbustosus.github.io/parqscope/studio/">
@@ -206,13 +248,15 @@ AWS_ENDPOINT_URL=http://127.0.0.1:9000 duckdb -c \
   "SELECT COUNT(*) FROM read_parquet('s3://my-bucket/events/*.parquet') WHERE event_date = 20250115"
 ```
 
-On `Ctrl+C`, `parqscope proxy` decodes every intercepted Parquet file's footer (both 1-read speculative tail engines like Polars/DataFusion and 2-part footer engines like DuckDB/PyArrow), classifies Iceberg/Delta metadata and S3 `ListObjectsV2` calls, and renders the full X-Ray heatmap, 21 diagnostics, SVG card, HTML report, TUI, or Web Studio.
+On `Ctrl+C`, `parqscope proxy` decodes every intercepted Parquet file's footer (both 1-read speculative tail engines like Polars/DataFusion and 2-part footer engines like DuckDB/PyArrow), classifies Iceberg/Delta metadata and S3 `ListObjectsV2` calls, and renders the full X-Ray heatmap, 22 diagnostics, SVG card, HTML report, TUI, or Web Studio.
 
 ### 6. Static layout inspection, Web Studio, Terminal TUI & synthetic benchmarks
 
 ```bash
-# Inspect static byte layout, compression ratios, Page Index, Bloom filters & ColumnIndex sort order
-parqscope inspect sales.parquet
+# Audit byte layout, compression ratios, sort order, statistics & indexes, with layout findings
+parqscope sales.parquet                      # shorthand for `parqscope inspect sales.parquet`
+parqscope s3://bucket/key.parquet            # public objects: https://, s3://, gs://, hf://datasets/...
+parqscope inspect sales.parquet --json
 
 # Open saved traces in embedded Web Studio (--ui), Catppuccin Mocha TUI (--tui), SVG card, or offline HTML
 parqscope view trace-a.json trace-b.json --ui
@@ -240,22 +284,22 @@ Every trace also generates a zero-backend compressed `#share=v1.` URL (`--share`
 | Engine-agnostic side-by-side comparison + `result_sha256` parity check | **Yes** | Single engine | No | Manual |
 | Exact overlap, duplicate range & coalescing gap waste detection | **Yes** | No | No | Manual |
 | Causal sequential round-trip wave S3 RTT projection (Dilworth chain) | **Yes** | No | No | No |
-| Automated 21-rule I/O linter (incl. Iceberg/Delta) + CI gates (JUnit, SARIF 2.1.0, PR comments) | **Yes** | No | No | No |
+| Automated 22-rule I/O linter (incl. Iceberg/Delta) + CI gates (JUnit, SARIF 2.1.0, PR comments) | **Yes** | No | No | No |
 | Counterfactual layout optimizer (`optimize`) + live S3/R2/GCS passive X-Ray (`proxy`) | **Yes** | No | No | No |
 | Embedded multi-file X-Ray Web Studio + TUI + shareable SVG/PNG cards | **Yes** | No | No | No |
 
 ---
 
-## 21 Automated I/O Diagnostics
+## 22 Automated I/O Diagnostics
 
-`parqscope` runs 21 deterministic, evidence-backed Parquet & Lakehouse HTTP pathology checks on every trace and emits actionable remediations in terminal, Markdown, HTML, Web Studio, TUI, and GitHub Code Scanning (SARIF 2.1.0):
+`parqscope` runs 22 deterministic, evidence-backed Parquet & Lakehouse HTTP pathology checks on every trace and emits actionable remediations in terminal, Markdown, HTML, Web Studio, TUI, and GitHub Code Scanning (SARIF 2.1.0):
 
 | Rule Code | Severity | What It Catches |
 | :--- | :--- | :--- |
 | `FULL_FILE_SCAN` | **Critical** | Unranged `GET 200` downloading the entire Parquet object instead of byte ranges. |
 | `REQUEST_AMPLIFICATION` | **Warn / Crit** | High HTTP request counts (`>= 64`) with tiny median payloads (`< 64 KiB`), blowing up S3 RTT. |
 | `DUPLICATE_RANGE_FETCH` | **Warn / Crit** | Overlapping byte ranges (`>= 5%` overlap) or identical `(start, end)` intervals fetched repeatedly. |
-| `POOR_ROW_GROUP_PRUNING` | **Warning** | `>= 80%` of row groups scanned; identifies `UNORDERED` `ColumnIndex` columns directly. |
+| `POOR_ROW_GROUP_PRUNING` | **Warning** | `>= 80%` of row groups scanned (and `>= 256 KiB` downloaded); names the filter columns the file is not sorted by. |
 | `WIDE_COALESCING_GAP` | **Warning** | Coalesced `GET 206` spans sweeping `>= 10%` of I/O across padding, indexes, or unprojected bystander columns. |
 | `UNCOMPRESSED_LARGE_COLUMN` | **Warning** | Large (`>= 256 KiB`) downloaded column chunks stored `UNCOMPRESSED` (2&times;–6&times; avoidable egress). |
 | `TINY_ROW_GROUPS` | **Warning** | Fragmented files (`>= 16` RGs averaging `< 512 KiB` compressed each) causing footer bloat & tiny reads. |
@@ -273,6 +317,7 @@ Every trace also generates a zero-backend compressed `#share=v1.` URL (`--share`
 | `DICTIONARY_FALLBACK_BLOAT` | **Warning** | A projected column whose dictionary pages are `>= 4 KiB` and larger than its data pages. |
 | `DELTA_UNIFORM_MIXED_METADATA` | **Warning** | A trace fetched both Delta `_delta_log` objects and Iceberg metadata/manifests for the same table. |
 | `LIQUID_CLUSTERING_WHERE_MISMATCH` | **Warning** | A Delta table pruned `< 25%` of files while the query `WHERE` named selective columns. |
+| `MISSING_STATISTICS` | **Warning** | No min/max statistics in the file, or none for a column in the query `WHERE`, so row groups cannot be pruned with them. |
 
 ---
 
@@ -346,7 +391,7 @@ flowchart LR
     A[Parquet File / Hive Dir / Iceberg / Delta] --> B[Byte-Map Decoder<br/>PAR1 · Dict · Pages · Indexes · Bloom · Footer]
     A --> C["Streaming Loopback Range Server<br/>or Live S3/R2/GCS Proxy · O(1) RAM"]
     E[DuckDB · Polars · DataFusion<br/>PyArrow · ClickHouse · --cmd] -->|HTTP HEAD & Range 206| C
-    C -->|Delivered-Byte Event Stream| D[Sweep-Line Analyzer<br/>Overlaps · Causal Waves · 21 Diagnostics]
+    C -->|Delivered-Byte Event Stream| D[Sweep-Line Analyzer<br/>Overlaps · Causal Waves · 22 Diagnostics]
     B --> D
     D --> F[Terminal · TUI · Embedded Web Studio<br/>SVG/PNG Card · JSON v1 · JUnit · SARIF · MCP]
 ```
