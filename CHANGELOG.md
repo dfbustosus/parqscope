@@ -5,6 +5,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Added
+- **MCP:** `parqscope_inspect` and `parqscope_trace` accept URLs, and `parqscope_inspect` returns layout problems. The new `parqscope_optimize_workload` tool finds one layout for many weighted queries.
+
+### Changed
+- **`run_workload`** rejects duplicate query names, non-positive weights, empty SQL, and more than 50 queries, as `parse_workload` already did.
+
+### Fixed
+- **MCP Registry:** `server.json`, the PyPI README, and the Docker image now meet the registry's publishing requirements.
+
 ## [0.3.0] - 2026-12-31
 
 ### Added
