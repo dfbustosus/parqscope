@@ -1,53 +1,96 @@
 # parqscope Launch Kit
 
-Ready-to-use launch narratives, reproducible demo commands, and visuals for announcing `parqscope` across Hacker News (Show HN), Reddit (`r/dataengineering`, `r/rust`), DuckDB/Polars/DataFusion communities, and Data Engineering Weekly.
+Posts and commands for announcing `parqscope`. Every number below comes from a command on this page, so readers can check it. Post as yourself, say that you built it, and stay around to answer questions.
 
 ---
 
-## 1. Show HN Draft
+## 1. The Result to Lead With
 
-**Title:** Show HN: Parqscope – Visualize and CI-gate what DuckDB/Polars download from Parquet over HTTP
+One public file, two ordinary queries, DuckDB:
 
-**Body:**
-Hi HN! I built `parqscope` (single static safe-Rust binary, Apache-2.0) to answer a question I kept running into when debugging slow S3 Parquet queries: *which exact bytes of this Parquet file did my query engine actually download?*
+| | Original file | Same rows, new layout |
+| :--- | ---: | ---: |
+| Average download per query | 10.33 MiB | **2.05 MiB (-80%)** |
 
-When you run `parqscope run file.parquet --query "SELECT ..." --engine duckdb --engine polars`, it:
-1. Decodes the entire Parquet byte layout (`RowGroup`s, `ColumnChunk`s, `Dictionary`/`Data` pages via `OffsetIndex`, `ColumnIndex` stats, Bloom filters, Footer).
-2. Serves the file through an ephemeral loopback HTTP/1.1 Range server (with optional S3/WAN RTT + bandwidth simulation) and records every `HEAD`/`GET`/`Range` request, delivered bytes, connection reuse, and early aborts.
-3. Maps every downloaded byte back to its Parquet region via a sweep-line analyzer and flags issues like full-file scans, tail over-reads, duplicate ranges, poor row-group pruning, and missing Page Indexes.
-
-Try it in 10 seconds with zero query engines required:
-- Live Playground (no install): https://dfbustosus.github.io/parqscope/studio/
-- Local: `uvx parqscope demo --ui` or `cargo install parqscope && parqscope demo`
-
-The killer use case beyond debugging file layouts (seeing the 28x–32x sorted-vs-shuffled difference as a block heatmap) is CI regression gating for query-engine and data-pipeline PRs (`--baseline`, `--slo`, JUnit, SARIF 2.1.0, sticky PR comments) so nobody accidentally ships a PR that turns 33 HTTP Range requests into 1,697.
-
-Would love feedback on the diagnostics, engine adapters, and benchmark suites!
-
----
-
-## 2. Reproducible Benchmark Commands for Blog Post / Deep-Dive
+Sorting by location and then time, which looks like the obvious fix, made it 81% **worse**. That surprise is the hook: you have to measure.
 
 ```bash
-# Step 1: Generate deterministic 1M-row sorted & shuffled Parquet files
-parqscope synth sorted.parquet   --layout sorted   --rows 1048576 --row-group-rows 32768
-parqscope synth shuffled.parquet --layout shuffled --rows 1048576 --row-group-rows 32768
+curl -O https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2024-01.parquet
 
-# Step 2: Trace DuckDB + Polars + DataFusion with result parity verification & S3 latency
-QUERY="SELECT COUNT(*), SUM(amount) FROM data WHERE event_date = 20250115"
-parqscope run sorted.parquet   --query "$QUERY" --engine duckdb --engine polars --engine datafusion --verify-results --net-profile s3-same-region --json sorted.json --card sorted.svg
-parqscope run shuffled.parquet --query "$QUERY" --engine duckdb --engine polars --engine datafusion --verify-results --net-profile s3-same-region --json shuffled.json --card shuffled.svg
+cat > queries.sql <<'SQL'
+-- name: airport pickups
+SELECT COUNT(*), SUM(fare_amount) FROM data WHERE "PULocationID" = 132;
+-- name: one hour
+SELECT COUNT(*), SUM(fare_amount) FROM data
+WHERE tpep_pickup_datetime BETWEEN TIMESTAMP '2024-01-15 08:00:00' AND TIMESTAMP '2024-01-15 09:00:00';
+SQL
 
-# Step 3: Export a side-by-side comparison card for GitHub issues / release notes
-parqscope compare sorted.json shuffled.json --card sorted-vs-shuffled.svg
+uvx parqscope optimize yellow_tripdata_2024-01.parquet --workload queries.sql --engine duckdb --out better.parquet
 ```
+
+This needs the `duckdb` CLI or Python package (`parqscope doctor` shows what it found). Exact numbers vary slightly with the DuckDB version.
 
 ---
 
-## 3. Upstream Bug-Report One-Liner (for Engine Maintainers)
+## 2. Show HN
 
-Drop a self-contained SVG + `#share=v1.` permalink directly into DuckDB / Polars / DataFusion / Arrow GitHub issues:
+**Title:** Show HN: Parqscope – See which bytes DuckDB or Polars download from a Parquet file
+
+**Body:**
+
+I built parqscope to answer a question I kept hitting with slow Parquet queries on S3: which bytes of this file did the engine actually download, and why?
+
+You can point it at a public file without installing anything:
+
+    uvx parqscope https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2024-01.parquet
+
+That reads 64 KiB of a 48 MiB file and tells you the NYC taxi data has no min/max statistics, so no engine can use a WHERE clause to skip row groups.
+
+`parqscope run` executes your query with the real engine (DuckDB, Polars, DataFusion, PyArrow, ClickHouse, Spark, Trino) behind a local HTTP server, records every Range request, and maps each byte to its row group, column, and page.
+
+`parqscope optimize` rewrites the file in several layouts, reruns your queries on each, checks that the results match, and reports what each one downloads. On that taxi file with two queries, Z-ordering cut the average download by 80%. Sorting by the same two columns made it 81% worse, which I would not have guessed.
+
+It is a single Rust binary, Apache-2.0, with no telemetry. There is a browser playground at https://dfbustosus.github.io/parqscope/studio/.
+
+Limits: `optimize` holds the file in memory, and it does not rewrite Delta or Iceberg tables. I would like to hear where the numbers disagree with what you see in production.
+
+---
+
+## 3. r/dataengineering
+
+**Title:** I measured how much DuckDB downloads from the NYC taxi Parquet file. A new layout cut it by 80%, and the "obvious" sort made it worse.
+
+**Body:** Use the table and commands from section 1, then add:
+
+> I wrote the tool that measures this (open source, Apache-2.0): https://github.com/dfbustosus/parqscope. It runs your own queries against your own file with your own engine, so you can check whether re-sorting is worth it before you change a pipeline. What layouts do you use for tables that serve several query patterns?
+
+---
+
+## 4. Engine Communities and Bug Reports
+
+For DuckDB, Polars, DataFusion, or Arrow discussions, bring a finding and not an announcement. This makes a self-contained picture and a JSON trace for an issue:
 
 ```bash
 parqscope run repro.parquet --query repro.sql --engine duckdb --card issue-repro.svg --json issue-repro.json
 ```
+
+To compare engines on the same query, with results checked:
+
+```bash
+parqscope run repro.parquet --query repro.sql --engine duckdb,polars,datafusion,pyarrow --verify-results
+```
+
+---
+
+## 5. AI Coding Tools
+
+**Short post:** Your coding agent can now check what a query downloads before it changes your Parquet files. `claude mcp add parqscope -- uvx parqscope --mcp`, then ask: "Which layout would make these three queries cheaper on sales.parquet?"
+
+---
+
+## 6. Before You Post
+
+- [ ] `uvx parqscope@latest --version` prints the newest release on a clean machine.
+- [ ] The commands in section 1 still run, and the numbers still match.
+- [ ] The [playground](https://dfbustosus.github.io/parqscope/studio/) loads on a phone.
+- [ ] You have a few free hours to answer comments.
