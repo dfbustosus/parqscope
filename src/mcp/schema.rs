@@ -2,32 +2,34 @@
 
 use serde_json::{json, Value};
 
+use crate::workload::MAX_WORKLOAD_QUERIES;
+
 /// Returns the MCP `tools/list` tool definitions exposed by `parqscope --mcp`.
 pub fn tool_definitions() -> Value {
     json!([
         {
             "name": "parqscope_inspect",
-            "description": "Inspect static Parquet file byte layout, row groups, compression ratios, ColumnIndex sort order (ASCENDING/DESCENDING/UNORDERED), Page Index, and Bloom filters.",
+            "description": "Inspect static Parquet file byte layout, row groups, compression ratios, ColumnIndex sort order (ASCENDING/DESCENDING/UNORDERED), Page Index, Bloom filters, and layout problems. For a URL, only the footer and Page Index are downloaded.",
             "inputSchema": {
                 "type": "object",
                 "required": ["path"],
                 "properties": {
-                    "path": { "type": "string", "description": "Path to a local .parquet file." },
+                    "path": { "type": "string", "description": "Path to a local .parquet file, or the URL of one (https://, including presigned; public s3://, gs://, hf://datasets/...)." },
                     "include_raw_regions": { "type": "boolean", "default": false, "description": "Include every low-level byte region and chunk entry (can be large on wide files)." }
                 }
             }
         },
         {
             "name": "parqscope_trace",
-            "description": "Trace what a SQL query downloads from a local Parquet file or directory over HTTP Range requests, returning exact byte attribution, overlap %, causal S3 RTT waves, pruning %, optional SLO verdict, and 21 remediation diagnostics.",
+            "description": "Trace what a SQL query downloads from a Parquet file (local or URL) or a local directory over HTTP Range requests, returning exact byte attribution, overlap %, causal S3 RTT waves, pruning %, optional SLO verdict, and 22 remediation diagnostics.",
             "inputSchema": {
                 "type": "object",
                 "required": ["path", "query"],
                 "properties": {
-                    "path": { "type": "string", "description": "Path to a local .parquet file or directory." },
+                    "path": { "type": "string", "description": "Path to a local .parquet file or directory, or the URL of one file (https://, including presigned; public s3://, gs://, hf://datasets/...)." },
                     "query": { "type": "string", "description": "SQL query referencing table `data` (or `{{url}}`)." },
                     "engine": { "type": "string", "default": "auto", "description": "Engine adapter: auto, duckdb, polars, datafusion, pyarrow, clickhouse, clickhouse-read, clickhouse-threadpool, spark, trino, or probe." },
-                    "net_profile": { "type": "string", "default": "local", "description": "Network profile: local, s3-same-region, s3-cross-region, or wan." },
+                    "net_profile": { "type": "string", "default": "local", "description": "Simulated network for local files: local, s3-same-region, s3-cross-region, or wan. Omit for a URL, which is traced over the real network." },
                     "slo": { "type": "string", "description": "Optional comma-separated SLO expression evaluated against this trace (e.g. max_bytes_mib=1,max_overlap_pct=0,min_pruning_pct=85)." },
                     "include_raw_regions": { "type": "boolean", "default": false, "description": "Include full per-page byte regions and complete request log (defaults to compact agent-friendly summary)." }
                 }
@@ -74,6 +76,39 @@ pub fn tool_definitions() -> Value {
                     "bloom": { "type": "boolean", "default": false, "description": "Also benchmark split-block Bloom filters on sort-key columns." },
                     "queries_per_day": { "type": "integer", "default": 10000, "description": "Daily query volume used for monthly/annual S3/R2/GCS cost projections." },
                     "out": { "type": "string", "description": "Optional output file path to write the winning optimized Parquet file." }
+                }
+            }
+        },
+        {
+            "name": "parqscope_optimize_workload",
+            "description": "Find one Parquet layout for many weighted SQL queries at once. Traces every query against candidate row orders (each query's sort key, combined keys, Z-order), then tunes codec, row-group size, and optional Bloom filters. Verifies results and names any query that gets worse. Prefer this over parqscope_optimize when a file serves more than one query. Run time grows with layouts x queries.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["path", "queries"],
+                "properties": {
+                    "path": { "type": "string", "description": "Path to a local .parquet file." },
+                    "queries": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": MAX_WORKLOAD_QUERIES,
+                        "description": "Queries the file serves.",
+                        "items": {
+                            "type": "object",
+                            "required": ["sql"],
+                            "properties": {
+                                "sql": { "type": "string", "description": "One SQL query referencing table `data`." },
+                                "name": { "type": "string", "description": "Unique name used in the result (default: q1, q2, ...)." },
+                                "weight": { "type": "number", "exclusiveMinimum": 0, "default": 1, "description": "Relative frequency." }
+                            }
+                        }
+                    },
+                    "engine": { "type": "string", "default": "auto", "description": "Engine adapter (`auto`, `duckdb`, `polars`, `datafusion`, `pyarrow`, `clickhouse`, `spark`, `trino`, `probe`)." },
+                    "sort_by": { "type": "array", "items": { "type": "string" }, "description": "Only try row orders over these columns (inferred from the queries when omitted)." },
+                    "codecs": { "type": "array", "items": { "type": "string" }, "description": "Compression codecs to try (default: the input file's codec, zstd, and gzip)." },
+                    "row_group_rows": { "type": "integer", "description": "Optional rows per row group (auto-tuned when omitted)." },
+                    "bloom": { "type": "boolean", "default": false, "description": "Also try Bloom filters on the best order's columns." },
+                    "queries_per_day": { "type": "integer", "default": 10000, "description": "Total daily queries across the workload, for cost projections." },
+                    "out": { "type": "string", "description": "Optional path to write the recommended file to. Nothing is written when no layout beats the input." }
                 }
             }
         },
