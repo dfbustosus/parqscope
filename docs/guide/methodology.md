@@ -57,20 +57,20 @@ Thus `SELECT *` and contiguous multi-column projections always report `0` false-
 
 ---
 
-## 2. Complete 21-Rule Diagnostic Catalog
+## 2. Complete 22-Rule Diagnostic Catalog
 
 | # | Rule Code | Severity | Exact Trigger Condition |
 | :-: | :--- | :--- | :--- |
 | 1 | `FULL_FILE_SCAN` | Critical | `full_get_count > 0` (unranged HTTP `200` scan). |
 | 2 | `REQUEST_AMPLIFICATION` | Warn / Crit | `http_request_count >= 64` and `median_bytes < 64 KiB` (Critical at `>= 256` reqs). |
 | 3 | `DUPLICATE_RANGE_FETCH` | Warn / Crit | `overlap_pct >= 5.0%` or `duplicate_range_count > 0` (Critical at `>= 20.0%`). |
-| 4 | `POOR_ROW_GROUP_PRUNING` | Warning | `total_row_groups >= 4`, `>= 80%` of row groups touched, and `total_bytes_downloaded >= 256 KiB`. Reports `UNORDERED` `ColumnIndex` columns. |
+| 4 | `POOR_ROW_GROUP_PRUNING` | Warning | `total_row_groups >= 4`, `>= 80%` of row groups touched, and `total_bytes_downloaded >= 256 KiB`. Names the `WHERE` columns the file is not sorted by, or up to 3 unsorted columns when none match. |
 | 5 | `MISSING_PAGE_INDEX` | Info | `!has_page_index` on a file with `>= 2` row groups. |
 | 6 | `TAIL_OVERREAD` | Info | `tail_overread_bytes >= 64 KiB`, or `>= 16 KiB` and `>= 15%` of total I/O. |
 | 7 | `NO_KEEPALIVE_REUSE` | Warning | `http_request_count >= 10`, `unique_connections >= 0.5 × http_request_count`, and `unique_connections > 2 × max_concurrency`. |
 | 8 | `EARLY_STREAM_ABORT` | Info | `aborted_request_count > 0`. |
 | 9 | `WIDE_COALESCING_GAP` | Warning | `coalescing_gap_bytes >= 32 KiB` and `>= 10%` of total downloaded bytes. |
-| 10 | `UNCOMPRESSED_LARGE_COLUMN` | Warning | Any downloaded column chunk `>= 256 KiB` stored with codec `UNCOMPRESSED`. |
+| 10 | `UNCOMPRESSED_LARGE_COLUMN` | Warning | Any column with `>= 256 KiB` downloaded (beyond a speculative tail read) and stored with codec `UNCOMPRESSED`. |
 | 11 | `TINY_ROW_GROUPS` | Warning | `num_row_groups >= 16`, `file_size >= 512 KiB`, and average compressed row-group size `< 512 KiB`. |
 | 12 | `EXCESSIVE_FOOTER_RATIO` | Info / Warn | `footer_len >= 64 KiB` and `footer_len / file_size >= 10%` (Warning at `>= 25%`). |
 | 13 | `EXCESSIVE_METADATA_IO` | Info / Warn | `metadata_request_count >= 3` and `metadata_request_pct >= 25%` (Warning at `>= 50%`). |
@@ -79,9 +79,14 @@ Thus `SELECT *` and contiguous multi-column projections always report `0` false-
 | 16 | `BLOOM_FILTER_NOT_UTILIZED` | Warning | File has Bloom filters, `bloom_filter_bytes == 0`, and `>= 80%` of row groups scanned. |
 | 17 | `COLD_METADATA_AMPLIFICATION` | Warning | File `> 1 MiB` and metadata bytes (`header + bloom + page index + footer`) `> 50%` of downloaded I/O. |
 | 18 | `SELECT_STAR_WIDE_SCAN` | Warning | Query projects `*`, file has `>= 32` columns, and unique column bytes downloaded are `>= 90%` of compressed column bytes. |
-| 19 | `DICTIONARY_FALLBACK_BLOAT` | Warning | A downloaded column has dictionary pages `>= 4 KiB` that are larger than its data pages. |
+| 19 | `DICTIONARY_FALLBACK_BLOAT` | Warning | A projected column has dictionary pages `>= 4 KiB` that are larger than its data pages. |
 | 20 | `DELTA_UNIFORM_MIXED_METADATA` | Warning | Trace contains both Delta `_delta_log`/checkpoint requests and Iceberg metadata/manifest requests. |
 | 21 | `LIQUID_CLUSTERING_WHERE_MISMATCH` | Warning | Delta table with `>= 2` data files, `< 25%` file pruning, and a SQL `WHERE` clause. |
+| 22 | `MISSING_STATISTICS` | Warning | File with `>= 2` row groups where no column chunk has min/max statistics, or where a `WHERE` column has none. |
+
+A column counts as *projected* (rule 19) when the SQL names it. If the SQL is unknown or uses `*`, every downloaded column counts except those whose bytes are explained by a speculative footer tail read of the last row group.
+
+**Sort order.** A column is `ASCENDING` or `DESCENDING` only if its min/max ranges do not overlap from one row group to the next (a shared boundary value is allowed) and its `ColumnIndex` pages, when present, agree. Page order alone is not enough: a chunk with a single page is always "ascending", even in a shuffled file.
 
 ---
 
