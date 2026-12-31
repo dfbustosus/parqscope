@@ -1194,6 +1194,9 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     spans.push(sep.clone());
     spans.push(Span::styled("s/S", key_style));
     spans.push(Span::styled(": SVG", muted));
+    spans.push(sep.clone());
+    spans.push(Span::styled("H", key_style));
+    spans.push(Span::styled(": HTML", muted));
     spans.push(sep);
     spans.push(Span::styled("q", key_style));
     spans.push(Span::styled(": quit", muted));

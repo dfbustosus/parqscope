@@ -133,6 +133,8 @@ pub struct TuiState {
     pub should_quit: bool,
     /// Pending SVG export requested by `s` (dark) or `S` (light).
     pub pending_svg_export: Option<CardTheme>,
+    /// Pending HTML export requested by `H`.
+    pub pending_html_export: bool,
     /// Transient status line shown in the footer after an export.
     pub status_message: Option<String>,
 }
@@ -160,6 +162,7 @@ impl TuiState {
             diff,
             should_quit: false,
             pending_svg_export: None,
+            pending_html_export: false,
             status_message: None,
         }
     }

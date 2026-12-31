@@ -25,6 +25,4 @@ Run and submit verified multi-engine traces (validated automatically by `scripts
 
 ## 5. Reporting, TUI & Ergonomics (`src/report/`, `src/tui/`)
 
-> CSV / JSONL summary export (`--format csv` / `--format jsonl`) is implemented on `run`, `view`, and `compare`. TUI `s` / `S` now exports the current SVG card.
-
-- **TUI HTML export shortcut:** Add an `H` keybinding in `src/tui/` to write a standalone HTML report for the currently inspected trace(s).
+> CSV / JSONL summary export (`--format csv` / `--format jsonl`) is implemented on `run`, `view`, and `compare`. TUI `s` / `S` exports the current SVG card, and `H` exports a standalone HTML report.

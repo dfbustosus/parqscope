@@ -16,7 +16,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
 use crate::error::{Error, Result};
-use crate::report::{render_svg_card, CardTheme};
+use crate::report::{render_html_report, render_svg_card, CardTheme};
 use crate::trace::TraceReport;
 use crate::tui::state::{TuiState, TuiTab};
 
@@ -57,19 +57,24 @@ pub fn handle_key(state: &mut TuiState, code: KeyCode) {
         }
         KeyCode::Char('s') => state.pending_svg_export = Some(CardTheme::Dark),
         KeyCode::Char('S') => state.pending_svg_export = Some(CardTheme::Light),
+        KeyCode::Char('H') => state.pending_html_export = true,
         _ => {}
     }
 }
 
-fn export_svg_card(state: &mut TuiState, theme: CardTheme) {
-    let reports = if state.reports.len() >= 2 && state.tab == TuiTab::Diff {
+fn export_reports(state: &TuiState) -> Vec<TraceReport> {
+    if state.reports.len() >= 2 && state.tab == TuiTab::Diff {
         vec![
             state.reports[state.baseline_idx].clone(),
             state.reports[state.candidate_idx].clone(),
         ]
     } else {
         vec![state.current().clone()]
-    };
+    }
+}
+
+fn export_svg_card(state: &mut TuiState, theme: CardTheme) {
+    let reports = export_reports(state);
     let stem = reports
         .first()
         .map(|r| r.trace_id.as_str())
@@ -82,6 +87,19 @@ fn export_svg_card(state: &mut TuiState, theme: CardTheme) {
     match std::fs::write(&path, render_svg_card(&reports, theme)) {
         Ok(()) => state.status_message = Some(format!("Wrote {path}")),
         Err(err) => state.status_message = Some(format!("SVG export failed: {err}")),
+    }
+}
+
+fn export_html_report(state: &mut TuiState) {
+    let reports = export_reports(state);
+    let stem = reports
+        .first()
+        .map(|r| r.trace_id.as_str())
+        .unwrap_or("trace");
+    let path = format!("parqscope-{stem}.html");
+    match std::fs::write(&path, render_html_report(&reports)) {
+        Ok(()) => state.status_message = Some(format!("Wrote {path}")),
+        Err(err) => state.status_message = Some(format!("HTML export failed: {err}")),
     }
 }
 
@@ -109,6 +127,10 @@ pub fn run_tui(reports: Vec<TraceReport>) -> Result<()> {
                 handle_key(&mut state, key.code);
                 if let Some(theme) = state.pending_svg_export.take() {
                     export_svg_card(&mut state, theme);
+                }
+                if state.pending_html_export {
+                    state.pending_html_export = false;
+                    export_html_report(&mut state);
                 }
             }
         }
@@ -386,6 +408,9 @@ mod tests {
             handle_key(&mut state, KeyCode::Char('S'));
             assert_eq!(state.pending_svg_export, Some(CardTheme::Light));
             state.pending_svg_export = None;
+            handle_key(&mut state, KeyCode::Char('H'));
+            assert!(state.pending_html_export);
+            state.pending_html_export = false;
 
             handle_key(&mut state, KeyCode::Char('5'));
             assert_eq!(state.tab, TuiTab::Diff);

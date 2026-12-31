@@ -9,6 +9,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **Two new I/O diagnostics (19 rules total):** `SELECT_STAR_WIDE_SCAN` flags wide `SELECT *` traces that download `>= 90%` of column bytes; `DICTIONARY_FALLBACK_BLOAT` flags projected columns whose dictionary pages exceed their data pages.
 - **Spark S3A Hive and proxy reads:** `--engine spark` now reads directory datasets from the S3A bucket root, matches `hadoop-aws` to the local Spark Hadoop client, and works through `parqscope proxy`. The loopback S3 server emits `Last-Modified` on HEAD/GET and ListObjects responses.
 - **Delta lakehouse diagnostics (21 rules total):** `DELTA_UNIFORM_MIXED_METADATA` flags traces that fetch both Delta and Iceberg metadata; `LIQUID_CLUSTERING_WHERE_MISMATCH` flags Delta tables that prune `< 25%` of files for a `WHERE` query.
+- **TUI HTML export:** Press `H` in the Ratatui inspector to write a standalone HTML report for the current trace (or Diff pair).
 
 ## [0.2.4] - 2026-12-30
 

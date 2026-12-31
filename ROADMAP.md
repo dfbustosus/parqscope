@@ -27,7 +27,7 @@ This roadmap tracks the evolution of `parqscope` chronologically across released
 ## v0.2.3 — First-run UX, CSV/JSONL export, ZSTD, TUI cards & Iceberg v3 attribution (Delivered)
 
 - **Guided CLI:** Start-here screen, error hints, and `--format csv` / `--format jsonl` summaries.
-- **TUI / optimizer / lakehouse:** `s`/`S` SVG export, ZSTD codec support, and Iceberg Puffin plus v3 deletion-vector attribution.
+- **TUI / optimizer / lakehouse:** `s`/`S` SVG export, ZSTD codec support, and Iceberg Puffin plus v3 deletion-vector attribution. Unreleased: TUI `H` HTML export.
 
 ## v0.2.2 — Spark/Trino adapters, 17-rule linter & community onboarding (Delivered)
 
