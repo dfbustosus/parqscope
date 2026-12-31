@@ -71,7 +71,7 @@ The Python package (`python/parqscope`) includes full PEP 561 type markers (`py.
 ### Public API Surface
 
 - `doctor(*, binary=None) -> dict`
-- `inspect(path, *, binary=None) -> dict`
+- `inspect(path, *, binary=None) -> dict` (`path` may be a URL string for `inspect` and `trace`; do not wrap URLs in `pathlib.Path`)
 - `trace(path, query, *, engine="auto", net_profile="local", label=None, slo=None, fail_on_overlap=False, repeat=1, verify_results=True, binary=None) -> TraceResult`
 - `compare(baseline, candidate, *, slo=None, max_bytes_regression=None, max_requests_regression=None, fail_on_overlap=False, binary=None) -> dict`
 - `optimize(path, query, *, engine="auto", cmd=None, sort_by=None, codecs=None, row_group_rows=None, bloom=False, queries_per_day=10000, net_profile="s3-same-region", out=None, binary=None) -> dict`
