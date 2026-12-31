@@ -17,5 +17,6 @@ pub use summary::{render_summary_csv, render_summary_jsonl};
 pub use svg::{render_svg_card, CardTheme};
 pub use terminal::{
     format_bytes, render_block_bar, render_comparison_terminal, render_diff_terminal,
-    render_inspect_terminal, render_trace_terminal,
+    render_inspect_findings, render_inspect_terminal, render_remote_inspect_terminal,
+    render_trace_terminal,
 };
