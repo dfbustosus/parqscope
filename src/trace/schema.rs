@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::analyze::{analyze_trace, TraceAnalysis};
+use crate::analyze::{analyze_trace_with_query, TraceAnalysis};
 use crate::parquet_map::ParquetFileMap;
 use crate::trace::events::{EngineMetadata, HttpRequestEvent, NetworkProfile, RunEnvironment};
 use crate::trace::identity::{compute_trace_id, sha256_str};
@@ -52,7 +52,7 @@ impl TraceReport {
         requests: Vec<HttpRequestEvent>,
     ) -> Self {
         let query_sha256 = query.as_deref().map(|q| sha256_str(q.trim()));
-        let analysis = analyze_trace(&files, &requests);
+        let analysis = analyze_trace_with_query(&files, &requests, query.as_deref());
         let file_shas: Vec<&str> = files.iter().map(|f| f.sha256.as_str()).collect();
         let trace_id = compute_trace_id(
             &engine.name,

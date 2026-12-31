@@ -51,7 +51,7 @@ claude mcp add parqscope -- uvx parqscope --mcp
 | :--- | :--- | :--- | :--- |
 | `parqscope_doctor` | *(none)* | — | Discover locally installed query engines (DuckDB, Polars, DataFusion, PyArrow, ClickHouse, Spark, Trino) and versions. |
 | `parqscope_inspect` | `path` | `include_raw_regions` | Decode static Parquet byte layout, compression ratios, `ColumnIndex` sort order, Page Index, and Bloom filters. |
-| `parqscope_trace` | `path`, `query` | `engine`, `net_profile`, `slo`, `include_raw_regions` | Trace HTTP Range bytes, overlap %, causal S3 RTT waves, pruning %, 17 diagnostics, and optional SLO verdict. |
+| `parqscope_trace` | `path`, `query` | `engine`, `net_profile`, `slo`, `include_raw_regions` | Trace HTTP Range bytes, overlap %, causal S3 RTT waves, pruning %, 19 diagnostics, and optional SLO verdict. |
 | `parqscope_compare` | `baseline`, `candidate` | `slo` | Diff two saved `TraceReport` JSON files and evaluate declarative SLO / regression thresholds. |
 | `parqscope_demo` | *(none)* | `rows`, `row_group_rows`, `engine` | Run the built-in sorted-vs-shuffled experiment with zero local Parquet files required. |
 | `parqscope_optimize` | `path`, `query` | `engine`, `sort_by`, `codecs`, `row_group_rows`, `bloom`, `queries_per_day`, `out` | Counterfactually test Parquet physical layouts, verify SHA-256 parity, and return S3/R2/GCS USD savings. |

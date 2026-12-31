@@ -6,7 +6,7 @@
   <title>parqscope — Parquet HTTP Range X-Ray &amp; CI Egress Gate</title>
   <meta name="description" content="Visualize, compare, and CI-gate every byte DuckDB, Polars, Apache DataFusion, PyArrow, ClickHouse, Spark, and Trino actually download from Parquet files over HTTP." />
   <meta property="og:title" content="parqscope — Parquet HTTP Range X-Ray &amp; CI Egress Gate" />
-  <meta property="og:description" content="Exact byte-to-Parquet conservation, causal S3 RTT waves, 17 I/O diagnostics, embedded Web Studio, and CI egress gates." />
+  <meta property="og:description" content="Exact byte-to-Parquet conservation, causal S3 RTT waves, 19 I/O diagnostics, embedded Web Studio, and CI egress gates." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://dfbustosus.github.io/parqscope/" />
   <meta property="og:image" content="https://dfbustosus.github.io/parqscope/assets/og-image.png" />
@@ -43,7 +43,7 @@
 <body>
   <div class="wrap">
     <section class="hero">
-      <div class="badge">Safe Rust · Exact Byte Conservation · 17 I/O Diagnostics</div>
+      <div class="badge">Safe Rust · Exact Byte Conservation · 19 I/O Diagnostics</div>
       <h1>parq<span>scope</span></h1>
       <p>Visualize, compare, and CI-gate every byte DuckDB, Polars, Apache DataFusion, PyArrow, ClickHouse, Spark, and Trino actually download from Parquet files over HTTP.</p>
       <div class="cta">
@@ -98,7 +98,7 @@ cargo binstall parqscope &amp;&amp; parqscope run sales.parquet --query query.sq
         <p class="muted">Maps every delivered HTTP Range byte (including mid-stream LIMIT aborts) to Row Groups, Column Chunks, Dictionary Pages, Data Pages (OffsetIndex), Page Indexes, Bloom Filters, and Thrift Footers.</p>
       </div>
       <div class="panel">
-        <h3>Causal S3 RTT Waves &amp; 17 Diagnostics</h3>
+        <h3>Causal S3 RTT Waves &amp; 19 Diagnostics</h3>
         <p class="muted">Computes exact sequential HTTP round-trip waves via interval-graph chain decomposition, tracks Iceberg/Delta metadata &amp; delete-file overhead, and flags full scans, duplicate ranges, coalescing gaps, and tiny row groups.</p>
       </div>
       <div class="panel">

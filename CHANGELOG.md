@@ -5,6 +5,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Added
+- **Two new I/O diagnostics (19 rules total):** `SELECT_STAR_WIDE_SCAN` flags wide `SELECT *` traces that download `>= 90%` of column bytes; `DICTIONARY_FALLBACK_BLOAT` flags projected columns whose dictionary pages exceed their data pages.
+
 ## [0.2.4] - 2026-12-30
 
 ### Added

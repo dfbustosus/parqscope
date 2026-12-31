@@ -1,17 +1,18 @@
 //! Automated rule-based I/O diagnostic linter with actionable remediation advice.
 //!
-//! Evaluates 17 rules (15 Parquet file rules + 2 Lakehouse table rules) covering
+//! Evaluates 19 rules (17 Parquet file rules + 2 Lakehouse table rules) covering
 //! full scans, request amplification, overlap/duplication, row-group pruning,
 //! PageIndex presence, speculative tail reads, keep-alive pooling, stream aborts,
 //! coalescing gap waste, uncompressed columns, tiny row groups, footer bloat,
 //! skewed row-group sizes, unused Bloom filters, cold metadata amplification,
-//! excessive lakehouse metadata I/O, and Iceberg Merge-on-Read delete amplification.
+//! wide `SELECT *` scans, dictionary fallback bloat, excessive lakehouse metadata
+//! I/O, and Iceberg Merge-on-Read delete amplification.
 
 use serde::{Deserialize, Serialize};
 
 use crate::analyze::lakehouse::LakehouseSummary;
 use crate::analyze::metrics::FileTraceAnalysis;
-use crate::parquet_map::ParquetFileMap;
+use crate::parquet_map::{ParquetFileMap, RegionKind};
 
 /// Severity level for an automated Parquet I/O diagnostic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -43,12 +44,21 @@ pub struct Diagnostic {
     pub file_name: Option<String>,
 }
 
-/// Evaluates all 15 Parquet file diagnostic rules across the analyzed files in a trace
-/// (paired with [`evaluate_lakehouse_diagnostics`] for all 17 rules: 15 Parquet file
+/// Evaluates all 17 Parquet file diagnostic rules across the analyzed files in a trace
+/// (paired with [`evaluate_lakehouse_diagnostics`] for all 19 rules: 17 Parquet file
 /// rules + 2 Lakehouse table rules).
 pub fn evaluate_diagnostics(
     maps: &[ParquetFileMap],
     analyses: &[FileTraceAnalysis],
+) -> Vec<Diagnostic> {
+    evaluate_diagnostics_with_query(maps, analyses, None)
+}
+
+/// Evaluates Parquet file diagnostic rules, using `query` when a rule needs SQL context.
+pub fn evaluate_diagnostics_with_query(
+    maps: &[ParquetFileMap],
+    analyses: &[FileTraceAnalysis],
+    query: Option<&str>,
 ) -> Vec<Diagnostic> {
     let mut out = Vec::new();
 
@@ -392,9 +402,83 @@ pub fn evaluate_diagnostics(
                         fa.file_name, meta, meta_pct, fa.total_bytes_downloaded, map.file_size
                     ),
                     remediation: "Cache Parquet footers and Page Indexes across queries, compact small files, or reduce row-group count so metadata is amortized.".into(),
-                    file_name: fname,
+                    file_name: fname.clone(),
                 });
             }
+        }
+
+        // 18. SELECT_STAR_WIDE_SCAN
+        if query.is_some_and(query_projects_star) && map.num_columns >= 32 {
+            let column_bytes: u64 = map.columns.iter().map(|c| c.total_compressed_bytes).sum();
+            let downloaded_column_bytes: u64 =
+                fa.columns.iter().map(|c| c.unique_bytes_downloaded).sum();
+            if column_bytes > 0
+                && downloaded_column_bytes.saturating_mul(10) >= column_bytes.saturating_mul(9)
+            {
+                let pct = (downloaded_column_bytes as f64 / column_bytes as f64) * 100.0;
+                out.push(Diagnostic {
+                    code: "SELECT_STAR_WIDE_SCAN".into(),
+                    severity: DiagnosticSeverity::Warning,
+                    title: "Wide SELECT * downloaded nearly every column".into(),
+                    detail: format!(
+                        "{} has {} columns; `SELECT *` uniquely fetched {} B of column data ({:.1}% of {} B compressed column bytes).",
+                        fa.file_name,
+                        map.num_columns,
+                        downloaded_column_bytes,
+                        pct,
+                        column_bytes
+                    ),
+                    remediation: "Project only the columns the query needs. Wide `SELECT *` scans defeat Parquet column pruning and inflate S3 egress.".into(),
+                    file_name: fname.clone(),
+                });
+            }
+        }
+
+        // 19. DICTIONARY_FALLBACK_BLOAT
+        let mut bloated_cols: Vec<String> = Vec::new();
+        for col_acc in &fa.columns {
+            if col_acc.bytes_downloaded == 0 {
+                continue;
+            }
+            let mut dict_bytes = 0u64;
+            let mut data_bytes = 0u64;
+            for region in &map.regions {
+                if region.column_index != Some(col_acc.column_index) {
+                    continue;
+                }
+                match region.kind {
+                    RegionKind::DictionaryPage => {
+                        dict_bytes = dict_bytes.saturating_add(region.len())
+                    }
+                    RegionKind::DataPage => data_bytes = data_bytes.saturating_add(region.len()),
+                    _ => {}
+                }
+            }
+            if dict_bytes >= 4 * 1024 && dict_bytes > data_bytes {
+                bloated_cols.push(format!(
+                    "{} (dict {} B > data {} B)",
+                    col_acc.column_name, dict_bytes, data_bytes
+                ));
+            }
+        }
+        if !bloated_cols.is_empty() {
+            let shown = bloated_cols.iter().take(5).cloned().collect::<Vec<_>>();
+            let extra = bloated_cols.len().saturating_sub(shown.len());
+            let listed = if extra > 0 {
+                format!("{}, and {extra} more", shown.join(", "))
+            } else {
+                shown.join(", ")
+            };
+            out.push(Diagnostic {
+                code: "DICTIONARY_FALLBACK_BLOAT".into(),
+                severity: DiagnosticSeverity::Warning,
+                title: "Dictionary pages larger than data pages".into(),
+                detail: format!(
+                    "Projected column(s) wrote dictionary pages larger than their data pages: {listed}."
+                ),
+                remediation: "Disable dictionary encoding for high-cardinality columns, or rewrite with a codec/page size that keeps dictionaries smaller than the data pages they describe.".into(),
+                file_name: fname,
+            });
         }
     }
 
@@ -407,7 +491,7 @@ pub fn evaluate_diagnostics(
 }
 
 /// Evaluates the 2 table-level Apache Iceberg / Delta Lake HTTP I/O diagnostic rules
-/// (completing the 17 rules: 15 Parquet file rules + 2 Lakehouse table rules).
+/// (completing the 19 rules: 17 Parquet file rules + 2 Lakehouse table rules).
 pub fn evaluate_lakehouse_diagnostics(summary: &LakehouseSummary) -> Vec<Diagnostic> {
     let mut out = Vec::new();
 
@@ -461,6 +545,44 @@ pub fn evaluate_lakehouse_diagnostics(summary: &LakehouseSummary) -> Vec<Diagnos
     out
 }
 
+/// True when the SELECT list projects `*` or `table.*` rather than `COUNT(*)`.
+fn query_projects_star(sql: &str) -> bool {
+    let lower = sql.to_ascii_lowercase();
+    let Some(select_at) = find_sql_keyword(&lower, "select") else {
+        return false;
+    };
+    let after_select = select_at + 6;
+    let from_at = find_sql_keyword(&lower[after_select..], "from")
+        .map(|idx| after_select + idx)
+        .unwrap_or(lower.len());
+    lower[after_select..from_at].split(',').any(|item| {
+        let token = item.trim();
+        token == "*" || token.ends_with(".*")
+    })
+}
+
+fn find_sql_keyword(haystack_lower: &str, keyword: &str) -> Option<usize> {
+    let bytes = haystack_lower.as_bytes();
+    let key = keyword.as_bytes();
+    let mut i = 0usize;
+    while i + key.len() <= bytes.len() {
+        if &bytes[i..i + key.len()] == key {
+            let before_ok = i == 0 || !is_sql_ident_byte(bytes[i - 1]);
+            let after = i + key.len();
+            let after_ok = after == bytes.len() || !is_sql_ident_byte(bytes[after]);
+            if before_ok && after_ok {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_sql_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
 fn median_u64(values: &mut [u64]) -> Option<u64> {
     if values.is_empty() {
         return None;
@@ -480,7 +602,9 @@ mod tests {
     use crate::analyze::metrics::{
         ColumnAccessSummary, FileTraceAnalysis, RegionCategoryBreakdown, RequestSizeStats,
     };
-    use crate::parquet_map::{ColumnChunkSummary, ColumnInfo, RowGroupInfo};
+    use crate::parquet_map::{
+        ByteRegion, ColumnChunkSummary, ColumnInfo, RegionKind, RowGroupInfo,
+    };
 
     fn dummy_map(num_rgs: usize, rg_bytes: u64, footer_len: u64, codec: &str) -> ParquetFileMap {
         let file_size = (num_rgs as u64) * rg_bytes + footer_len + 12;
@@ -684,6 +808,138 @@ mod tests {
                 .iter()
                 .any(|c| c == "COLD_METADATA_AMPLIFICATION"),
             "got {meta_codes:?}"
+        );
+    }
+
+    #[test]
+    fn query_projects_star_ignores_count_star() {
+        assert!(query_projects_star("SELECT * FROM data"));
+        assert!(query_projects_star("select data.* from data"));
+        assert!(!query_projects_star(
+            "SELECT COUNT(*), SUM(amount) FROM data WHERE event_date = 20250115"
+        ));
+        assert!(!query_projects_star(
+            "SELECT order_id, event_date, amount FROM data"
+        ));
+    }
+
+    fn wide_star_fixture() -> (ParquetFileMap, FileTraceAnalysis) {
+        let mut map = dummy_map(4, 64 * 1024, 8 * 1024, "SNAPPY");
+        map.num_columns = 32;
+        map.columns = (0..32)
+            .map(|i| ColumnInfo {
+                index: i,
+                name: format!("c{i}"),
+                physical_type: "INT64".into(),
+                logical_type: None,
+                total_compressed_bytes: 32 * 1024,
+                total_uncompressed_bytes: 32 * 1024,
+                has_bloom_filter: false,
+                has_page_index: true,
+                boundary_order: Some("UNORDERED".into()),
+            })
+            .collect();
+        let mut fa = dummy_analysis(&map, 32 * 32 * 1024, 4);
+        fa.columns = (0..32)
+            .map(|i| ColumnAccessSummary {
+                column_index: i,
+                column_name: format!("c{i}"),
+                total_compressed_bytes: 32 * 1024,
+                bytes_downloaded: 32 * 1024,
+                unique_bytes_downloaded: 32 * 1024,
+                overlap_bytes: 0,
+                row_groups_touched: 4,
+                total_row_groups: 4,
+                coverage_pct: 100.0,
+                row_group_coverage: vec![100; 4],
+            })
+            .collect();
+        (map, fa)
+    }
+
+    #[test]
+    fn fires_select_star_wide_scan_and_dictionary_fallback() {
+        let (wide_map, wide_fa) = wide_star_fixture();
+        let star_codes: Vec<String> = evaluate_diagnostics_with_query(
+            std::slice::from_ref(&wide_map),
+            std::slice::from_ref(&wide_fa),
+            Some("SELECT * FROM data"),
+        )
+        .into_iter()
+        .map(|d| d.code)
+        .collect();
+        assert!(
+            star_codes.iter().any(|c| c == "SELECT_STAR_WIDE_SCAN"),
+            "got {star_codes:?}"
+        );
+        let count_codes: Vec<String> = evaluate_diagnostics_with_query(
+            &[wide_map],
+            &[wide_fa],
+            Some("SELECT COUNT(*) FROM data"),
+        )
+        .into_iter()
+        .map(|d| d.code)
+        .collect();
+        assert!(
+            !count_codes.iter().any(|c| c == "SELECT_STAR_WIDE_SCAN"),
+            "COUNT(*) must not fire SELECT_STAR_WIDE_SCAN: {count_codes:?}"
+        );
+
+        let mut dict_map = dummy_map(2, 64 * 1024, 8 * 1024, "SNAPPY");
+        dict_map.regions = vec![
+            ByteRegion {
+                start: 4,
+                end: 4 + 12 * 1024,
+                kind: RegionKind::DictionaryPage,
+                row_group: Some(0),
+                column_index: Some(0),
+                column_name: Some("payload".into()),
+                page_index: None,
+                compression: Some("SNAPPY".into()),
+                uncompressed_bytes: Some(12 * 1024),
+                row_count: None,
+                min_value: None,
+                max_value: None,
+                null_count: None,
+                is_null_page: None,
+            },
+            ByteRegion {
+                start: 4 + 12 * 1024,
+                end: 4 + 16 * 1024,
+                kind: RegionKind::DataPage,
+                row_group: Some(0),
+                column_index: Some(0),
+                column_name: Some("payload".into()),
+                page_index: Some(0),
+                compression: Some("SNAPPY".into()),
+                uncompressed_bytes: Some(4 * 1024),
+                row_count: Some(1000),
+                min_value: None,
+                max_value: None,
+                null_count: None,
+                is_null_page: None,
+            },
+        ];
+        let mut dict_fa = dummy_analysis(&dict_map, 16 * 1024, 1);
+        dict_fa.columns = vec![ColumnAccessSummary {
+            column_index: 0,
+            column_name: "payload".into(),
+            total_compressed_bytes: 16 * 1024,
+            bytes_downloaded: 16 * 1024,
+            unique_bytes_downloaded: 16 * 1024,
+            overlap_bytes: 0,
+            row_groups_touched: 1,
+            total_row_groups: 2,
+            coverage_pct: 100.0,
+            row_group_coverage: vec![100, 0],
+        }];
+        let dict_codes: Vec<String> = evaluate_diagnostics(&[dict_map], &[dict_fa])
+            .into_iter()
+            .map(|d| d.code)
+            .collect();
+        assert!(
+            dict_codes.iter().any(|c| c == "DICTIONARY_FALLBACK_BLOAT"),
+            "got {dict_codes:?}"
         );
     }
 }

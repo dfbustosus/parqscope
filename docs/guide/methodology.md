@@ -57,7 +57,7 @@ Thus `SELECT *` and contiguous multi-column projections always report `0` false-
 
 ---
 
-## 2. Complete 17-Rule Diagnostic Catalog
+## 2. Complete 19-Rule Diagnostic Catalog
 
 | # | Rule Code | Severity | Exact Trigger Condition |
 | :-: | :--- | :--- | :--- |
@@ -78,6 +78,8 @@ Thus `SELECT *` and contiguous multi-column projections always report `0` false-
 | 15 | `SKEWED_ROW_GROUP_SIZES` | Warning | `num_row_groups >= 8` and `max(compressed RG bytes) / median >= 4.0`. |
 | 16 | `BLOOM_FILTER_NOT_UTILIZED` | Warning | File has Bloom filters, `bloom_filter_bytes == 0`, and `>= 80%` of row groups scanned. |
 | 17 | `COLD_METADATA_AMPLIFICATION` | Warning | File `> 1 MiB` and metadata bytes (`header + bloom + page index + footer`) `> 50%` of downloaded I/O. |
+| 18 | `SELECT_STAR_WIDE_SCAN` | Warning | Query projects `*`, file has `>= 32` columns, and unique column bytes downloaded are `>= 90%` of compressed column bytes. |
+| 19 | `DICTIONARY_FALLBACK_BLOAT` | Warning | A downloaded column has dictionary pages `>= 4 KiB` that are larger than its data pages. |
 
 ---
 

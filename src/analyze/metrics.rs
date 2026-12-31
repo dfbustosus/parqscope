@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::analyze::diagnostics::{
-    evaluate_diagnostics, evaluate_lakehouse_diagnostics, Diagnostic,
+    evaluate_diagnostics_with_query, evaluate_lakehouse_diagnostics, Diagnostic,
 };
 use crate::analyze::intervals::{
     analyze_overlaps, attribute_to_regions, causal_serial_waves, effective_delivered_ranges,
@@ -236,6 +236,15 @@ pub struct TraceAnalysis {
 
 /// Analyzes HTTP request events against one or more decoded [`ParquetFileMap`]s.
 pub fn analyze_trace(files: &[ParquetFileMap], requests: &[HttpRequestEvent]) -> TraceAnalysis {
+    analyze_trace_with_query(files, requests, None)
+}
+
+/// Analyzes a trace and evaluates SQL-aware diagnostic rules such as `SELECT_STAR_WIDE_SCAN`.
+pub fn analyze_trace_with_query(
+    files: &[ParquetFileMap],
+    requests: &[HttpRequestEvent],
+    query: Option<&str>,
+) -> TraceAnalysis {
     let mut by_file: BTreeMap<&str, Vec<&HttpRequestEvent>> = BTreeMap::new();
     for req in requests {
         by_file.entry(req.path.as_str()).or_default().push(req);
@@ -291,7 +300,7 @@ pub fn analyze_trace(files: &[ParquetFileMap], requests: &[HttpRequestEvent]) ->
     let projected_s3_rtt_ms = (serial_waves as u64).saturating_mul(20);
     let lakehouse = analyze_lakehouse(files, requests);
 
-    let mut diagnostics = evaluate_diagnostics(files, &file_analyses);
+    let mut diagnostics = evaluate_diagnostics_with_query(files, &file_analyses, query);
     if let Some(ref lh) = lakehouse {
         diagnostics.extend(evaluate_lakehouse_diagnostics(lh));
         diagnostics.sort_by(|a, b| {

@@ -7,7 +7,8 @@ pub mod lakehouse;
 pub mod metrics;
 
 pub use diagnostics::{
-    evaluate_diagnostics, evaluate_lakehouse_diagnostics, Diagnostic, DiagnosticSeverity,
+    evaluate_diagnostics, evaluate_diagnostics_with_query, evaluate_lakehouse_diagnostics,
+    Diagnostic, DiagnosticSeverity,
 };
 pub use diff::{diff_analyses, ColumnDiff, TraceDiff};
 pub use intervals::{
@@ -19,6 +20,6 @@ pub use lakehouse::{
     LakehouseRequestCategory, LakehouseSummary,
 };
 pub use metrics::{
-    analyze_trace, ColumnAccessSummary, FileTraceAnalysis, RegionCategoryBreakdown,
-    RequestSizeStats, RowGroupAccessSummary, TraceAnalysis,
+    analyze_trace, analyze_trace_with_query, ColumnAccessSummary, FileTraceAnalysis,
+    RegionCategoryBreakdown, RequestSizeStats, RowGroupAccessSummary, TraceAnalysis,
 };
