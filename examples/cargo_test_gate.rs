@@ -4,7 +4,7 @@
 //!   cargo run --example cargo_test_gate
 //!
 //! Or copy the `#[tokio::test]` pattern into your own integration test suite
-//! using `parqscope = { version = "0.2", default-features = false }`.
+//! using `parqscope = { version = "0.3", default-features = false }`.
 
 use parqscope::prelude::*;
 use parqscope::synth::{generate_parquet, SynthConfig, SynthLayout, DEFAULT_DEMO_QUERY};
