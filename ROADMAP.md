@@ -19,6 +19,12 @@ This roadmap tracks the evolution of `parqscope` chronologically across released
 - **Lakehouse & Multi-File Attribution (14 Diagnostics):** Multi-file dataset switching in TUI (`[`/`]`), Web Studio, and SVG cards; Apache Iceberg (`metadata.json`, manifest lists, manifests, Merge-on-Read delete files) and Delta Lake (`_delta_log`, checkpoints) HTTP I/O attribution; plus 14 diagnostic rules (including `WIDE_COALESCING_GAP`, `UNCOMPRESSED_LARGE_COLUMN`, `TINY_ROW_GROUPS`, `EXCESSIVE_FOOTER_RATIO`, `EXCESSIVE_METADATA_IO`, and `ICEBERG_DELETE_AMPLIFICATION`).
 - **Config Profiles, Expanded Gates & Full SDK Parity:** `parqscope.toml` profiles, `max_serial_waves` and `max_coalescing_gap_pct` SLO keys, `--repeat` dispersion statistics, `.pre-commit-hooks.yaml`, `pytest` & `cargo test` gate helpers, and parallelized macOS release builds.
 
+## v0.3.0 — Remote files, workload optimization & layout findings (Delivered)
+
+- **Remote files:** `parqscope <url>` and `run <url>` for `https://`, public `s3://`, `gs://`, and `hf://` objects.
+- **Workload optimization:** `optimize --workload queries.sql` with Z-order candidates and per-query regressions.
+- **Diagnostics:** `MISSING_STATISTICS`, layout findings in `inspect`, and file-wide sort order detection.
+
 ## v0.2.5 — 21-rule linter, directory datasets, nested/Hive suites & TUI HTML export (Delivered)
 
 - **Diagnostics:** Added `SELECT_STAR_WIDE_SCAN`, `DICTIONARY_FALLBACK_BLOAT`, `DELTA_UNIFORM_MIXED_METADATA`, and `LIQUID_CLUSTERING_WHERE_MISMATCH`.
@@ -41,14 +47,14 @@ This roadmap tracks the evolution of `parqscope` chronologically across released
 - **Spark and Trino adapters:** First-class `--engine spark` / `--engine trino` support.
 - **Community onboarding:** Contributor Covenant, GitHub Discussions, landing-page demos, social preview image, and `parqscope doctor` first-run hints.
 
-## v0.3 — Deeper Lakehouse, Distributed Engines & Historical Trends (Planned)
+## v0.4 — Deeper Lakehouse, Distributed Engines & Historical Trends (Planned)
 
 - **Expanded Engine Adapters:** First-class auto-detected adapters for Apache Spark (`pyspark` / `spark-sql`) and Trino CLI (delivered in Unreleased); remaining: Velox/Presto native adapters and Apache Arrow C++/Go readers.
 - **Iceberg v3 & Delta Deletion Vectors:** Fine-grained Puffin stats, Iceberg v3 Deletion Vector (DV) bitmap attribution (delivered in Unreleased), and Delta UniForm / Liquid Clustering layout diagnostics (delivered in Unreleased).
 - **Proxy Recording Enhancements:** Optional local disk caching mode, HTTP/2 multiplexing telemetry in `parqscope proxy`, and multi-bucket S3/R2/GCS cost rollups.
-- **Leaderboard & Studio Evolution:** Engine version-over-version regression timelines on the Open Engine I/O Leaderboard, Z-order for single-query `parqscope optimize` (delivered for `--workload` in Unreleased), Hilbert curve candidates, and CSV / JSONL summary exporters.
+- **Leaderboard & Studio Evolution:** Engine version-over-version regression timelines on the Open Engine I/O Leaderboard, Z-order for single-query `parqscope optimize` (delivered for `--workload` in v0.3.0), Hilbert curve candidates, and CSV / JSONL summary exporters.
 
 ## v1.0 — Long-Term Schema & Library Stability (Planned)
 
 - Formal `TraceReport` v1 stability guarantee backed by `cargo-semver-checks` across the Rust library (`default-features = false`), Python SDK, MCP tool contracts, and GitHub Action inputs/outputs.
-- Multi-query workload optimization (`parqscope optimize --workload queries.sql`): delivered in Unreleased. Remaining: directories as input and MCP support.
+- Multi-query workload optimization (`parqscope optimize --workload queries.sql`): delivered in v0.3.0. Remaining: directories as input and MCP support.
