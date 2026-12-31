@@ -1,11 +1,11 @@
 {
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Visualize, compare, and CI-gate what SQL and dataframe engines actually download from Parquet files over HTTP.",
   "homepage": "https://dfbustosus.github.io/parqscope/",
   "license": "Apache-2.0",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/dfbustosus/parqscope/releases/download/v0.3.1/parqscope-v0.3.1-x86_64-pc-windows-msvc.zip",
+      "url": "https://github.com/dfbustosus/parqscope/releases/download/v0.3.2/parqscope-v0.3.2-x86_64-pc-windows-msvc.zip",
       "hash": "a86281c50be7779bcf087d39a5051adbd5d68a4369a2456c2fbdb8905a5220b0",
       "bin": "parqscope.exe"
     }
