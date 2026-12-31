@@ -541,7 +541,7 @@ async fn run_clickhouse_cli(
     version: Option<String>,
     spec: &RunSpec,
 ) -> Result<EngineMetadata> {
-    let url_expr = format!("url('{}', 'Parquet')", escape_sql_single(&spec.url));
+    let url_expr = clickhouse_parquet_source(spec);
     let mut query =
         rewrite_clickhouse_from_data(&spec.query.replace("{{url}}", &url_expr), &url_expr);
     if let Some(method) = spec.clickhouse_read_method {
@@ -866,18 +866,32 @@ async fn run_builtin_probe(spec: &RunSpec) -> Result<EngineMetadata> {
         .build()
         .map_err(|e| Error::Http(e.to_string()))?;
 
-    let probe_url = if spec.directory_dataset {
-        spec.file_urls
-            .first()
-            .cloned()
-            .unwrap_or_else(|| spec.url.clone())
-    } else {
-        spec.url.clone()
-    };
+    let mut rows_matched_estimate = 0_u64;
+    for probe_url in dataset_urls(spec) {
+        rows_matched_estimate = rows_matched_estimate
+            .saturating_add(probe_single_parquet_url(&client, &probe_url, &spec.query).await?);
+    }
 
+    let wall_time_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    Ok(EngineMetadata {
+        name: "builtin-probe".into(),
+        version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        command: Some("parqscope builtin HTTP Range probe".into()),
+        result_rows: Some(rows_matched_estimate),
+        result_sha256: None,
+        exit_code: 0,
+        wall_time_ms,
+    })
+}
+
+async fn probe_single_parquet_url(
+    client: &reqwest::Client,
+    probe_url: &str,
+    query: &str,
+) -> Result<u64> {
     // 1. HEAD to discover file size
     let head = client
-        .head(&probe_url)
+        .head(probe_url)
         .send()
         .await
         .map_err(|e| Error::Http(e.to_string()))?;
@@ -898,7 +912,7 @@ async fn run_builtin_probe(spec: &RunSpec) -> Result<EngineMetadata> {
     let tail_size = (64 * 1024_u64).min(file_size);
     let mut cached_start = file_size - tail_size;
     let tail_resp = client
-        .get(&probe_url)
+        .get(probe_url)
         .header("Range", format!("bytes={cached_start}-{}", file_size - 1))
         .send()
         .await
@@ -926,7 +940,7 @@ async fn run_builtin_probe(spec: &RunSpec) -> Result<EngineMetadata> {
     // 3. If Thrift footer extends earlier than the 64 KiB speculative tail, fetch the exact missing prefix
     if footer_offset < cached_start {
         let prefix_resp = client
-            .get(&probe_url)
+            .get(probe_url)
             .header(
                 "Range",
                 format!("bytes={footer_offset}-{}", cached_start - 1),
@@ -957,8 +971,8 @@ async fn run_builtin_probe(spec: &RunSpec) -> Result<EngineMetadata> {
         .map(|i| schema.column(i).path().string())
         .collect();
 
-    let predicates = parse_sql_predicates(&spec.query);
-    let q_lower = spec.query.to_ascii_lowercase();
+    let predicates = parse_sql_predicates(query);
+    let q_lower = query.to_ascii_lowercase();
     let is_metadata_only_count = q_lower.contains("count(*)")
         && !q_lower.contains(" where ")
         && !q_lower.contains(" group by ");
@@ -1008,7 +1022,7 @@ async fn run_builtin_probe(spec: &RunSpec) -> Result<EngineMetadata> {
                     continue;
                 }
                 let resp = client
-                    .get(&probe_url)
+                    .get(probe_url)
                     .header("Range", format!("bytes={chunk_start}-{}", fetch_end - 1))
                     .send()
                     .await
@@ -1018,16 +1032,7 @@ async fn run_builtin_probe(spec: &RunSpec) -> Result<EngineMetadata> {
         }
     }
 
-    let wall_time_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    Ok(EngineMetadata {
-        name: "builtin-probe".into(),
-        version: Some(env!("CARGO_PKG_VERSION").to_string()),
-        command: Some("parqscope builtin HTTP Range probe".into()),
-        result_rows: Some(rows_matched_estimate),
-        result_sha256: None,
-        exit_code: 0,
-        wall_time_ms,
-    })
+    Ok(rows_matched_estimate)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1395,6 +1400,20 @@ fn duckdb_parquet_source(spec: &RunSpec) -> String {
             .collect::<Vec<_>>()
             .join(", ");
         format!("[{list}]")
+    }
+}
+
+fn clickhouse_parquet_source(spec: &RunSpec) -> String {
+    let urls = dataset_urls(spec);
+    if urls.len() == 1 {
+        format!("url('{}', 'Parquet')", escape_sql_single(&urls[0]))
+    } else {
+        let union = urls
+            .iter()
+            .map(|u| format!("SELECT * FROM url('{}', 'Parquet')", escape_sql_single(u)))
+            .collect::<Vec<_>>()
+            .join(" UNION ALL ");
+        format!("({union})")
     }
 }
 
