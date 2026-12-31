@@ -45,16 +45,19 @@ claude mcp add parqscope -- uvx parqscope --mcp
 
 > If `parqscope` is already installed natively via Homebrew or Cargo, replace `"command": "uvx", "args": ["parqscope", "--mcp"]` with `"command": "parqscope", "args": ["--mcp"]`. A container transport is also published in `server.json` (`ghcr.io/dfbustosus/parqscope:v0.3.0 --mcp`).
 
-### All 6 Exposed MCP Tools
+### All 7 Exposed MCP Tools
 
 | Tool Name | Required Args | Optional Args | Purpose |
 | :--- | :--- | :--- | :--- |
 | `parqscope_doctor` | *(none)* | — | Discover locally installed query engines (DuckDB, Polars, DataFusion, PyArrow, ClickHouse, Spark, Trino) and versions. |
-| `parqscope_inspect` | `path` | `include_raw_regions` | Decode static Parquet byte layout, compression ratios, `ColumnIndex` sort order, Page Index, and Bloom filters. |
-| `parqscope_trace` | `path`, `query` | `engine`, `net_profile`, `slo`, `include_raw_regions` | Trace HTTP Range bytes, overlap %, causal S3 RTT waves, pruning %, 21 diagnostics, and optional SLO verdict. |
+| `parqscope_inspect` | `path` | `include_raw_regions` | Decode the byte layout of a file or URL: layout problems, compression ratios, `ColumnIndex` sort order, Page Index, and Bloom filters. |
+| `parqscope_trace` | `path`, `query` | `engine`, `net_profile`, `slo`, `include_raw_regions` | Trace HTTP Range bytes, overlap %, causal S3 RTT waves, pruning %, 22 diagnostics, and optional SLO verdict. |
 | `parqscope_compare` | `baseline`, `candidate` | `slo` | Diff two saved `TraceReport` JSON files and evaluate declarative SLO / regression thresholds. |
 | `parqscope_demo` | *(none)* | `rows`, `row_group_rows`, `engine` | Run the built-in sorted-vs-shuffled experiment with zero local Parquet files required. |
 | `parqscope_optimize` | `path`, `query` | `engine`, `sort_by`, `codecs`, `row_group_rows`, `bloom`, `queries_per_day`, `out` | Counterfactually test Parquet physical layouts, verify SHA-256 parity, and return S3/R2/GCS USD savings. |
+| `parqscope_optimize_workload` | `path`, `queries` | `engine`, `sort_by`, `codecs`, `row_group_rows`, `bloom`, `queries_per_day`, `out` | Find one layout for many queries. `queries` is an array of `{ "sql", "name", "weight" }`; only `sql` is required. |
+
+`path` in `parqscope_inspect` and `parqscope_trace` may be a URL (`https://`, including presigned, plus public `s3://`, `gs://`, and `hf://datasets/...`). Omit `net_profile` for a URL: it is traced over the real network. The two `optimize` tools need a local file.
 
 Test the JSON-RPC handshake directly from your terminal using [`examples/mcp-demo.sh`](../../examples/mcp-demo.sh):
 
@@ -112,7 +115,7 @@ Embed `parqscope` without CLI or TUI dependencies (`clap`, `ratatui`, `crossterm
 
 ```toml
 [dependencies]
-parqscope = { version = "0.2", default-features = false }
+parqscope = { version = "0.3", default-features = false }
 ```
 
 Use `parqscope::prelude::*` inside integration tests or benchmarks (full runnable example in [`examples/cargo_test_gate.rs`](../../examples/cargo_test_gate.rs)):

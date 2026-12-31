@@ -226,9 +226,6 @@ pub fn parse_workload(text: &str) -> Result<Vec<WorkloadQuery>> {
                 let name = name
                     .take()
                     .unwrap_or_else(|| format!("q{}", queries.len() + 1));
-                if queries.iter().any(|q| q.name == name) {
-                    return Err(Error::Config(format!("duplicate query name `{name}`")));
-                }
                 queries.push(WorkloadQuery {
                     name,
                     sql: statement.to_string(),
@@ -278,6 +275,12 @@ pub fn parse_workload(text: &str) -> Result<Vec<WorkloadQuery>> {
         }
     }
 
+    validate_queries(&queries)?;
+    Ok(queries)
+}
+
+/// Checks a workload however it was built: SQL file, MCP arguments, or library code.
+fn validate_queries(queries: &[WorkloadQuery]) -> Result<()> {
     if queries.is_empty() {
         return Err(Error::Config("the workload contains no SQL queries".into()));
     }
@@ -287,7 +290,22 @@ pub fn parse_workload(text: &str) -> Result<Vec<WorkloadQuery>> {
             queries.len()
         )));
     }
-    Ok(queries)
+    for (i, query) in queries.iter().enumerate() {
+        let name = &query.name;
+        if query.sql.trim().is_empty() {
+            return Err(Error::Config(format!("query `{name}` has no SQL")));
+        }
+        if !(query.weight.is_finite() && query.weight > 0.0) {
+            return Err(Error::Config(format!(
+                "query weight must be a positive number (got `{}` for `{name}`)",
+                query.weight
+            )));
+        }
+        if queries[..i].iter().any(|q| q.name == *name) {
+            return Err(Error::Config(format!("duplicate query name `{name}`")));
+        }
+    }
+    Ok(())
 }
 
 /// Builds the row orders worth comparing, most promising first.
@@ -449,9 +467,7 @@ pub async fn run_workload(
     if !opts.input_path.is_file() {
         return Err(Error::InvalidPath(opts.input_path.clone()));
     }
-    if opts.queries.is_empty() {
-        return Err(Error::Config("the workload contains no SQL queries".into()));
-    }
+    validate_queries(&opts.queries)?;
     let input_map = decode_parquet_file(&opts.input_path)?;
     let batch = load_parquet_as_single_batch(&opts.input_path)?;
     let columns: Vec<String> = batch

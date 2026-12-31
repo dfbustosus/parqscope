@@ -9,7 +9,7 @@ use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
 
-use crate::analyze::diff_analyses;
+use crate::analyze::{analyze_trace, diff_analyses};
 use crate::doctor::run_doctor;
 use crate::engines::{detect_engines, ClickHouseReadMethod, EngineKind};
 use crate::error::Result;
@@ -17,8 +17,12 @@ use crate::gates::{evaluate_gate, SloPolicy};
 use crate::mcp::schema::tool_definitions;
 use crate::optimize::{run_optimize, CodecChoice, OptimizeOptions};
 use crate::parquet_map::{decode_parquet_file, ParquetFileMap};
+use crate::remote::{fetch_remote_map, trace_remote_query, RemoteParquet};
 use crate::runner::{run_demo, trace_query, TraceRunOptions};
 use crate::trace::{load_trace_json, NetworkProfile, TraceReport};
+use crate::workload::{
+    run_workload, QueryMeasurement, WorkloadOptions, WorkloadQuery, WorkloadReport,
+};
 
 const PROTOCOL_VERSION: &str = "2025-03-26";
 
@@ -188,11 +192,28 @@ async fn dispatch_tool(name: &str, args: &Value) -> Value {
                 .get("include_raw_regions")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            match decode_parquet_file(&PathBuf::from(path)) {
-                Ok(map) if include_raw => {
+            let decoded = match RemoteParquet::parse(path) {
+                Ok(Some(remote)) => fetch_remote_map(&remote)
+                    .await
+                    .map(|r| (r.map, Some((r.fetched_bytes, r.request_count)))),
+                Ok(None) => decode_parquet_file(&PathBuf::from(path)).map(|map| (map, None)),
+                Err(e) => Err(e),
+            };
+            match decoded {
+                Ok((map, _)) if include_raw => {
                     tool_json(&serde_json::to_value(map).unwrap_or_else(|_| json!({})))
                 }
-                Ok(map) => tool_json(&compact_file_map(&map)),
+                Ok((map, fetched)) => {
+                    let mut payload = compact_file_map(&map);
+                    // With zero requests only the rules about the file itself can fire.
+                    payload["layout_findings"] =
+                        json!(analyze_trace(std::slice::from_ref(&map), &[]).diagnostics);
+                    if let Some((bytes, requests)) = fetched {
+                        payload["inspect_cost"] =
+                            json!({ "bytes_downloaded": bytes, "http_requests": requests });
+                    }
+                    tool_json(&payload)
+                }
                 Err(e) => tool_error(&e.to_string()),
             }
         }
@@ -231,7 +252,16 @@ async fn dispatch_tool(name: &str, args: &Value) -> Value {
                 Err(e) => return tool_error(&e.to_string()),
             };
 
-            match trace_query(&TraceRunOptions {
+            let remote = match RemoteParquet::parse(path) {
+                Ok(remote) => remote,
+                Err(e) => return tool_error(&e.to_string()),
+            };
+            if remote.is_some() && !net_str.eq_ignore_ascii_case("local") {
+                return tool_error(
+                    "`net_profile` simulates a network for local files; a URL is traced over the real one, so omit it",
+                );
+            }
+            let opts = TraceRunOptions {
                 path: PathBuf::from(path),
                 query: query.to_string(),
                 engine,
@@ -240,9 +270,12 @@ async fn dispatch_tool(name: &str, args: &Value) -> Value {
                 net_profile,
                 verify_results: true,
                 clickhouse_read_method,
-            })
-            .await
-            {
+            };
+            let traced = match &remote {
+                Some(remote) => Box::pin(trace_remote_query(remote, &opts)).await,
+                None => trace_query(&opts).await,
+            };
+            match traced {
                 Ok(report) => {
                     let verdict = policy.as_ref().map(|p| evaluate_gate(&report, None, p));
                     let mut payload = if include_raw {
@@ -341,59 +374,25 @@ async fn dispatch_tool(name: &str, args: &Value) -> Value {
             let Some(query) = args.get("query").and_then(Value::as_str) else {
                 return tool_error("missing required argument `query`");
             };
-            let engine_str = args.get("engine").and_then(Value::as_str).unwrap_or("auto");
-            let engine = match resolve_mcp_engine(engine_str) {
-                Ok(e) => e,
-                Err(e) => return tool_error(&e),
+            let layout = match LayoutArgs::parse(path, args) {
+                Ok(layout) => layout,
+                Err(msg) => return tool_error(&msg),
             };
-            let sort_by: Vec<String> = args
-                .get("sort_by")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(ToOwned::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let codecs: Vec<CodecChoice> = match args.get("codecs").and_then(Value::as_array) {
-                Some(arr) => {
-                    let mut parsed = Vec::new();
-                    for item in arr {
-                        if let Some(s) = item.as_str() {
-                            match CodecChoice::parse(s) {
-                                Ok(c) => parsed.push(c),
-                                Err(e) => return tool_error(&e.to_string()),
-                            }
-                        }
-                    }
-                    parsed
-                }
-                None => vec![CodecChoice::Snappy, CodecChoice::Gzip],
-            };
-            let row_group_rows = args
-                .get("row_group_rows")
-                .and_then(Value::as_u64)
-                .map(|v| v as usize);
-            let test_bloom = args.get("bloom").and_then(Value::as_bool).unwrap_or(false);
-            let queries_per_day = args
-                .get("queries_per_day")
-                .and_then(Value::as_u64)
-                .unwrap_or(10_000);
-            let out_parquet = args.get("out").and_then(Value::as_str).map(PathBuf::from);
 
             match run_optimize(&OptimizeOptions {
                 input_path: PathBuf::from(path),
                 query: query.to_string(),
-                engine,
+                engine: layout.engine,
                 custom_cmd: None,
-                sort_by,
-                codecs,
-                row_group_rows,
-                test_bloom,
-                queries_per_day,
+                sort_by: layout.sort_by,
+                codecs: layout
+                    .codecs
+                    .unwrap_or_else(|| vec![CodecChoice::Snappy, CodecChoice::Gzip]),
+                row_group_rows: layout.row_group_rows,
+                test_bloom: layout.test_bloom,
+                queries_per_day: layout.queries_per_day,
                 network_profile: NetworkProfile::local(),
-                out_parquet,
+                out_parquet: layout.out_parquet,
             })
             .await
             {
@@ -440,8 +439,181 @@ async fn dispatch_tool(name: &str, args: &Value) -> Value {
                 Err(e) => tool_error(&e.to_string()),
             }
         }
+        "parqscope_optimize_workload" => {
+            let Some(path) = args.get("path").and_then(Value::as_str) else {
+                return tool_error("missing required argument `path`");
+            };
+            let queries = match parse_workload_args(args) {
+                Ok(queries) => queries,
+                Err(msg) => return tool_error(&msg),
+            };
+            let layout = match LayoutArgs::parse(path, args) {
+                Ok(layout) => layout,
+                Err(msg) => return tool_error(&msg),
+            };
+            let opts = WorkloadOptions {
+                input_path: PathBuf::from(path),
+                queries,
+                engine: layout.engine,
+                custom_cmd: None,
+                sort_by: layout.sort_by,
+                codecs: layout.codecs.unwrap_or_default(),
+                row_group_rows: layout.row_group_rows,
+                test_bloom: layout.test_bloom,
+                queries_per_day: layout.queries_per_day,
+                network_profile: NetworkProfile::local(),
+                out_parquet: layout.out_parquet,
+            };
+            match Box::pin(run_workload(&opts, &|_| {})).await {
+                Ok(report) => tool_json(&compact_workload_report(&report)),
+                Err(e) => tool_error(&e.to_string()),
+            }
+        }
         other => tool_error(&format!("unknown tool `{other}`")),
     }
+}
+
+/// Arguments shared by `parqscope_optimize` and `parqscope_optimize_workload`.
+struct LayoutArgs {
+    engine: EngineKind,
+    sort_by: Vec<String>,
+    codecs: Option<Vec<CodecChoice>>,
+    row_group_rows: Option<usize>,
+    test_bloom: bool,
+    queries_per_day: u64,
+    out_parquet: Option<PathBuf>,
+}
+
+impl LayoutArgs {
+    fn parse(path: &str, args: &Value) -> std::result::Result<Self, String> {
+        if RemoteParquet::parse(path)
+            .map_err(|e| e.to_string())?
+            .is_some()
+        {
+            return Err(
+                "optimizing rewrites the file, so `path` must be a local copy: download it first"
+                    .into(),
+            );
+        }
+        let strings = |key: &str| {
+            args.get(key).and_then(Value::as_array).map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect::<Vec<String>>()
+            })
+        };
+        Ok(Self {
+            engine: resolve_mcp_engine(
+                args.get("engine").and_then(Value::as_str).unwrap_or("auto"),
+            )?,
+            sort_by: strings("sort_by").unwrap_or_default(),
+            codecs: strings("codecs")
+                .map(|names| names.iter().map(|n| CodecChoice::parse(n)).collect())
+                .transpose()
+                .map_err(|e: crate::error::Error| e.to_string())?,
+            row_group_rows: args
+                .get("row_group_rows")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize),
+            test_bloom: args.get("bloom").and_then(Value::as_bool).unwrap_or(false),
+            queries_per_day: args
+                .get("queries_per_day")
+                .and_then(Value::as_u64)
+                .unwrap_or(10_000),
+            out_parquet: args.get("out").and_then(Value::as_str).map(PathBuf::from),
+        })
+    }
+}
+
+fn parse_workload_args(args: &Value) -> std::result::Result<Vec<WorkloadQuery>, String> {
+    let Some(items) = args.get("queries").and_then(Value::as_array) else {
+        return Err("missing required argument `queries` (an array of {sql, name, weight})".into());
+    };
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let Some(sql) = item.get("sql").and_then(Value::as_str) else {
+                return Err(format!("`queries[{i}]` needs a string `sql`"));
+            };
+            let weight = match item.get("weight") {
+                None | Some(Value::Null) => 1.0,
+                Some(w) => w
+                    .as_f64()
+                    .ok_or_else(|| format!("`queries[{i}].weight` must be a number"))?,
+            };
+            Ok(WorkloadQuery {
+                name: item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| format!("q{}", i + 1), ToOwned::to_owned),
+                sql: sql.trim().trim_end_matches(';').to_string(),
+                weight,
+            })
+        })
+        .collect()
+}
+
+/// One line per layout, with per-query detail only for the layouts worth choosing.
+fn compact_workload_report(report: &WorkloadReport) -> Value {
+    let detail = |index: Option<usize>| {
+        let candidate = report.candidates.get(index?)?;
+        let cost = |m: &QueryMeasurement| {
+            json!({
+                "bytes_downloaded": m.bytes_downloaded,
+                "http_requests": m.http_requests,
+                "row_group_pruning_pct": m.row_group_pruning_pct
+            })
+        };
+        let queries: Vec<Value> = report
+            .queries
+            .iter()
+            .zip(report.baseline.iter().zip(&candidate.queries))
+            .map(|(query, (before, after))| {
+                json!({
+                    "name": query.name,
+                    "weight": query.weight,
+                    "before": cost(before),
+                    "after": cost(after),
+                    "parity_verified": after.parity_verified
+                })
+            })
+            .collect();
+        Some(json!({
+            "name": candidate.layout.name(),
+            "layout": candidate.layout,
+            "bytes_reduction_pct": candidate.bytes_reduction_pct,
+            "regressed_queries": candidate.regressed_queries,
+            "queries": queries
+        }))
+    };
+    let candidates: Vec<Value> = report
+        .candidates
+        .iter()
+        .map(|c| {
+            json!({
+                "name": c.layout.name(),
+                "file_size_bytes": c.file_size_bytes,
+                "weighted_bytes": c.weighted_bytes,
+                "bytes_reduction_pct": c.bytes_reduction_pct,
+                "regressed_queries": c.regressed_queries,
+                "results_match": c.queries.iter().all(|q| q.parity_verified != Some(false))
+            })
+        })
+        .collect();
+    json!({
+        "input_file": report.input_file,
+        "input_file_size_bytes": report.input_file_size_bytes,
+        "engine": report.engine,
+        "baseline_weighted_bytes": report.baseline_weighted_bytes,
+        "recommended": detail(report.recommended_index),
+        "best_without_regressions": detail(report.no_regression_index),
+        "candidates": candidates,
+        "written_output_path": report.written_output_path,
+        "cost_projections": report.cost_projections
+    })
 }
 
 fn resolve_mcp_engine(engine_str: &str) -> std::result::Result<EngineKind, String> {
@@ -534,6 +706,8 @@ fn rpc_error(id: Value, code: i32, message: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::ParquetServer;
+    use crate::synth::{generate_synth, SynthConfig, SynthLayout, DEFAULT_DEMO_QUERY};
 
     #[tokio::test]
     async fn handles_initialize_tools_list_and_doctor() {
@@ -545,7 +719,7 @@ mod tests {
         let list = handle_rpc_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
             .await
             .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 6);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 7);
 
         let doc = handle_rpc_line(
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"parqscope_doctor","arguments":{}}}"#,
@@ -564,6 +738,122 @@ mod tests {
         let parsed: Value = serde_json::from_str(text).unwrap();
         assert_eq!(parsed["runs"].as_array().unwrap().len(), 2);
         assert!(parsed["diff"]["bytes_ratio"].as_f64().unwrap() > 1.0);
+    }
+
+    async fn call(name: &str, args: Value) -> (bool, Value) {
+        let request = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": name, "arguments": args }
+        });
+        let reply = handle_rpc_line(&request.to_string()).await.unwrap();
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        (
+            reply["result"]["isError"].as_bool().unwrap(),
+            serde_json::from_str(text).unwrap_or_else(|_| json!(text)),
+        )
+    }
+
+    fn shuffled_file(dir: &std::path::Path) -> PathBuf {
+        let path = dir.join("events.parquet");
+        generate_synth(
+            &path,
+            &SynthConfig {
+                rows: 8_192,
+                row_group_rows: 1_024,
+                layout: SynthLayout::Shuffled,
+                ..SynthConfig::default()
+            },
+        )
+        .unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn inspects_and_traces_a_url_like_the_local_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = shuffled_file(dir.path());
+        let server = ParquetServer::bind_path(&path, NetworkProfile::local())
+            .await
+            .unwrap();
+        let url = format!("{}?X-Amz-Signature=topsecret", server.primary_url());
+
+        let (is_error, remote) = call("parqscope_inspect", json!({ "path": url })).await;
+        assert!(!is_error, "{remote}");
+        let (_, local) = call("parqscope_inspect", json!({ "path": path })).await;
+        assert_eq!(remote["columns"], local["columns"]);
+        assert_eq!(remote["layout_findings"], local["layout_findings"]);
+        assert!(remote["inspect_cost"]["bytes_downloaded"].as_u64().unwrap() > 0);
+        assert!(local.get("inspect_cost").is_none());
+
+        let args = |target: Value| json!({ "path": target, "query": DEFAULT_DEMO_QUERY, "engine": "probe" });
+        let (is_error, remote) = call("parqscope_trace", args(json!(url))).await;
+        assert!(!is_error, "{remote}");
+        let (_, local) = call("parqscope_trace", args(json!(path))).await;
+        assert_eq!(
+            remote["analysis"]["total_bytes_downloaded"],
+            local["analysis"]["total_bytes_downloaded"]
+        );
+        assert!(!remote.to_string().contains("topsecret"));
+
+        let mut simulated = args(json!(url));
+        simulated["net_profile"] = json!("wan");
+        let (is_error, message) = call("parqscope_trace", simulated).await;
+        assert!(is_error && message.as_str().unwrap().contains("net_profile"));
+
+        let (is_error, message) = call("parqscope_optimize", args(json!(url))).await;
+        assert!(is_error && message.as_str().unwrap().contains("local copy"));
+        assert!(!message.to_string().contains("topsecret"));
+    }
+
+    #[tokio::test]
+    async fn optimizes_a_workload_from_json_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = shuffled_file(dir.path());
+        let (is_error, report) = call(
+            "parqscope_optimize_workload",
+            json!({
+                "path": path,
+                "engine": "probe",
+                "queries": [
+                    { "name": "daily", "sql": format!("{DEFAULT_DEMO_QUERY};"), "weight": 5 },
+                    { "sql": "SELECT COUNT(*) FROM data" }
+                ]
+            }),
+        )
+        .await;
+        assert!(!is_error, "{report}");
+        let queries = report["recommended"]["queries"].as_array().unwrap();
+        assert_eq!(queries[0]["name"], "daily");
+        assert_eq!(queries[1]["name"], "q2");
+        assert!(
+            report["recommended"]["bytes_reduction_pct"]
+                .as_f64()
+                .unwrap()
+                > 0.0
+        );
+
+        for (queries, expected) in [
+            (json!(null), "missing required argument `queries`"),
+            (json!([]), "no SQL queries"),
+            (json!(["SELECT 1"]), "`queries[0]` needs"),
+            (
+                json!([{ "sql": "SELECT 1", "weight": 0 }]),
+                "positive number",
+            ),
+            (
+                json!([{ "sql": "SELECT 1", "weight": "5" }]),
+                "must be a number",
+            ),
+            (
+                json!([{ "sql": "SELECT 1", "name": "a" }, { "sql": "SELECT 2", "name": "a" }]),
+                "duplicate query name",
+            ),
+        ] {
+            let args = json!({ "path": path, "engine": "probe", "queries": queries });
+            let (is_error, message) = call("parqscope_optimize_workload", args).await;
+            let message = message.as_str().unwrap();
+            assert!(is_error && message.contains(expected), "{message}");
+        }
     }
 
     #[tokio::test]

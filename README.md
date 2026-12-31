@@ -439,14 +439,15 @@ Click any one-click install badge at the top of this README, or add to `.cursor/
 }
 ```
 
-Exposes **6** cancel-safe JSON-RPC 2.0 stdio tools (compact agent-friendly JSON by default; pass `include_raw_regions: true` for full per-page byte maps; try [`examples/mcp-demo.sh`](examples/mcp-demo.sh)):
+Exposes **7** cancel-safe JSON-RPC 2.0 stdio tools (compact agent-friendly JSON by default; pass `include_raw_regions: true` for full per-page byte maps; try [`examples/mcp-demo.sh`](examples/mcp-demo.sh)):
 
 | Tool | Purpose |
 | :--- | :--- |
-| `parqscope_trace` | Trace a SQL query over HTTP Range requests with optional declarative `slo` evaluation. |
+| `parqscope_trace` | Trace a SQL query against a local file, directory, or URL, with optional declarative `slo` evaluation. |
 | `parqscope_compare` | Diff two saved `TraceReport` JSON files against SLO and regression thresholds. |
-| `parqscope_inspect` | Inspect static Parquet layout, `ColumnIndex` sort order, Page Index, and Bloom filters. |
+| `parqscope_inspect` | Inspect the layout of a file or URL: layout problems, `ColumnIndex` sort order, Page Index, and Bloom filters. |
 | `parqscope_optimize` | Counterfactually rewrite & re-trace candidate layouts with SHA-256 parity and USD savings. |
+| `parqscope_optimize_workload` | Find one layout for many weighted queries, and name any query it makes worse. |
 | `parqscope_demo` | Run the built-in sorted-vs-shuffled experiment with zero local files required. |
 | `parqscope_doctor` | Discover installed local query engines and versions. |
 
@@ -494,7 +495,7 @@ Full `cargo test` gate example in [`examples/cargo_test_gate.rs`](examples/cargo
 
 ```toml
 [dependencies]
-parqscope = { version = "0.2", default-features = false }
+parqscope = { version = "0.3", default-features = false }
 ```
 
 ```rust

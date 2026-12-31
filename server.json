@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.dfbustosus/parqscope",
   "title": "parqscope",
-  "description": "Visualize, compare, and CI-gate what SQL and dataframe engines actually download from Parquet files over HTTP.",
+  "description": "See and cut the bytes SQL engines download from Parquet files, local or remote, over HTTP.",
   "websiteUrl": "https://dfbustosus.github.io/parqscope/",
   "repository": {
     "url": "https://github.com/dfbustosus/parqscope",

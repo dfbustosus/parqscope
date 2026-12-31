@@ -74,7 +74,7 @@ flowchart LR
 | `src/config.rs` | Zero-dependency `parqscope.toml` parser with `[defaults]` and named `[profiles.<name>]` inheritance (`ParqscopeConfig`). |
 | `src/report/` | Deterministic exporters: terminal block heatmaps, dark/light SVG cards, offline HTML, Markdown, sticky GitHub PR comments (`<!-- parqscope-ci-gate -->`), JUnit XML, and SARIF 2.1.0. |
 | `src/tui/`, `src/ui/` | Keyboard-driven 5-tab Ratatui TUI (`--tui`) and loopback-only zero-CDN embedded Web Studio (`--ui`) with `#share=v1.` compressed permalink encoding. |
-| `src/mcp/` | Cancel-safe newline-delimited JSON-RPC 2.0 stdio Model Context Protocol server (`--mcp`) exposing 6 tools. |
+| `src/mcp/` | Cancel-safe newline-delimited JSON-RPC 2.0 stdio Model Context Protocol server (`--mcp`) exposing 7 tools. |
 
 ---
 

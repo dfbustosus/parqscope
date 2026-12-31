@@ -10,7 +10,7 @@ Welcome! These scoped, self-contained tasks are great ways to make your first co
 
 ## 2. New Diagnostic Lint Rules (`src/analyze/diagnostics.rs`)
 
-> Note: 21 rules are implemented, including `SELECT_STAR_WIDE_SCAN`, `DICTIONARY_FALLBACK_BLOAT`, `DELTA_UNIFORM_MIXED_METADATA`, and `LIQUID_CLUSTERING_WHERE_MISMATCH`.
+> Note: 22 rules are implemented, including `SELECT_STAR_WIDE_SCAN`, `DICTIONARY_FALLBACK_BLOAT`, `DELTA_UNIFORM_MIXED_METADATA`, and `LIQUID_CLUSTERING_WHERE_MISMATCH`.
 
 ## 3. Lakehouse & Optimizer Enhancements (`src/analyze/lakehouse.rs`, `src/optimize.rs`)
 

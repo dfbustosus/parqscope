@@ -45,8 +45,8 @@ pub struct Diagnostic {
     pub file_name: Option<String>,
 }
 
-/// Evaluates all 17 Parquet file diagnostic rules across the analyzed files in a trace
-/// (paired with [`evaluate_lakehouse_diagnostics`] for all 21 rules: 17 Parquet file
+/// Evaluates all 18 Parquet file diagnostic rules across the analyzed files in a trace
+/// (paired with [`evaluate_lakehouse_diagnostics`] for all 22 rules: 18 Parquet file
 /// rules + 4 Lakehouse table rules).
 pub fn evaluate_diagnostics(
     maps: &[ParquetFileMap],

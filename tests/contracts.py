@@ -303,9 +303,9 @@ def main() -> int:
         mcp_lines = [json.loads(line) for line in mcp_proc.stdout.strip().splitlines()]
         assert len(mcp_lines) == 3
         assert mcp_lines[0]["result"]["serverInfo"]["name"] == "parqscope"
-        assert len(mcp_lines[1]["result"]["tools"]) == 6
+        assert len(mcp_lines[1]["result"]["tools"]) == 7
         tool_names = {t["name"] for t in mcp_lines[1]["result"]["tools"]}
-        assert "parqscope_optimize" in tool_names
+        assert {"parqscope_optimize", "parqscope_optimize_workload"} <= tool_names
         assert mcp_lines[2]["result"]["isError"] is False
 
         # 5. Verify typed Python SDK (doctor, inspect, trace, compare)
