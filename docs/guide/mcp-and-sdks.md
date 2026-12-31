@@ -75,6 +75,7 @@ The Python package (`python/parqscope`) includes full PEP 561 type markers (`py.
 - `trace(path, query, *, engine="auto", net_profile="local", label=None, slo=None, fail_on_overlap=False, repeat=1, verify_results=True, binary=None) -> TraceResult`
 - `compare(baseline, candidate, *, slo=None, max_bytes_regression=None, max_requests_regression=None, fail_on_overlap=False, binary=None) -> dict`
 - `optimize(path, query, *, engine="auto", cmd=None, sort_by=None, codecs=None, row_group_rows=None, bloom=False, queries_per_day=10000, net_profile="s3-same-region", out=None, binary=None) -> dict`
+- `optimize_workload(path, workload, *, engine="auto", sort_by=None, codecs=None, row_group_rows=None, bloom=False, queries_per_day=10000, out=None, binary=None) -> dict` (`workload` is a `.sql` file; see [Optimizing for Many Queries](./optimize-and-cost.md#optimizing-for-many-queries---workload))
 - `demo(*, rows=65536, row_group_rows=4096, engine="auto", binary=None) -> dict`
 - `assert_gate_passes(verdict) -> None` — raises `AssertionError` with a crisp bulleted list of failed checks when `verdict["passed"]` is `False`.
 
