@@ -22,6 +22,8 @@ use crate::trace::events::{ByteRange, HttpRequestEvent, NetworkProfile};
 
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const MULTIPART_BOUNDARY: &str = "PARQSCOPE_BYTERANGES_BOUNDARY";
+/// Hadoop S3A 3.5 NPEs when HEAD/GET omit Last-Modified.
+const S3_LAST_MODIFIED: &str = "Thu, 01 Jan 1970 00:00:00 GMT";
 
 /// Boxed hyper response body type used by the Range server.
 pub type BoxBody = http_body_util::combinators::UnsyncBoxBody<Bytes, std::io::Error>;
@@ -79,8 +81,9 @@ pub async fn handle_request(
 
     apply_request_latency(&state.net_profile).await;
 
-    // Basic S3-compatible ListObjectsV2 XML for multi-file directory queries.
-    if method == Method::GET && uri_query.contains("list-type=2") {
+    // S3-compatible ListObjects v1/v2 XML for multi-file directory queries.
+    // Hadoop S3A may issue either `list-type=2` or legacy `prefix=` listings.
+    if method == Method::GET && is_s3_list_query(&uri_query) {
         let prefix = extract_query_param(&uri_query, "prefix").unwrap_or_default();
         let xml = render_s3_list_xml(&state.files, &prefix);
         let xml_len = xml.len() as u64;
@@ -165,6 +168,7 @@ pub async fn handle_request(
             .header(header::CONTENT_LENGTH, served.file_size.to_string())
             .header(header::ACCEPT_RANGES, "bytes")
             .header(header::ETAG, format!("\"{}\"", served.etag))
+            .header(header::LAST_MODIFIED, S3_LAST_MODIFIED)
             .body(empty_body())
             .unwrap_or_else(|_| fallback_500());
         return Ok(resp);
@@ -212,6 +216,7 @@ pub async fn handle_request(
                 .header(header::CONTENT_LENGTH, served.file_size.to_string())
                 .header(header::ACCEPT_RANGES, "bytes")
                 .header(header::ETAG, format!("\"{}\"", served.etag))
+                .header(header::LAST_MODIFIED, S3_LAST_MODIFIED)
                 .body(body)
                 .unwrap_or_else(|_| fallback_500());
             Ok(resp)
@@ -299,6 +304,7 @@ pub async fn handle_request(
                     .header(header::CONTENT_RANGE, content_range)
                     .header(header::ACCEPT_RANGES, "bytes")
                     .header(header::ETAG, format!("\"{}\"", served.etag))
+                    .header(header::LAST_MODIFIED, S3_LAST_MODIFIED)
                     .body(body)
                     .unwrap_or_else(|_| fallback_500());
                 Ok(resp)
@@ -334,6 +340,7 @@ pub async fn handle_request(
                     )
                     .header(header::ACCEPT_RANGES, "bytes")
                     .header(header::ETAG, format!("\"{}\"", served.etag))
+                    .header(header::LAST_MODIFIED, S3_LAST_MODIFIED)
                     .body(body)
                     .unwrap_or_else(|_| fallback_500());
                 Ok(resp)
@@ -392,6 +399,13 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+fn is_s3_list_query(query: &str) -> bool {
+    query.contains("list-type=2")
+        || query.contains("list-type=1")
+        || query.contains("prefix=")
+        || query.contains("delimiter=")
+}
+
 fn extract_query_param(query: &str, key: &str) -> Option<String> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
@@ -421,7 +435,7 @@ fn render_s3_list_xml(files: &BTreeMap<String, ServedFile>, prefix: &str) -> Str
         }
         count += 1;
         xml.push_str(&format!(
-            "<Contents><Key>{}</Key><Size>{}</Size><ETag>&quot;{}&quot;</ETag></Contents>",
+            "<Contents><Key>{}</Key><LastModified>1970-01-01T00:00:00.000Z</LastModified><Size>{}</Size><ETag>&quot;{}&quot;</ETag><StorageClass>STANDARD</StorageClass></Contents>",
             escape_xml(rel),
             f.file_size,
             escape_xml(&f.etag)

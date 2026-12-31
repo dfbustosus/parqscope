@@ -44,7 +44,7 @@ parqscope doctor --json
 
 Supported engines: `duckdb`, `polars`, `datafusion`, `pyarrow`, `clickhouse`, `clickhouse-read`, `clickhouse-threadpool`, `spark`, `trino`, `probe` (built-in), and `custom` (`--cmd`). Missing engines print the exact install command. If none are installed, `parqscope demo --ui` still runs with the built-in probe.
 
-Spark reads loopback Parquet through Hadoop S3A (`s3a://parqscope/...`). The first `--engine spark` run may download `hadoop-aws` jars. Trino talks to `PARQSCOPE_TRINO_SERVER` (default `http://127.0.0.1:8080`) and optional `PARQSCOPE_TRINO_CATALOG` / `PARQSCOPE_TRINO_SCHEMA` / `PARQSCOPE_TRINO_TABLE`.
+Spark reads loopback Parquet through Hadoop S3A (`s3a://parqscope/...`). Directory datasets are read from the S3A bucket root so Hive partition discovery and pruning work. The loopback server emits `Last-Modified` on object HEAD/GET and `ListObjects` responses because Hadoop S3A 3.5 rejects listings without it. `parqscope` selects `hadoop-aws` jars that match the local Spark Hadoop client. Spark 4 requires Java 17+. The first `--engine spark` run may download `hadoop-aws` jars. To trace Spark through the live proxy, point `spark.hadoop.fs.s3a.endpoint` at `parqscope proxy`. Trino talks to `PARQSCOPE_TRINO_SERVER` (default `http://127.0.0.1:8080`) and optional `PARQSCOPE_TRINO_CATALOG` / `PARQSCOPE_TRINO_SCHEMA` / `PARQSCOPE_TRINO_TABLE`.
 
 ### ClickHouse HTTP read-method presets
 

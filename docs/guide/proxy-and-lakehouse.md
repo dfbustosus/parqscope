@@ -25,6 +25,10 @@ AWS_ENDPOINT_URL=http://127.0.0.1:9000 duckdb -c \
 
 # Polars / PyArrow / DataFusion (via object_store)
 AWS_ENDPOINT_URL=http://127.0.0.1:9000 python3 my_query.py
+
+# Spark / Hadoop S3A
+# spark.hadoop.fs.s3a.endpoint=http://127.0.0.1:9000
+# spark.hadoop.fs.s3a.path.style.access=true
 ```
 
 ### Cloudflare R2 & Google Cloud Storage (GCS)

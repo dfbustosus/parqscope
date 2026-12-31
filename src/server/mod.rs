@@ -381,6 +381,10 @@ mod tests {
                 .unwrap(),
             "bytes"
         );
+        assert!(
+            head.headers().get("last-modified").is_some(),
+            "Hadoop S3A requires Last-Modified on HEAD"
+        );
         // 2. Suffix range for trailing 8 bytes
         let tail = client
             .get(&url)
@@ -568,6 +572,23 @@ mod tests {
             .unwrap();
         assert!(list_xml.contains("year=2025/month=01/part-0.parquet"));
         assert!(list_xml.contains("year=2025/month=02/part-0.parquet"));
+        assert!(
+            list_xml.contains("<LastModified>"),
+            "Hadoop S3A listing requires LastModified on each object"
+        );
+        let list_v1 = client
+            .get(format!(
+                "{}/parqscope/?prefix=year=2025/month=01/",
+                server.base_url()
+            ))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(list_v1.contains("year=2025/month=01/part-0.parquet"));
+        assert!(!list_v1.contains("year=2025/month=02/part-0.parquet"));
 
         for m in &maps {
             let url = format!("{}/data/{}", server.base_url(), m.file_name);

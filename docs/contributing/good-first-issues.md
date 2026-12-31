@@ -4,9 +4,7 @@ Welcome! These scoped, self-contained tasks are great ways to make your first co
 
 ## 1. Engine Adapters (`src/engines/`)
 
-> Spark (`spark-sql` / `pyspark`), Trino CLI adapters, and ClickHouse `read` / `threadpool` presets are implemented. Remaining engine work:
-
-- **Spark S3A loopback hardening:** Verify Spark Hadoop HTTP/`s3a` reads against Hive-partitioned directories and `parqscope proxy`.
+> Spark (`spark-sql` / `pyspark`), Trino CLI adapters, ClickHouse `read` / `threadpool` presets, and Spark S3A Hive/proxy reads are implemented.
 
 ## 2. New Diagnostic Lint Rules (`src/analyze/diagnostics.rs`)
 

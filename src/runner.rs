@@ -48,6 +48,7 @@ pub async fn trace_query(opts: &TraceRunOptions) -> Result<TraceReport> {
         verify_results: opts.verify_results,
         file_map: file_maps.first().cloned(),
         clickhouse_read_method: opts.clickhouse_read_method,
+        directory_dataset: opts.path.is_dir(),
     };
 
     let engine_meta = execute_engine(&spec).await;

@@ -33,6 +33,8 @@ pub struct RunSpec {
     pub file_map: Option<ParquetFileMap>,
     /// Optional ClickHouse `remote_filesystem_read_method` preset.
     pub clickhouse_read_method: Option<ClickHouseReadMethod>,
+    /// True when the traced path is a directory dataset rather than a single file.
+    pub directory_dataset: bool,
 }
 
 /// Executes the configured query engine against `spec.url` and returns [`EngineMetadata`].
@@ -567,10 +569,16 @@ import os, sys, pathlib, urllib.parse
 import pyspark
 from pyspark.sql import SparkSession
 
-url, query, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+url, query, out_path, directory = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 # Prefer the pip-installed Spark distribution when SPARK_HOME points at a broken install.
-os.environ["SPARK_HOME"] = str(pathlib.Path(pyspark.__file__).resolve().parent)
+spark_home = pathlib.Path(pyspark.__file__).resolve().parent
+os.environ["SPARK_HOME"] = str(spark_home)
 os.environ.setdefault("SPARK_LOCAL_IP", "127.0.0.1")
+hadoop_ver = "3.3.4"
+for jar in (spark_home / "jars").glob("hadoop-client-api-*.jar"):
+    hadoop_ver = jar.name.removeprefix("hadoop-client-api-").removesuffix(".jar")
+    break
+aws_bundle = "1.12.367" if hadoop_ver >= "3.4.0" else "1.12.262"
 parsed = urllib.parse.urlparse(url)
 endpoint = f"{parsed.scheme}://{parsed.netloc}"
 key = parsed.path.lstrip("/")
@@ -578,14 +586,14 @@ if key.startswith("data/"):
     key = key[5:]
 elif key.startswith("parqscope/"):
     key = key[10:]
-s3a = f"s3a://parqscope/{key}"
+s3a = "s3a://parqscope/" if directory == "1" else f"s3a://parqscope/{key}"
 spark = (
     SparkSession.builder.master("local[1]")
     .appName("parqscope")
     .config("spark.ui.enabled", "false")
     .config("spark.driver.host", "127.0.0.1")
     .config("spark.sql.shuffle.partitions", "1")
-    .config("spark.jars.packages", "org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.262")
+    .config("spark.jars.packages", f"org.apache.hadoop:hadoop-aws:{hadoop_ver},com.amazonaws:aws-java-sdk-bundle:{aws_bundle}")
     .config("spark.hadoop.fs.s3a.endpoint", endpoint)
     .config("spark.hadoop.fs.s3a.path.style.access", "true")
     .config("spark.hadoop.fs.s3a.connection.ssl.enabled", "false")
@@ -594,11 +602,15 @@ spark = (
     .config("spark.hadoop.fs.s3a.aws.credentials.provider", "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider")
     .config("spark.hadoop.fs.s3a.change.detection.mode", "none")
     .config("spark.hadoop.fs.s3a.change.detection.version.required", "false")
+    .config("spark.hadoop.fs.s3a.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem")
+    .config("spark.hadoop.mapreduce.input.fileinputformat.input.dir.recursive", "true")
+    .config("spark.sql.sources.partitionColumnTypeInference.enabled", "true")
     .getOrCreate()
 )
 spark.sparkContext.setLogLevel("ERROR")
 try:
-    spark.read.parquet(s3a).createOrReplaceTempView("data")
+    reader = spark.read.option("recursiveFileLookup", "false" if directory == "1" else "true")
+    reader.parquet(s3a).createOrReplaceTempView("data")
     rows = spark.sql(query).collect()
     with open(out_path, "w", encoding="utf-8") as fh:
         for row in rows:
@@ -623,6 +635,7 @@ finally:
             &spec.url,
             &query,
             &result_path.to_string_lossy(),
+            if spec.directory_dataset { "1" } else { "0" },
         ])
         .env("PYSPARK_SUBMIT_ARGS", "--master local[1] pyspark-shell")
         .env("SPARK_LOCAL_IP", "127.0.0.1")
@@ -662,19 +675,20 @@ async fn run_spark_sql_cli(
     spec: &RunSpec,
 ) -> Result<EngineMetadata> {
     let query = resolve_sql_url(&spec.query, &spec.url);
-    let s3a = spark_s3a_url(&spec.url);
+    let s3a = spark_s3a_read_path(&spec.url, spec.directory_dataset);
     let endpoint = spark_http_endpoint(&spec.url);
     let script = format!(
         "CREATE OR REPLACE TEMPORARY VIEW data USING parquet OPTIONS (path '{}');\n{query};",
         escape_sql_single(&s3a)
     );
+    let packages = spark_s3a_packages();
     let started = Instant::now();
     let out = Command::new(bin)
         .args([
             "--master",
             "local[1]",
             "--packages",
-            "org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.262",
+            &packages,
             "--conf",
             "spark.ui.enabled=false",
             "--conf",
@@ -689,6 +703,10 @@ async fn run_spark_sql_cli(
             "spark.hadoop.fs.s3a.secret.key=parqscope",
             "--conf",
             "spark.hadoop.fs.s3a.aws.credentials.provider=org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider",
+            "--conf",
+            "spark.hadoop.fs.s3a.impl=org.apache.hadoop.fs.s3a.S3AFileSystem",
+            "--conf",
+            "spark.hadoop.mapreduce.input.fileinputformat.input.dir.recursive=true",
             "-S",
             "-e",
             &script,
@@ -1332,6 +1350,52 @@ fn spark_s3a_url(url: &str) -> String {
     format!("s3a://parqscope/{key}")
 }
 
+/// S3A path Spark should read: a single object, or the dataset root for directories.
+fn spark_s3a_read_path(url: &str, directory_dataset: bool) -> String {
+    if directory_dataset {
+        "s3a://parqscope/".into()
+    } else {
+        spark_s3a_url(url)
+    }
+}
+
+/// Maven coordinates for Hadoop S3A jars matching the local Spark Hadoop client.
+fn spark_s3a_packages() -> String {
+    let hadoop_ver = spark_hadoop_version().unwrap_or_else(|| "3.3.4".into());
+    let aws_bundle = if hadoop_ver.as_str() >= "3.4.0" {
+        "1.12.367"
+    } else {
+        "1.12.262"
+    };
+    format!(
+        "org.apache.hadoop:hadoop-aws:{hadoop_ver},com.amazonaws:aws-java-sdk-bundle:{aws_bundle}"
+    )
+}
+
+fn spark_hadoop_version() -> Option<String> {
+    let mut roots = Vec::new();
+    if let Ok(home) = std::env::var("SPARK_HOME") {
+        roots.push(std::path::PathBuf::from(home));
+    }
+    for root in roots {
+        let jars = root.join("jars");
+        let Ok(entries) = std::fs::read_dir(jars) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if let Some(ver) = name
+                .strip_prefix("hadoop-client-api-")
+                .and_then(|s| s.strip_suffix(".jar"))
+            {
+                return Some(ver.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn rewrite_trino_query(query: &str, url: &str) -> String {
     let mut sql = resolve_sql_url(query, url);
     if let Ok(table) = std::env::var("PARQSCOPE_TRINO_TABLE") {
@@ -1412,6 +1476,20 @@ mod tests {
         let http = "http://127.0.0.1:9000/data/sales.parquet";
         assert_eq!(spark_http_endpoint(http), "http://127.0.0.1:9000");
         assert_eq!(spark_s3a_url(http), "s3a://parqscope/sales.parquet");
+        assert_eq!(
+            spark_s3a_read_path(http, false),
+            "s3a://parqscope/sales.parquet"
+        );
+        assert_eq!(spark_s3a_read_path(http, true), "s3a://parqscope/");
+        let hive = "http://127.0.0.1:9000/data/year=2025/month=01/part-0.parquet";
+        assert_eq!(
+            spark_s3a_read_path(hive, true),
+            "s3a://parqscope/",
+            "Hive directories must be read from the dataset root so partition discovery can list every object"
+        );
+        let packages = spark_s3a_packages();
+        assert!(packages.contains("org.apache.hadoop:hadoop-aws:"));
+        assert!(packages.contains("com.amazonaws:aws-java-sdk-bundle:"));
     }
 
     #[test]
@@ -1455,6 +1533,7 @@ mod tests {
             verify_results: false,
             file_map: None, // Prove zero reliance on local file_map!
             clickhouse_read_method: None,
+            directory_dataset: false,
         };
         let meta = execute_engine(&spec).await.unwrap();
         assert_eq!(meta.exit_code, 0);
