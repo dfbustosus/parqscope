@@ -234,6 +234,23 @@ def main() -> int:
         assert "<svg" in cmp_html.read_text(encoding="utf-8")
         assert "S3 RTT" in cmp_md.read_text(encoding="utf-8")
 
+        # 3a. Verify one layout is found for a whole workload, through the CLI and the Python SDK
+        workload_sql = tmp_path / "queries.sql"
+        workload_sql.write_text(
+            f"-- name: by day\n-- weight: 3\n{query};\nSELECT COUNT(*) FROM data WHERE order_id = 900;\n",
+            encoding="utf-8",
+        )
+        wl_json = tmp_path / "workload.json"
+        wl_out = tmp_path / "workload.parquet"
+        wl_cmd = [binary, "optimize", str(shuffled_pq), "--workload", str(workload_sql), "--engine", "probe"]
+        subprocess.run([*wl_cmd, "--json", str(wl_json), "--out", str(wl_out)], capture_output=True, check=True)
+        wl_doc = json.loads(wl_json.read_text(encoding="utf-8"))
+        assert [q["name"] for q in wl_doc["queries"]] == ["by day", "q2"]
+        assert wl_doc["recommended_index"] == 0 and wl_out.is_file()
+        assert wl_doc["candidates"][0]["weighted_bytes"] < wl_doc["baseline_weighted_bytes"]
+        both = subprocess.run([*wl_cmd, "--query", query], capture_output=True, text=True, check=False)
+        assert both.returncode == 2 and "cannot be used with" in both.stderr
+
         # 3b. Verify counterfactual layout optimizer (`parqscope optimize`)
         opt_json = tmp_path / "optimize.json"
         opt_out = tmp_path / "optimized.parquet"
