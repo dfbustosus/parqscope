@@ -60,11 +60,43 @@ To test a custom ordering (for example, multi-tenant `(tenant_id, event_date)`),
 
 Every candidate is re-traced with `verify_results = true`. Candidates are ranked strictly by:
 
-1. **Result parity first:** Any candidate whose `result_sha256` disagrees with the baseline (`Some(false)`) is demoted behind parity-verified candidates.
+1. **Result parity first:** Any candidate whose `result_sha256` disagrees with the baseline (`Some(false)`) is demoted behind parity-verified candidates, and is never recommended or written to `--out`.
 2. **Lowest `bytes_downloaded`** (primary cloud egress objective).
 3. **Fewest `serial_waves`** (critical-path S3 RTT latency).
 4. **Fewest `http_requests`** (GET API cost).
 5. **Smallest on-disk `file_size_bytes`** (storage cost tiebreaker).
+
+---
+
+## Optimizing for Many Queries (`--workload`)
+
+One file usually serves several queries, and the best sort key for one can hurt the others. Put them in a `;`-separated SQL file. Comments can name a query and set how often it runs relative to the rest (default `1`):
+
+```sql
+-- name: daily dashboard
+-- weight: 20
+SELECT COUNT(*), SUM(amount) FROM data WHERE event_date = 20250115;
+
+-- name: order lookup
+SELECT order_id, amount FROM data WHERE order_id = 150000;
+```
+
+```bash
+parqscope optimize sales.parquet --workload queries.sql --engine duckdb --out optimized.parquet
+```
+
+1. **Compare row orders.** Every query is traced against up to 8 orders: the original, each query's own sort key, combined keys, and Z-order over the 2 or 3 heaviest filter columns. `--sort-by a,b` limits this to those columns.
+2. **Tune the best order** with the remaining codecs, a finer row-group size, and Bloom filters (`--bloom`). Without `--codecs`, it tries the input file's own codec, ZSTD, and Gzip.
+3. **Rank by weighted average bytes per query.** A layout is recommended only if it beats the input file and returns the same results.
+
+- `WORSE` counts queries that download over 5% more than on the input file. If the recommended layout has any, the report also names the best layout that has none.
+- `RESULTS` is `partial` when some queries cannot be compared. `LIMIT` without `ORDER BY` may return any rows, so it is never compared.
+- If nothing beats the input, nothing is recommended and `--out` writes no file.
+- Ranking uses bytes, not requests. A layout that needs more requests can cost more where only requests are billed, and the report says so.
+- Z-order accepts up to 4 columns. Nested columns cannot be ordering keys.
+- `--workload` cannot be combined with `--query`, `--card`, `--html`, or `--ui`.
+
+Run time grows with layouts × queries, and the file is held in memory.
 
 ---
 
