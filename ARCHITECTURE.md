@@ -37,7 +37,7 @@ flowchart LR
         A3["Causal Serial Waves (O(N log N))"]
         A4["Zero-FP Coalescing Gap Detector"]
         A5["Lakehouse Attribution (Iceberg / Delta / Hive)"]
-        A6["19 Deterministic Diagnostic Rules"]
+        A6["21 Deterministic Diagnostic Rules"]
     end
 
     subgraph Surfaces["Consumers & Gates"]
@@ -65,7 +65,7 @@ flowchart LR
 | `src/parquet_map/` | Decodes Parquet Thrift `FileMetaData`, `OffsetIndex`, `ColumnIndex`, Bloom filter offsets, and normalizes `[0, file_size)` into a contiguous non-overlapping `Vec<ByteRegion>`. Includes `SparseChunkReader` for zero-extra-egress proxy decoding. |
 | `src/server/` | Ephemeral loopback RFC 9110 HTTP/1.1 Range server (`tokio` + `hyper`) supporting `HEAD`, closed/open/suffix/multi-range `206` (`multipart/byteranges`), `416`, `ETag`, keep-alive `connection_id`, S3 `ListObjectsV2` XML, simulated RTT/bandwidth pacing, and drop-safe `InFlightTracker`. |
 | `src/proxy.rs` | Live HTTPS/S3-compatible reverse proxy (`parqscope proxy`) forwarding signed auth headers (`Authorization`, `x-amz-*`, `x-goog-*`) transparently while passively capturing bounded tail windows for Parquet footer & Page Index decoding. |
-| `src/analyze/` | Sweep-line interval union and overlap analysis (`intervals.rs`), structural byte attribution and coalescing gap computation (`metrics.rs`), Iceberg/Delta/Hive classification (`lakehouse.rs`), 19-rule diagnostic linter (`diagnostics.rs`), and baseline diffing (`diff.rs`). |
+| `src/analyze/` | Sweep-line interval union and overlap analysis (`intervals.rs`), structural byte attribution and coalescing gap computation (`metrics.rs`), Iceberg/Delta/Hive classification (`lakehouse.rs`), 21-rule diagnostic linter (`diagnostics.rs`), and baseline diffing (`diff.rs`). |
 | `src/engines/` | Host engine discovery (`detect.rs`) and cold-execution adapters (`runners.rs`) for DuckDB, Polars, Apache DataFusion, PyArrow, ClickHouse, Spark, Trino, arbitrary `--cmd`, and the zero-dependency wire-only `BuiltinProbe`. |
 | `src/optimize.rs` | Counterfactual Parquet physical layout optimizer (`parqscope optimize` / `advise`): SQL `WHERE` sort-key inference, pure-Rust Arrow sorting, codec/row-group/Bloom candidate materialization, re-tracing with SHA-256 parity verification, and S3/R2/GCS USD cost modeling. |
 | `src/gates.rs` | Declarative multi-metric `SloPolicy` parser, baseline regression gate evaluator (`evaluate_gate`), and `assert_gate_passes` helper for `cargo test`. |

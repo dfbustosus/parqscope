@@ -57,7 +57,7 @@ Thus `SELECT *` and contiguous multi-column projections always report `0` false-
 
 ---
 
-## 2. Complete 19-Rule Diagnostic Catalog
+## 2. Complete 21-Rule Diagnostic Catalog
 
 | # | Rule Code | Severity | Exact Trigger Condition |
 | :-: | :--- | :--- | :--- |
@@ -80,6 +80,8 @@ Thus `SELECT *` and contiguous multi-column projections always report `0` false-
 | 17 | `COLD_METADATA_AMPLIFICATION` | Warning | File `> 1 MiB` and metadata bytes (`header + bloom + page index + footer`) `> 50%` of downloaded I/O. |
 | 18 | `SELECT_STAR_WIDE_SCAN` | Warning | Query projects `*`, file has `>= 32` columns, and unique column bytes downloaded are `>= 90%` of compressed column bytes. |
 | 19 | `DICTIONARY_FALLBACK_BLOAT` | Warning | A downloaded column has dictionary pages `>= 4 KiB` that are larger than its data pages. |
+| 20 | `DELTA_UNIFORM_MIXED_METADATA` | Warning | Trace contains both Delta `_delta_log`/checkpoint requests and Iceberg metadata/manifest requests. |
+| 21 | `LIQUID_CLUSTERING_WHERE_MISMATCH` | Warning | Delta table with `>= 2` data files, `< 25%` file pruning, and a SQL `WHERE` clause. |
 
 ---
 

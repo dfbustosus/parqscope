@@ -49,7 +49,7 @@ parqscope proxy https://storage.googleapis.com --port 9000 --ui
 
 ## 2. How Zero-Extra-Egress Passive X-Ray Works
 
-When you press `Ctrl+C`, `parqscope proxy` produces a full canonical `TraceReport` — including 2D Row-Group × Column heatmaps, exact byte-category conservation, causal S3 RTT waves, and all 19 diagnostics — without ever issuing extra upstream `GET` calls:
+When you press `Ctrl+C`, `parqscope proxy` produces a full canonical `TraceReport` — including 2D Row-Group × Column heatmaps, exact byte-category conservation, causal S3 RTT waves, and all 21 diagnostics — without ever issuing extra upstream `GET` calls:
 
 1. **Constant `O(1)` streaming:** Upstream response bodies stream directly through Hyper in chunks via `InFlightTracker`, preserving true upstream TTFB and exact `delivered_bytes` on mid-stream client aborts.
 2. **Bounded passive tail capture:** For binary identity-encoded HTTP `206` (with `Content-Range: bytes start-end/total`) or `200` responses, `StreamTailCapture` passively retains only bytes falling inside the trailing 4 MiB window `[file_size - 4 MiB, file_size)` for up to 64 distinct objects (resetting cleanly if `file_size` or `ETag` changes).

@@ -8,13 +8,11 @@ Welcome! These scoped, self-contained tasks are great ways to make your first co
 
 ## 2. New Diagnostic Lint Rules (`src/analyze/diagnostics.rs`)
 
-> Note: 19 rules are implemented, including `SELECT_STAR_WIDE_SCAN` and `DICTIONARY_FALLBACK_BLOAT`.
+> Note: 21 rules are implemented, including `SELECT_STAR_WIDE_SCAN`, `DICTIONARY_FALLBACK_BLOAT`, `DELTA_UNIFORM_MIXED_METADATA`, and `LIQUID_CLUSTERING_WHERE_MISMATCH`.
 
 ## 3. Lakehouse & Optimizer Enhancements (`src/analyze/lakehouse.rs`, `src/optimize.rs`)
 
-> Iceberg Puffin / v3 deletion-vector attribution and ZSTD codec support are implemented.
-
-- **Delta UniForm / Liquid Clustering diagnostics:** Detect mixed Iceberg+Delta UniForm layouts and flag clustering-key mismatch against the traced SQL `WHERE` columns.
+> Iceberg Puffin / v3 deletion-vector attribution, ZSTD codec support, and Delta UniForm / Liquid Clustering diagnostics are implemented.
 
 ## 4. Benchmark Suites (`benchmarks/submissions/`)
 

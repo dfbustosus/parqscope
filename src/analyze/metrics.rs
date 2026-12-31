@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::analyze::diagnostics::{
-    evaluate_diagnostics_with_query, evaluate_lakehouse_diagnostics, Diagnostic,
+    evaluate_diagnostics_with_query, evaluate_lakehouse_diagnostics_with_query, Diagnostic,
 };
 use crate::analyze::intervals::{
     analyze_overlaps, attribute_to_regions, causal_serial_waves, effective_delivered_ranges,
@@ -302,7 +302,7 @@ pub fn analyze_trace_with_query(
 
     let mut diagnostics = evaluate_diagnostics_with_query(files, &file_analyses, query);
     if let Some(ref lh) = lakehouse {
-        diagnostics.extend(evaluate_lakehouse_diagnostics(lh));
+        diagnostics.extend(evaluate_lakehouse_diagnostics_with_query(lh, query));
         diagnostics.sort_by(|a, b| {
             b.severity
                 .cmp(&a.severity)

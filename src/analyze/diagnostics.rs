@@ -1,12 +1,13 @@
 //! Automated rule-based I/O diagnostic linter with actionable remediation advice.
 //!
-//! Evaluates 19 rules (17 Parquet file rules + 2 Lakehouse table rules) covering
+//! Evaluates 21 rules (17 Parquet file rules + 4 Lakehouse table rules) covering
 //! full scans, request amplification, overlap/duplication, row-group pruning,
 //! PageIndex presence, speculative tail reads, keep-alive pooling, stream aborts,
 //! coalescing gap waste, uncompressed columns, tiny row groups, footer bloat,
 //! skewed row-group sizes, unused Bloom filters, cold metadata amplification,
 //! wide `SELECT *` scans, dictionary fallback bloat, excessive lakehouse metadata
-//! I/O, and Iceberg Merge-on-Read delete amplification.
+//! I/O, Iceberg Merge-on-Read delete amplification, Delta UniForm mixed metadata,
+//! and Liquid Clustering `WHERE` mismatch.
 
 use serde::{Deserialize, Serialize};
 
@@ -45,8 +46,8 @@ pub struct Diagnostic {
 }
 
 /// Evaluates all 17 Parquet file diagnostic rules across the analyzed files in a trace
-/// (paired with [`evaluate_lakehouse_diagnostics`] for all 19 rules: 17 Parquet file
-/// rules + 2 Lakehouse table rules).
+/// (paired with [`evaluate_lakehouse_diagnostics`] for all 21 rules: 17 Parquet file
+/// rules + 4 Lakehouse table rules).
 pub fn evaluate_diagnostics(
     maps: &[ParquetFileMap],
     analyses: &[FileTraceAnalysis],
@@ -490,9 +491,17 @@ pub fn evaluate_diagnostics_with_query(
     out
 }
 
-/// Evaluates the 2 table-level Apache Iceberg / Delta Lake HTTP I/O diagnostic rules
-/// (completing the 19 rules: 17 Parquet file rules + 2 Lakehouse table rules).
+/// Evaluates the 4 table-level Apache Iceberg / Delta Lake HTTP I/O diagnostic rules
+/// (completing the 21 rules: 17 Parquet file rules + 4 Lakehouse table rules).
 pub fn evaluate_lakehouse_diagnostics(summary: &LakehouseSummary) -> Vec<Diagnostic> {
+    evaluate_lakehouse_diagnostics_with_query(summary, None)
+}
+
+/// Evaluates lakehouse diagnostic rules, using `query` for clustering-key mismatch checks.
+pub fn evaluate_lakehouse_diagnostics_with_query(
+    summary: &LakehouseSummary,
+    query: Option<&str>,
+) -> Vec<Diagnostic> {
     let mut out = Vec::new();
 
     // 13. EXCESSIVE_METADATA_IO
@@ -542,7 +551,98 @@ pub fn evaluate_lakehouse_diagnostics(summary: &LakehouseSummary) -> Vec<Diagnos
         }
     }
 
+    // 20. DELTA_UNIFORM_MIXED_METADATA
+    let has_delta = summary.categories.iter().any(|c| {
+        matches!(
+            c.category,
+            crate::analyze::lakehouse::LakehouseRequestCategory::DeltaLogJson
+                | crate::analyze::lakehouse::LakehouseRequestCategory::DeltaCheckpoint
+        )
+    });
+    let has_iceberg = summary.categories.iter().any(|c| {
+        matches!(
+            c.category,
+            crate::analyze::lakehouse::LakehouseRequestCategory::IcebergMetadataJson
+                | crate::analyze::lakehouse::LakehouseRequestCategory::IcebergManifestList
+                | crate::analyze::lakehouse::LakehouseRequestCategory::IcebergManifest
+        )
+    });
+    if has_delta && has_iceberg {
+        out.push(Diagnostic {
+            code: "DELTA_UNIFORM_MIXED_METADATA".into(),
+            severity: DiagnosticSeverity::Warning,
+            title: "Delta UniForm table fetched both Delta and Iceberg metadata".into(),
+            detail: "This trace downloaded Delta `_delta_log` objects and Iceberg metadata/manifests for the same table, which is the UniForm compatibility layout.".into(),
+            remediation: "Read UniForm tables through one metadata path. Dual Delta+Iceberg planning doubles control-plane RTTs; pin the reader to Delta or Iceberg and compact unused metadata.".into(),
+            file_name: None,
+        });
+    }
+
+    // 21. LIQUID_CLUSTERING_WHERE_MISMATCH
+    if matches!(
+        summary.format,
+        crate::analyze::lakehouse::LakehouseFormat::Delta
+    ) && summary.data_files_total >= 2
+        && summary.file_pruning_pct < 25.0
+    {
+        if let Some(sql) = query {
+            let where_cols = extract_where_columns(sql);
+            if !where_cols.is_empty() {
+                out.push(Diagnostic {
+                    code: "LIQUID_CLUSTERING_WHERE_MISMATCH".into(),
+                    severity: DiagnosticSeverity::Warning,
+                    title: "Delta query pruned few files for its WHERE columns".into(),
+                    detail: format!(
+                        "Delta table touched {}/{} data files ({:.1}% pruned) while filtering on {}.",
+                        summary.data_files_touched,
+                        summary.data_files_total,
+                        summary.file_pruning_pct,
+                        where_cols.join(", ")
+                    ),
+                    remediation: "Align Liquid Clustering keys with the query WHERE columns, or add Z-order/clustering on the selective predicates so Delta can skip unneeded files.".into(),
+                    file_name: None,
+                });
+            }
+        }
+    }
+
     out
+}
+
+fn extract_where_columns(sql: &str) -> Vec<String> {
+    let lower = sql.to_ascii_lowercase();
+    let Some(where_at) = find_sql_keyword(&lower, "where") else {
+        return Vec::new();
+    };
+    let rest = &sql[where_at + 5..];
+    let rest_lower = &lower[where_at + 5..];
+    let end = ["group by", "order by", "limit", "having"]
+        .iter()
+        .filter_map(|kw| find_sql_keyword(rest_lower, kw))
+        .min()
+        .unwrap_or(rest.len());
+    let clause = &rest[..end];
+    let mut cols = Vec::new();
+    for token in clause.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.')) {
+        if token.is_empty()
+            || !token
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+        {
+            continue;
+        }
+        let ident = token.rsplit('.').next().unwrap_or(token);
+        let skip = [
+            "and", "or", "not", "in", "is", "null", "between", "like", "true", "false",
+        ];
+        if !skip.iter().any(|s| ident.eq_ignore_ascii_case(s))
+            && !cols.iter().any(|c: &String| c.eq_ignore_ascii_case(ident))
+        {
+            cols.push(ident.to_string());
+        }
+    }
+    cols
 }
 
 /// True when the SELECT list projects `*` or `table.*` rather than `COUNT(*)`.
@@ -940,6 +1040,105 @@ mod tests {
         assert!(
             dict_codes.iter().any(|c| c == "DICTIONARY_FALLBACK_BLOAT"),
             "got {dict_codes:?}"
+        );
+    }
+
+    fn lakehouse_summary(
+        format: crate::analyze::lakehouse::LakehouseFormat,
+        categories: Vec<crate::analyze::lakehouse::LakehouseRequestCategory>,
+        files_total: usize,
+        files_touched: usize,
+    ) -> crate::analyze::lakehouse::LakehouseSummary {
+        let pruning = if files_total == 0 {
+            0.0
+        } else {
+            ((files_total.saturating_sub(files_touched)) as f64 / files_total as f64) * 100.0
+        };
+        crate::analyze::lakehouse::LakehouseSummary {
+            format,
+            data_files_total: files_total,
+            data_files_touched: files_touched,
+            file_pruning_pct: pruning,
+            metadata_request_count: categories.len(),
+            metadata_bytes_downloaded: 1024,
+            metadata_waves: 1,
+            metadata_request_pct: 10.0,
+            metadata_bytes_pct: 10.0,
+            delete_file_request_count: 0,
+            delete_file_bytes_downloaded: 0,
+            categories: categories
+                .into_iter()
+                .map(
+                    |category| crate::analyze::lakehouse::LakehouseCategoryStats {
+                        category,
+                        request_count: 1,
+                        bytes_downloaded: 512,
+                        causal_waves: 1,
+                    },
+                )
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn fires_delta_uniform_and_liquid_clustering_rules() {
+        let uniform = lakehouse_summary(
+            crate::analyze::lakehouse::LakehouseFormat::Delta,
+            vec![
+                crate::analyze::lakehouse::LakehouseRequestCategory::DeltaLogJson,
+                crate::analyze::lakehouse::LakehouseRequestCategory::IcebergMetadataJson,
+            ],
+            4,
+            4,
+        );
+        let uniform_codes: Vec<String> = evaluate_lakehouse_diagnostics(&uniform)
+            .into_iter()
+            .map(|d| d.code)
+            .collect();
+        assert!(
+            uniform_codes
+                .iter()
+                .any(|c| c == "DELTA_UNIFORM_MIXED_METADATA"),
+            "got {uniform_codes:?}"
+        );
+
+        let clustered = lakehouse_summary(
+            crate::analyze::lakehouse::LakehouseFormat::Delta,
+            vec![crate::analyze::lakehouse::LakehouseRequestCategory::DeltaLogJson],
+            8,
+            8,
+        );
+        let mismatch_codes: Vec<String> = evaluate_lakehouse_diagnostics_with_query(
+            &clustered,
+            Some("SELECT COUNT(*) FROM data WHERE tenant_id = 7"),
+        )
+        .into_iter()
+        .map(|d| d.code)
+        .collect();
+        assert!(
+            mismatch_codes
+                .iter()
+                .any(|c| c == "LIQUID_CLUSTERING_WHERE_MISMATCH"),
+            "got {mismatch_codes:?}"
+        );
+        let no_where: Vec<String> = evaluate_lakehouse_diagnostics_with_query(
+            &clustered,
+            Some("SELECT COUNT(*) FROM data"),
+        )
+        .into_iter()
+        .map(|d| d.code)
+        .collect();
+        assert!(
+            !no_where
+                .iter()
+                .any(|c| c == "LIQUID_CLUSTERING_WHERE_MISMATCH"),
+            "queries without WHERE must not fire clustering mismatch: {no_where:?}"
+        );
+        assert_eq!(
+            extract_where_columns(
+                "SELECT * FROM data WHERE tenant_id = 7 AND event_date = 20250115"
+            ),
+            vec!["tenant_id".to_string(), "event_date".to_string()]
         );
     }
 }

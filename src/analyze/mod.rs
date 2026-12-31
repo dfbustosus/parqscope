@@ -8,7 +8,7 @@ pub mod metrics;
 
 pub use diagnostics::{
     evaluate_diagnostics, evaluate_diagnostics_with_query, evaluate_lakehouse_diagnostics,
-    Diagnostic, DiagnosticSeverity,
+    evaluate_lakehouse_diagnostics_with_query, Diagnostic, DiagnosticSeverity,
 };
 pub use diff::{diff_analyses, ColumnDiff, TraceDiff};
 pub use intervals::{
