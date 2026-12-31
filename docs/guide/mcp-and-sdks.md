@@ -57,7 +57,7 @@ claude mcp add parqscope -- uvx parqscope --mcp
 | `parqscope_optimize` | `path`, `query` | `engine`, `sort_by`, `codecs`, `row_group_rows`, `bloom`, `queries_per_day`, `out` | Counterfactually test Parquet physical layouts, verify SHA-256 parity, and return S3/R2/GCS USD savings. |
 | `parqscope_optimize_workload` | `path`, `queries` | `engine`, `sort_by`, `codecs`, `row_group_rows`, `bloom`, `queries_per_day`, `out` | Find one layout for many queries. `queries` is an array of `{ "sql", "name", "weight" }`; only `sql` is required. |
 
-`path` in `parqscope_inspect` and `parqscope_trace` may be a URL (`https://`, including presigned, plus public `s3://`, `gs://`, and `hf://datasets/...`). Omit `net_profile` for a URL: it is traced over the real network. The two `optimize` tools need a local file.
+`path` in `parqscope_inspect` and `parqscope_trace` may be a URL (`https://`, including presigned, plus public `s3://`, `gs://`, and `hf://datasets/...`). Omit `net_profile` for a URL: it is traced over the real network. The two `optimize` tools need a local file or folder.
 
 Test the JSON-RPC handshake directly from your terminal using [`examples/mcp-demo.sh`](../../examples/mcp-demo.sh):
 

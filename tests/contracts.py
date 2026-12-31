@@ -251,6 +251,17 @@ def main() -> int:
         both = subprocess.run([*wl_cmd, "--query", query], capture_output=True, text=True, check=False)
         assert both.returncode == 2 and "cannot be used with" in both.stderr
 
+        folder, combined = shuffled_pq.parent / "parts", shuffled_pq.parent / "combined.parquet"
+        folder.mkdir()
+        for name in ("a.parquet", "b.parquet"):
+            (folder / name).write_bytes(shuffled_pq.read_bytes())
+        folder_cmd = [binary, "optimize", str(folder), "--query", query, "--engine", "probe", "--out"]
+        subprocess.run([*folder_cmd, str(combined)], capture_output=True, check=True)
+        counted = subprocess.run([binary, "inspect", str(combined), "--json"], capture_output=True, check=True)
+        assert json.loads(counted.stdout)["num_rows"] == 2 * 8192
+        inside = subprocess.run([*folder_cmd, str(folder / "c.parquet")], capture_output=True, text=True, check=False)
+        assert inside.returncode == 1 and "read twice" in inside.stderr
+
         # 3b. Verify counterfactual layout optimizer (`parqscope optimize`)
         opt_json = tmp_path / "optimize.json"
         opt_out = tmp_path / "optimized.parquet"

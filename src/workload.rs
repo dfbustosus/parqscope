@@ -15,11 +15,11 @@ use crate::engines::EngineKind;
 use crate::error::{Error, Result};
 use crate::optimize::{
     auto_tune_row_group_rows, create_temp_work_dir, find_phrase, finer_row_group_rows,
-    infer_sort_columns_from_sql, load_parquet_as_single_batch, round_cents, sort_record_batch,
-    sort_record_batch_zorder, truncate_str, write_parquet_candidate, CloudCostProjection,
-    CloudPricingProfile, CodecChoice, LayoutCandidateSpec, DAYS_PER_MONTH,
+    infer_sort_columns_from_sql, round_cents, sort_record_batch, sort_record_batch_zorder,
+    truncate_str, write_parquet_candidate, CloudCostProjection, CloudPricingProfile, CodecChoice,
+    LayoutCandidateSpec, OptimizeInput, DAYS_PER_MONTH,
 };
-use crate::parquet_map::{decode_parquet_file, ParquetFileMap};
+use crate::parquet_map::ParquetFileMap;
 use crate::report::format_bytes;
 use crate::runner::{trace_query, TraceRunOptions};
 use crate::trace::{NetworkProfile, TraceReport};
@@ -148,7 +148,7 @@ impl WorkloadCandidate {
 /// Configuration for [`run_workload`].
 #[derive(Debug, Clone)]
 pub struct WorkloadOptions {
-    /// Local Parquet file.
+    /// Local Parquet file, or a folder of Parquet files to combine into one.
     pub input_path: PathBuf,
     /// Queries to optimize for.
     pub queries: Vec<WorkloadQuery>,
@@ -178,7 +178,7 @@ pub struct WorkloadOptions {
 pub struct WorkloadReport {
     /// Input path.
     pub input_file: String,
-    /// Input size.
+    /// Input size; the total for a folder.
     pub input_file_size_bytes: u64,
     /// Engine used.
     pub engine: String,
@@ -376,10 +376,10 @@ fn candidate_orders(
 }
 
 /// Starts from the input's codec so row orders are compared like for like.
-fn default_codecs(input: &ParquetFileMap) -> Vec<CodecChoice> {
-    let current = input
-        .chunks
+fn default_codecs(inputs: &[ParquetFileMap]) -> Vec<CodecChoice> {
+    let current = inputs
         .iter()
+        .flat_map(|map| &map.chunks)
         .max_by_key(|c| c.compressed_bytes)
         .and_then(|c| CodecChoice::parse(c.compression.split('(').next()?).ok())
         .filter(|c| *c != CodecChoice::Uncompressed);
@@ -464,12 +464,9 @@ pub async fn run_workload(
     opts: &WorkloadOptions,
     progress: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<WorkloadReport> {
-    if !opts.input_path.is_file() {
-        return Err(Error::InvalidPath(opts.input_path.clone()));
-    }
     validate_queries(&opts.queries)?;
-    let input_map = decode_parquet_file(&opts.input_path)?;
-    let batch = load_parquet_as_single_batch(&opts.input_path)?;
+    let input = OptimizeInput::open(&opts.input_path, opts.out_parquet.as_deref())?;
+    let batch = input.load()?;
     let columns: Vec<String> = batch
         .schema()
         .fields()
@@ -479,16 +476,23 @@ pub async fn run_workload(
         .collect();
     let orders = candidate_orders(&opts.queries, &opts.sort_by, &columns)?;
     let codecs = if opts.codecs.is_empty() {
-        default_codecs(&input_map)
+        default_codecs(&input.maps)
     } else {
         opts.codecs.clone()
     };
     let row_group_rows = opts
         .row_group_rows
-        .unwrap_or_else(|| auto_tune_row_group_rows(input_map.num_rows))
+        .unwrap_or_else(|| auto_tune_row_group_rows(input.num_rows()))
         .max(1);
 
-    progress(&format!("original file, {} queries", opts.queries.len()));
+    progress(&format!(
+        "original {}, {} queries",
+        match input.maps.len() {
+            1 => "file".into(),
+            n => format!("{n} files"),
+        },
+        opts.queries.len()
+    ));
     let baseline_reports = trace_all(opts, &opts.input_path).await?;
     let baseline: Vec<QueryMeasurement> =
         baseline_reports.iter().map(|r| measure(r, None)).collect();
@@ -582,7 +586,7 @@ pub async fn run_workload(
                 ..winner.clone()
             });
         }
-        if opts.row_group_rows.is_none() && input_map.num_rows >= 16_384 {
+        if opts.row_group_rows.is_none() && input.num_rows() >= 16_384 {
             if let Some(finer) = finer_row_group_rows(row_group_rows) {
                 queue.push(WorkloadLayout {
                     row_group_rows: finer,
@@ -634,7 +638,7 @@ pub async fn run_workload(
     });
     Ok(WorkloadReport {
         input_file: opts.input_path.display().to_string(),
-        input_file_size_bytes: input_map.file_size,
+        input_file_size_bytes: input.file_size(),
         engine: baseline_reports[0].engine.name.clone(),
         queries: opts.queries.clone(),
         baseline,
@@ -718,7 +722,7 @@ pub fn render_workload_terminal(report: &WorkloadReport) -> String {
         format!("  {}", "-".repeat(width + 50)),
         format!(
             "  {:<width$} {:>12} {:>8} {:>7} {:>11} {:>7}",
-            "  original file",
+            "  original",
             format_bytes(report.baseline_weighted_bytes as u64),
             "",
             "",
@@ -754,7 +758,7 @@ pub fn render_workload_terminal(report: &WorkloadReport) -> String {
 
     lines.push(String::new());
     let Some(best) = report.winner() else {
-        lines.push("No tested layout beats the original file for this workload. Keep it.".into());
+        lines.push("No tested layout beats the original for this workload. Keep it.".into());
         return lines.join("\n") + "\n";
     };
     lines.push(format!(
@@ -857,6 +861,7 @@ pub fn render_workload_terminal(report: &WorkloadReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parquet_map::decode_parquet_file;
     use crate::synth::{generate_parquet, SynthConfig, SynthLayout};
 
     #[test]
@@ -916,7 +921,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                default_codecs(&decode_parquet_file(&path).unwrap()),
+                default_codecs(&[decode_parquet_file(&path).unwrap()]),
                 expected
             );
         }
@@ -1020,5 +1025,103 @@ mod tests {
         assert!(report.winner().is_none(), "{:?}", report.winner());
         assert!(!dir.path().join("again.parquet").exists());
         assert!(render_workload_terminal(&report).contains("Keep it"));
+    }
+
+    fn folder_of_shuffled_files(root: &std::path::Path, files: usize) -> PathBuf {
+        let folder = root.join("sales");
+        std::fs::create_dir(&folder).unwrap();
+        for i in 0..files {
+            generate_parquet(
+                &folder.join(format!("part-{i}.parquet")),
+                &SynthConfig {
+                    rows: 4_000,
+                    row_group_rows: 1_000,
+                    layout: SynthLayout::Shuffled,
+                    seed: i as u64,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        folder
+    }
+
+    fn folder_options(folder: PathBuf, out: PathBuf) -> WorkloadOptions {
+        WorkloadOptions {
+            input_path: folder,
+            queries: conflicting_workload(),
+            engine: EngineKind::BuiltinProbe,
+            custom_cmd: None,
+            sort_by: Vec::new(),
+            codecs: Vec::new(),
+            row_group_rows: Some(1_000),
+            test_bloom: false,
+            queries_per_day: 1_000,
+            network_profile: NetworkProfile::local(),
+            out_parquet: Some(out),
+        }
+    }
+
+    #[tokio::test]
+    async fn combines_a_folder_into_one_file_with_every_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = folder_of_shuffled_files(dir.path(), 3);
+        let out = dir.path().join("new/combined.parquet");
+        let report = run_workload(&folder_options(folder.clone(), out.clone()), &|_| {})
+            .await
+            .unwrap();
+
+        let size = |i: usize| {
+            let file = folder.join(format!("part-{i}.parquet"));
+            std::fs::metadata(file).unwrap().len()
+        };
+        assert_eq!(report.input_file_size_bytes, (0..3).map(size).sum::<u64>());
+        assert!(report.winner().is_some());
+        assert_eq!(decode_parquet_file(&out).unwrap().num_rows, 12_000);
+    }
+
+    #[tokio::test]
+    async fn refuses_folders_that_cannot_be_combined_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = folder_of_shuffled_files(dir.path(), 1);
+        let elsewhere = dir.path().join("out.parquet");
+        let error = |folder: PathBuf, out: PathBuf| async move {
+            let result = run_workload(&folder_options(folder, out), &|_| {}).await;
+            result.unwrap_err().to_string()
+        };
+
+        for inside in ["out.parquet", "part-0.parquet", "new/deep/out.parquet"] {
+            let message = error(folder.clone(), folder.join(inside)).await;
+            assert!(message.contains("read twice"), "{message}");
+        }
+
+        let log = folder.join("_delta_log");
+        std::fs::create_dir(&log).unwrap();
+        std::fs::write(log.join("00000000000000000000.json"), "{}").unwrap();
+        let message = error(folder.clone(), elsewhere.clone()).await;
+        assert!(message.contains("Delta or Iceberg"), "{message}");
+        std::fs::remove_dir_all(&log).unwrap();
+
+        let partition = folder.join("day=1");
+        std::fs::create_dir(&partition).unwrap();
+        std::fs::copy(folder.join("part-0.parquet"), partition.join("a.parquet")).unwrap();
+        let message = error(folder.clone(), elsewhere.clone()).await;
+        assert!(message.contains("`day=1`"), "{message}");
+        // A single partition holds plain files, so it is fine on its own.
+        let one = folder_options(partition.clone(), elsewhere.clone());
+        assert!(run_workload(&one, &|_| {}).await.is_ok());
+        std::fs::remove_dir_all(&partition).unwrap();
+
+        let other = RecordBatch::try_from_iter([(
+            "x",
+            std::sync::Arc::new(arrow_array::Int32Array::from(vec![1])) as arrow_array::ArrayRef,
+        )])
+        .unwrap();
+        let file = std::fs::File::create(folder.join("zz.parquet")).unwrap();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(file, other.schema(), None).unwrap();
+        writer.write(&other).unwrap();
+        writer.close().unwrap();
+        let message = error(folder, elsewhere).await;
+        assert!(message.contains("different columns or types"), "{message}");
     }
 }

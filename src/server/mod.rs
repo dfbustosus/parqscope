@@ -276,7 +276,7 @@ fn is_lakehouse_metadata_file(path: &Path) -> bool {
     )
 }
 
-fn walk_dataset_files(
+pub(crate) fn walk_dataset_files(
     root: &Path,
     dir: &Path,
     depth: usize,

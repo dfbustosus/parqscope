@@ -24,7 +24,7 @@ use arrow_array::{
     Array, ArrayRef, BinaryArray, BooleanArray, LargeBinaryArray, LargeStringArray, RecordBatch,
     StringArray, StringViewArray, UInt32Array,
 };
-use arrow_schema::DataType;
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use arrow_select::concat::concat_batches;
 use arrow_select::take::take;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -36,9 +36,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::engines::EngineKind;
 use crate::error::{Error, Result};
-use crate::parquet_map::decode_parquet_file;
+use crate::parquet_map::{decode_parquet_file, ParquetFileMap};
 use crate::report::format_bytes;
 use crate::runner::{trace_query, TraceRunOptions};
+use crate::server::walk_dataset_files;
 use crate::trace::{NetworkProfile, TraceReport};
 
 const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -243,7 +244,7 @@ pub struct EvaluatedCandidate {
 /// Configuration for [`run_optimize`].
 #[derive(Debug, Clone)]
 pub struct OptimizeOptions {
-    /// Path to the input Parquet file.
+    /// Path to the input Parquet file, or a folder of Parquet files to combine into one.
     pub input_path: PathBuf,
     /// SQL query to optimize physical layout for.
     pub query: String,
@@ -564,12 +565,12 @@ pub(crate) fn finer_row_group_rows(target_rg: usize) -> Option<usize> {
 /// 3. Traces the exact same engine & SQL query against each candidate.
 /// 4. Verifies query result SHA-256 parity and computes cloud cost savings.
 pub async fn run_optimize(opts: &OptimizeOptions) -> Result<OptimizeReport> {
-    if !opts.input_path.is_file() {
-        return Err(Error::InvalidPath(opts.input_path.clone()));
-    }
-
-    let input_map = decode_parquet_file(&opts.input_path)?;
-    let schema_cols: Vec<String> = input_map.columns.iter().map(|c| c.name.clone()).collect();
+    let input = OptimizeInput::open(&opts.input_path, opts.out_parquet.as_deref())?;
+    let schema_cols: Vec<String> = input.maps[0]
+        .columns
+        .iter()
+        .map(|c| c.name.clone())
+        .collect();
 
     let sort_columns = if !opts.sort_by.is_empty() {
         let mut resolved = Vec::with_capacity(opts.sort_by.len());
@@ -604,8 +605,8 @@ pub async fn run_optimize(opts: &OptimizeOptions) -> Result<OptimizeReport> {
     };
     let baseline = trace_query(&baseline_opts).await?;
 
-    // 2. Load the Parquet file into Arrow RecordBatches once so every candidate rewrites cleanly.
-    let merged_batch = load_parquet_as_single_batch(&opts.input_path)?;
+    // 2. Load the input into one Arrow RecordBatch so every candidate rewrites cleanly.
+    let merged_batch = input.load()?;
 
     // 3. Build candidate layout matrix.
     let codecs = if opts.codecs.is_empty() {
@@ -615,7 +616,7 @@ pub async fn run_optimize(opts: &OptimizeOptions) -> Result<OptimizeReport> {
     };
     let target_rg = opts
         .row_group_rows
-        .unwrap_or_else(|| auto_tune_row_group_rows(input_map.num_rows));
+        .unwrap_or_else(|| auto_tune_row_group_rows(input.num_rows()));
 
     let mut specs: Vec<LayoutCandidateSpec> = Vec::new();
     for &codec in &codecs {
@@ -638,7 +639,7 @@ pub async fn run_optimize(opts: &OptimizeOptions) -> Result<OptimizeReport> {
         });
     }
 
-    if opts.row_group_rows.is_none() && input_map.num_rows >= 16_384 && !sort_columns.is_empty() {
+    if opts.row_group_rows.is_none() && input.num_rows() >= 16_384 && !sort_columns.is_empty() {
         let reserved_for_bloom = usize::from(opts.test_bloom);
         if specs.len() + reserved_for_bloom < 6 {
             if let (Some(&primary_codec), Some(fine_rg)) =
@@ -809,7 +810,7 @@ pub async fn run_optimize(opts: &OptimizeOptions) -> Result<OptimizeReport> {
 
     Ok(OptimizeReport {
         input_file: opts.input_path.display().to_string(),
-        input_file_size_bytes: input_map.file_size,
+        input_file_size_bytes: input.file_size(),
         query: opts.query.clone(),
         engine: baseline.engine.name.clone(),
         inferred_sort_columns: sort_columns,
@@ -858,14 +859,142 @@ pub(crate) fn round_cents(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
-pub(crate) fn load_parquet_as_single_batch(path: &Path) -> Result<RecordBatch> {
-    let file = File::open(path)?;
-    let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
-    let schema = Arc::clone(builder.schema());
-    let reader = builder.with_batch_size(65_536).build()?;
+/// The Parquet files to optimize: one file, or a folder whose files are combined into one.
+pub(crate) struct OptimizeInput {
+    paths: Vec<PathBuf>,
+    /// Layout of each file, never empty.
+    pub(crate) maps: Vec<ParquetFileMap>,
+}
+
+impl OptimizeInput {
+    /// Finds and checks the input. `out` must not land inside an input folder, where the next
+    /// reader would count its rows twice.
+    pub(crate) fn open(path: &Path, out: Option<&Path>) -> Result<Self> {
+        let paths = if path.is_dir() {
+            if let Some(out) = out {
+                reject_output_inside(path, out)?;
+            }
+            folder_files(path)?
+        } else if path.is_file() {
+            vec![path.to_path_buf()]
+        } else {
+            return Err(Error::InvalidPath(path.to_path_buf()));
+        };
+        let maps = paths
+            .iter()
+            .map(|p| decode_parquet_file(p))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self { paths, maps })
+    }
+
+    pub(crate) fn num_rows(&self) -> u64 {
+        self.maps.iter().map(|m| m.num_rows).sum()
+    }
+
+    pub(crate) fn file_size(&self) -> u64 {
+        self.maps.iter().map(|m| m.file_size).sum()
+    }
+
+    /// Reads every row, in file name order.
+    pub(crate) fn load(&self) -> Result<RecordBatch> {
+        load_as_single_batch(&self.paths)
+    }
+}
+
+fn reject_output_inside(folder: &Path, out: &Path) -> Result<()> {
+    // The output need not exist yet, so compare its closest existing parent.
+    let absolute = std::path::absolute(out)?;
+    let parent = absolute.ancestors().skip(1).find(|p| p.exists());
+    if let Some(parent) = parent {
+        if parent.canonicalize()?.starts_with(folder.canonicalize()?) {
+            return Err(Error::Config(format!(
+                "`--out` is inside the input folder `{}`, so its rows would be read twice: write it elsewhere",
+                folder.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn folder_files(folder: &Path) -> Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    walk_dataset_files(folder, folder, 0, &mut found)?;
+    found.sort();
+    if found
+        .iter()
+        .any(|(rel, _, _)| rel.contains("_delta_log/") || rel.ends_with(".metadata.json"))
+    {
+        return Err(Error::Config(format!(
+            "`{}` is a Delta or Iceberg table, whose files must not be rewritten directly: use the table's own OPTIMIZE or rewrite command",
+            folder.display()
+        )));
+    }
+    let files: Vec<(String, PathBuf)> = found
+        .into_iter()
+        .filter(|(_, _, is_parquet)| *is_parquet)
+        .map(|(rel, path, _)| (rel, path))
+        .collect();
+    let partition = files.iter().find_map(|(rel, _)| {
+        let (dirs, _) = rel.rsplit_once('/')?;
+        dirs.split('/').find(|dir| dir.contains('='))
+    });
+    if let Some(partition) = partition {
+        return Err(Error::Config(format!(
+            "`{}` is partitioned (`{partition}`), and combining its files would lose the values stored in folder names: optimize one partition folder at a time",
+            folder.display()
+        )));
+    }
+    if files.is_empty() {
+        return Err(Error::InvalidPath(folder.to_path_buf()));
+    }
+    Ok(files.into_iter().map(|(_, path)| path).collect())
+}
+
+/// Schema shared by all files; a column is nullable if it is in any of them.
+fn common_schema(paths: &[PathBuf], schemas: &[SchemaRef]) -> Result<SchemaRef> {
+    let first = &schemas[0];
+    let mut fields: Vec<Field> = first.fields().iter().map(|f| f.as_ref().clone()).collect();
+    for (path, schema) in paths.iter().zip(schemas).skip(1) {
+        let same = schema.fields().len() == fields.len()
+            && schema
+                .fields()
+                .iter()
+                .zip(&fields)
+                .all(|(a, b)| a.name() == b.name() && a.data_type() == b.data_type());
+        if !same {
+            return Err(Error::Config(format!(
+                "`{}` and `{}` have different columns or types, so they cannot be combined",
+                paths[0].display(),
+                path.display()
+            )));
+        }
+        for (field, other) in fields.iter_mut().zip(schema.fields()) {
+            if other.is_nullable() {
+                field.set_nullable(true);
+            }
+        }
+    }
+    Ok(Arc::new(Schema::new_with_metadata(
+        fields,
+        first.metadata().clone(),
+    )))
+}
+
+fn load_as_single_batch(paths: &[PathBuf]) -> Result<RecordBatch> {
+    let arrow_err = |e| Error::Config(format!("failed reading Arrow batch: {e}"));
+    let mut readers = Vec::with_capacity(paths.len());
+    for path in paths {
+        readers.push(ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)?);
+    }
+    let schemas: Vec<SchemaRef> = readers.iter().map(|r| Arc::clone(r.schema())).collect();
+    let schema = common_schema(paths, &schemas)?;
     let mut batches = Vec::new();
-    for item in reader {
-        batches.push(item.map_err(|e| Error::Config(format!("failed reading Arrow batch: {e}")))?);
+    for reader in readers {
+        for batch in reader.with_batch_size(65_536).build()? {
+            let batch = batch.map_err(arrow_err)?;
+            let columns = batch.columns().to_vec();
+            batches.push(RecordBatch::try_new(Arc::clone(&schema), columns).map_err(arrow_err)?);
+        }
     }
     if batches.is_empty() {
         return Ok(RecordBatch::new_empty(schema));

@@ -85,6 +85,7 @@ parqscope run https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_20
 | See what a query downloads | `parqscope run data.parquet --query "SELECT ..."` |
 | Find a cheaper layout for a query | `parqscope optimize data.parquet --query "SELECT ..."` |
 | Find one layout for all your queries | `parqscope optimize data.parquet --workload queries.sql` |
+| Combine a folder of small files | `parqscope optimize folder/ --workload queries.sql --out combined.parquet` |
 | Watch live S3 / R2 / GCS traffic | `parqscope proxy https://s3.us-east-1.amazonaws.com` |
 | Fail a PR that increases egress | `parqscope init-ci` |
 | Explore visually | add `--ui` (browser) or `--tui` (terminal) |

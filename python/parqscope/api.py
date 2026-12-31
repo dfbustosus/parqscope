@@ -466,6 +466,7 @@ def optimize_workload(
 
     Comments may set `-- name: daily` and `-- weight: 10` for the query that follows.
     `recommended_index` in the returned report is `None` when no layout beats the input.
+    `path` may be a folder of files with the same columns, which are combined into one.
     """
     exe = _resolve_binary(binary)
     with tempfile.TemporaryDirectory(prefix="parqscope-workload-") as tmpdir:

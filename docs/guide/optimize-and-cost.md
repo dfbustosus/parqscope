@@ -96,7 +96,20 @@ parqscope optimize sales.parquet --workload queries.sql --engine duckdb --out op
 - Z-order accepts up to 4 columns. Nested columns cannot be ordering keys.
 - `--workload` cannot be combined with `--query`, `--card`, `--html`, or `--ui`.
 
-Run time grows with layouts × queries, and the file is held in memory.
+Run time grows with layouts × queries, and the input is held in memory.
+
+### Combining a Folder of Files
+
+The input may also be a folder. Every layout then combines its files into one, which helps when many small files cause many requests:
+
+```bash
+parqscope optimize sales/ --workload queries.sql --engine duckdb --out sales-combined.parquet
+```
+
+- All files need the same columns, in the same order and with the same types.
+- `--out` must be outside the folder, so that its rows are not read twice. The original files are not changed.
+- Partitioned folders (`date=2025-01-15/`) are refused, because those values exist only in the folder names. Optimize one partition at a time.
+- Delta and Iceberg tables are refused. Use the table's own `OPTIMIZE` or rewrite command.
 
 ---
 
