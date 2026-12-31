@@ -6,6 +6,7 @@ use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use bytes::{Bytes, BytesMut};
+use parquet::basic::SortOrder;
 use parquet::errors::ParquetError;
 use parquet::file::metadata::{
     ColumnChunkMetaData, PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader,
@@ -13,6 +14,7 @@ use parquet::file::metadata::{
 use parquet::file::page_index::column_index::ColumnIndexMetaData;
 use parquet::file::reader::{ChunkReader, Length};
 use parquet::file::statistics::Statistics;
+use parquet::schema::types::ColumnDescriptor;
 use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
@@ -528,6 +530,24 @@ fn build_file_map(
         });
     }
 
+    for (col_idx, col_info) in columns.iter_mut().enumerate() {
+        // Page order inside each chunk says nothing about order between row groups:
+        // single-page chunks are trivially ASCENDING even in a fully shuffled file.
+        if num_row_groups < 2 {
+            continue;
+        }
+        let Some(order) = row_group_order(metadata, col_idx, &schema.column(col_idx)) else {
+            continue;
+        };
+        let merged = match col_info.boundary_order.as_deref() {
+            Some(pages) if order == CONSTANT_ORDER || pages == order => continue,
+            None if order == CONSTANT_ORDER => continue,
+            Some(_) => "UNORDERED",
+            None => order,
+        };
+        col_info.boundary_order = Some(merged.to_string());
+    }
+
     if footer_len > 0 {
         raw_regions.push(make_simple_region(
             footer_offset,
@@ -798,6 +818,74 @@ fn extract_boundary_order(col_idx: Option<&ColumnIndexMetaData>) -> Option<Strin
         "DESCENDING".to_string()
     } else {
         "UNORDERED".to_string()
+    })
+}
+
+/// Marker returned by [`row_group_order`] when every row group holds one identical value.
+const CONSTANT_ORDER: &str = "CONSTANT";
+
+/// Classifies how a column's `[min, max]` ranges progress across row groups.
+///
+/// Returns `ASCENDING` / `DESCENDING` only when consecutive ranges do not overlap
+/// (a shared boundary value is allowed), which is what makes row-group pruning work.
+/// Returns `None` when statistics are missing or have no defined sort order.
+fn row_group_order(
+    metadata: &ParquetMetaData,
+    col_idx: usize,
+    descr: &ColumnDescriptor,
+) -> Option<&'static str> {
+    let unsigned = match descr.sort_order() {
+        SortOrder::SIGNED | SortOrder::TOTAL_ORDER => false,
+        SortOrder::UNSIGNED => true,
+        SortOrder::UNDEFINED | SortOrder::INT96_TIMESTAMP => return None,
+    };
+    let mut ascending = true;
+    let mut descending = true;
+    let mut prev: Option<&Statistics> = None;
+    for rg in metadata.row_groups() {
+        let chunk = rg.columns().get(col_idx)?;
+        let stats = chunk.statistics()?;
+        // All-null chunks carry no min/max and cannot break the ordering.
+        if stats.null_count_opt() == u64::try_from(chunk.num_values()).ok() {
+            continue;
+        }
+        if let Some(before) = prev {
+            ascending &= stats_max_le_min(before, stats, unsigned)?;
+            descending &= stats_max_le_min(stats, before, unsigned)?;
+        }
+        prev = Some(stats);
+    }
+    prev?;
+    Some(match (ascending, descending) {
+        (true, true) => CONSTANT_ORDER,
+        (true, false) => "ASCENDING",
+        (false, true) => "DESCENDING",
+        (false, false) => "UNORDERED",
+    })
+}
+
+/// Returns whether `lower.max <= upper.min` under the column's sort order.
+fn stats_max_le_min(lower: &Statistics, upper: &Statistics, unsigned: bool) -> Option<bool> {
+    Some(match (lower, upper) {
+        (Statistics::Boolean(a), Statistics::Boolean(b)) => a.max_opt()? <= b.min_opt()?,
+        (Statistics::Int32(a), Statistics::Int32(b)) if unsigned => {
+            a.max_opt()?.cast_unsigned() <= b.min_opt()?.cast_unsigned()
+        }
+        (Statistics::Int64(a), Statistics::Int64(b)) if unsigned => {
+            a.max_opt()?.cast_unsigned() <= b.min_opt()?.cast_unsigned()
+        }
+        (Statistics::Int32(a), Statistics::Int32(b)) => a.max_opt()? <= b.min_opt()?,
+        (Statistics::Int64(a), Statistics::Int64(b)) => a.max_opt()? <= b.min_opt()?,
+        (Statistics::Float(a), Statistics::Float(b)) => a.max_opt()? <= b.min_opt()?,
+        (Statistics::Double(a), Statistics::Double(b)) => a.max_opt()? <= b.min_opt()?,
+        (Statistics::ByteArray(a), Statistics::ByteArray(b)) if unsigned => {
+            a.max_opt()?.data() <= b.min_opt()?.data()
+        }
+        (Statistics::FixedLenByteArray(a), Statistics::FixedLenByteArray(b)) if unsigned => {
+            a.max_opt()?.data() <= b.min_opt()?.data()
+        }
+        // INT96 and signed byte-array decimals have no portable byte comparison.
+        _ => return None,
     })
 }
 
