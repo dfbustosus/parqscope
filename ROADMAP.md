@@ -19,6 +19,11 @@ This roadmap tracks the evolution of `parqscope` chronologically across released
 - **Lakehouse & Multi-File Attribution (14 Diagnostics):** Multi-file dataset switching in TUI (`[`/`]`), Web Studio, and SVG cards; Apache Iceberg (`metadata.json`, manifest lists, manifests, Merge-on-Read delete files) and Delta Lake (`_delta_log`, checkpoints) HTTP I/O attribution; plus 14 diagnostic rules (including `WIDE_COALESCING_GAP`, `UNCOMPRESSED_LARGE_COLUMN`, `TINY_ROW_GROUPS`, `EXCESSIVE_FOOTER_RATIO`, `EXCESSIVE_METADATA_IO`, and `ICEBERG_DELETE_AMPLIFICATION`).
 - **Config Profiles, Expanded Gates & Full SDK Parity:** `parqscope.toml` profiles, `max_serial_waves` and `max_coalescing_gap_pct` SLO keys, `--repeat` dispersion statistics, `.pre-commit-hooks.yaml`, `pytest` & `cargo test` gate helpers, and parallelized macOS release builds.
 
+## v0.2.4 — Leaderboard suites, ClickHouse read-method presets & PyArrow parity (Delivered)
+
+- **Leaderboard:** Seeded `point-lookup-bloom`, `wide-projection`, and `limit-early-stop` with verified 1M-row traces.
+- **ClickHouse / PyArrow:** `read` vs `threadpool` comparison presets, and PyArrow `--verify-results` now captures projection and `LIMIT` rows.
+
 ## v0.2.3 — First-run UX, CSV/JSONL export, ZSTD, TUI cards & Iceberg v3 attribution (Delivered)
 
 - **Guided CLI:** Start-here screen, error hints, and `--format csv` / `--format jsonl` summaries.

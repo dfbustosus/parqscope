@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-30
+
 ### Added
 - **Leaderboard suites:** Verified 1M-row submissions for `point-lookup-bloom`, `wide-projection`, and `limit-early-stop` across DuckDB, Polars, DataFusion, and PyArrow.
 - **ClickHouse read-method presets:** `--engine clickhouse-read` and `--engine clickhouse-threadpool` (or `--clickhouse-read-method`) inject `SETTINGS remote_filesystem_read_method` and stamp the chosen method onto traces and comparison notes.

@@ -43,7 +43,7 @@
 claude mcp add parqscope -- uvx parqscope --mcp
 ```
 
-> If `parqscope` is already installed natively via Homebrew or Cargo, replace `"command": "uvx", "args": ["parqscope", "--mcp"]` with `"command": "parqscope", "args": ["--mcp"]`. A container transport is also published in `server.json` (`ghcr.io/dfbustosus/parqscope:v0.2.3 --mcp`).
+> If `parqscope` is already installed natively via Homebrew or Cargo, replace `"command": "uvx", "args": ["parqscope", "--mcp"]` with `"command": "parqscope", "args": ["--mcp"]`. A container transport is also published in `server.json` (`ghcr.io/dfbustosus/parqscope:v0.2.4 --mcp`).
 
 ### All 6 Exposed MCP Tools
 
