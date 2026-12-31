@@ -397,7 +397,7 @@ pub enum Commands {
     /// verify result parity, and compute monthly S3/R2/GCS egress cost savings.
     #[command(visible_alias = "advise")]
     Optimize {
-        /// Path to a local Parquet file.
+        /// Path to a local Parquet file, or a folder of files to combine into one.
         path: PathBuf,
         /// SQL query, or path to a `.sql` file, to optimize physical layout for.
         #[arg(short, long, required_unless_present = "workload")]
@@ -1486,6 +1486,8 @@ async fn run_optimize_cmd(args: OptimizeCmdArgs) -> Result<()> {
         .map(|c| CodecChoice::parse(c))
         .collect::<Result<_>>()?;
     let profile = NetworkProfile::from_preset(&args.net_profile)?;
+    let is_folder = args.path.is_dir();
+    let combine_note = "Every layout above combines the folder's files into one.";
 
     if let Some(workload) = args.workload {
         let text = std::fs::read_to_string(&workload)
@@ -1508,6 +1510,9 @@ async fn run_optimize_cmd(args: OptimizeCmdArgs) -> Result<()> {
         )
         .await?;
         print!("{}", render_workload_terminal(&report));
+        if is_folder {
+            println!("\n{combine_note}");
+        }
         if let Some(p) = args.json {
             std::fs::write(&p, serde_json::to_string_pretty(&report)?)?;
         }
@@ -1530,6 +1535,9 @@ async fn run_optimize_cmd(args: OptimizeCmdArgs) -> Result<()> {
     .await?;
 
     println!("{}", render_optimize_terminal(&opt_report));
+    if is_folder {
+        println!("{combine_note}");
+    }
 
     if let Some(p) = args.json {
         std::fs::write(&p, serde_json::to_string_pretty(&opt_report)?)?;
