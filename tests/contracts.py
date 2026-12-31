@@ -148,6 +148,27 @@ def main() -> int:
         event_date_col = next(c for c in insp_doc["columns"] if c["name"] == "event_date")
         assert event_date_col.get("boundary_order") == "ASCENDING"
 
+        # A bare path is shorthand for inspect, and shuffled files must not look sorted
+        bare = subprocess.run([binary, str(shuffled_pq), "--json"], capture_output=True, text=True, check=True)
+        shuffled_col = next(c for c in json.loads(bare.stdout)["columns"] if c["name"] == "event_date")
+        assert shuffled_col.get("boundary_order") == "UNORDERED"
+        findings = subprocess.run([binary, str(sorted_pq)], capture_output=True, text=True, check=True)
+        assert "Layout findings" in findings.stdout
+        assert "parqscope run" in findings.stdout
+
+        # An engine that cannot run must not discard the results of the others
+        partial_json = tmp_path / "partial.json"
+        partial = subprocess.run(
+            [binary, "run", str(sorted_pq), "--query", query, "--engine", "probe,trino", "--json", str(partial_json)],
+            capture_output=True,
+            text=True,
+            check=False,
+            env={**os.environ, "PARQSCOPE_TRINO_SERVER": "http://127.0.0.1:9"},
+        )
+        assert partial.returncode == 1, partial.stderr
+        assert "trino failed" in partial.stderr
+        assert json.loads(partial_json.read_text(encoding="utf-8"))["engine"]["name"] == "builtin-probe"
+
         # Verify SVG, JUnit, SARIF, PR comment artifacts exist and are well-formed
         assert "<svg" in card_svg.read_text(encoding="utf-8")
         assert "<testsuites>" in junit_xml.read_text(encoding="utf-8")
