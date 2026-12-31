@@ -92,6 +92,7 @@ parqscope optimize sales.parquet --workload queries.sql --engine duckdb --out op
 - `WORSE` counts queries that download over 5% more than on the input file. If the recommended layout has any, the report also names the best layout that has none.
 - `RESULTS` is `partial` when some queries cannot be compared. `LIMIT` without `ORDER BY` may return any rows, so it is never compared.
 - If nothing beats the input, nothing is recommended and `--out` writes no file.
+- Engines may adapt to timing. DuckDB can read much more or less from run to run when matching rows are scattered over a file, so treat the numbers of layouts far from the best as approximate. Repeat with `parqscope run --repeat 5` before relying on a close result.
 - Ranking uses bytes, not requests. A layout that needs more requests can cost more where only requests are billed, and the report says so.
 - Z-order accepts up to 4 columns. Nested columns cannot be ordering keys.
 - `--workload` cannot be combined with `--query`, `--card`, `--html`, or `--ui`.

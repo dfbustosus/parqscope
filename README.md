@@ -248,8 +248,9 @@ $ parqscope optimize yellow_tripdata_2024-01.parquet --workload queries.sql --en
   ★ zorder(PULocationID,tpep_pickup_datetime)+zstd+rg46322    2.054 MiB   -80.1%     0/2
     sorted(tpep_pickup_datetime)+zstd+rg92644                 3.963 MiB   -61.6%     1/2
     sorted(PULocationID)+zstd+rg92644                         9.758 MiB    -5.5%     1/2
-    sorted(PULocationID,tpep_pickup_datetime)+zstd+rg92644   18.723 MiB   +81.2%     1/2
 ```
+
+The recommended layout measured the same in every run. DuckDB adapts its reads to timing, so layouts that scatter matching rows can vary.
 
 ### 5. Passive live S3, Cloudflare R2, GCS & Lakehouse X-Ray (`parqscope proxy`)
 

@@ -1,0 +1,40 @@
+name: Publish MCP Registry
+
+# Called by release.yml after PyPI. The registry checks that the PyPI package and Docker image exist.
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  # Proves to the registry that this is the dfbustosus/parqscope repository; no secret is stored.
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PUBLISHER_VERSION: v1.8.64
+      PUBLISHER_SHA256: 2633fc107d89f2b8ea819bf19772c8a07798680e41bd1b0813a82240d4ee9a65
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install mcp-publisher
+        run: |
+          archive="$RUNNER_TEMP/mcp-publisher.tar.gz"
+          curl -fsSL -o "$archive" "https://github.com/modelcontextprotocol/registry/releases/download/$PUBLISHER_VERSION/mcp-publisher_linux_amd64.tar.gz"
+          echo "$PUBLISHER_SHA256  $archive" | sha256sum -c
+          tar -xzf "$archive" -C "$RUNNER_TEMP" mcp-publisher
+      - name: Wait for the Docker image
+        run: |
+          image=$(jq -r '.packages[] | select(.registryType == "oci").identifier' server.json)
+          for _ in $(seq 40); do
+            docker manifest inspect "$image" > /dev/null 2>&1 && exit 0
+            sleep 30
+          done
+          echo "$image was not published" >&2
+          exit 1
+      - name: Publish server.json
+        run: |
+          "$RUNNER_TEMP/mcp-publisher" login github-oidc
+          "$RUNNER_TEMP/mcp-publisher" publish server.json
