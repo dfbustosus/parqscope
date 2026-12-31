@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-31
+
 ### Added
 - **Folders in `parqscope optimize`:** The input may be a folder of Parquet files with the same columns. Each tested layout combines them into one file. Works with `--query`, `--workload`, the Python SDK, and MCP. Partitioned folders and Delta or Iceberg tables are refused, because combining their files directly would lose or corrupt data.
 
