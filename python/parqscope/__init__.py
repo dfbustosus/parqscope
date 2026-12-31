@@ -9,6 +9,7 @@ from .api import (
     doctor,
     inspect,
     optimize,
+    optimize_workload,
     trace,
 )
 
@@ -21,6 +22,7 @@ __all__ = [
     "doctor",
     "inspect",
     "optimize",
+    "optimize_workload",
     "trace",
 ]
 __version__ = "0.2.5"
