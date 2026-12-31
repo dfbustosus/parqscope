@@ -1,8 +1,9 @@
 //! Terminal Unicode block-heatmap, static file audit, and comparison renderers.
 
-use crate::analyze::{DiagnosticSeverity, TraceDiff};
+use crate::analyze::{analyze_trace, Diagnostic, DiagnosticSeverity, TraceDiff};
 use crate::gates::GateVerdict;
 use crate::parquet_map::ParquetFileMap;
+use crate::remote::RemoteMap;
 use crate::trace::TraceReport;
 
 /// Formats a byte count cleanly (`B`, `KiB`, `MiB`, `GiB`).
@@ -196,19 +197,23 @@ pub fn render_trace_terminal(report: &TraceReport) -> String {
 
     if !a.diagnostics.is_empty() {
         out.push_str("\nDiagnostics:\n");
-        for diag in &a.diagnostics {
-            let tag = match diag.severity {
-                DiagnosticSeverity::Critical => "CRIT",
-                DiagnosticSeverity::Warning => "WARN",
-                DiagnosticSeverity::Info => "INFO",
-            };
-            out.push_str(&format!("  [{tag}] {}: {}\n", diag.code, diag.title));
-            out.push_str(&format!("         {}\n", diag.detail));
-            out.push_str(&format!("         Fix: {}\n", diag.remediation));
-        }
+        push_diagnostics(&mut out, &a.diagnostics);
     }
 
     out
+}
+
+fn push_diagnostics(out: &mut String, diagnostics: &[Diagnostic]) {
+    for diag in diagnostics {
+        let tag = match diag.severity {
+            DiagnosticSeverity::Critical => "CRIT",
+            DiagnosticSeverity::Warning => "WARN",
+            DiagnosticSeverity::Info => "INFO",
+        };
+        out.push_str(&format!("  [{tag}] {}: {}\n", diag.code, diag.title));
+        out.push_str(&format!("         {}\n", diag.detail));
+        out.push_str(&format!("         Fix: {}\n", diag.remediation));
+    }
 }
 
 /// Renders a multi-trace comparison block-heatmap (ideal for `parqscope demo` and matrix runs).
@@ -399,6 +404,87 @@ pub fn render_diff_terminal(diff: &TraceDiff, verdict: Option<&GateVerdict>) -> 
 
 /// Renders a static Parquet layout audit (`parqscope inspect file.parquet`).
 pub fn render_inspect_terminal(map: &ParquetFileMap) -> String {
+    render_inspect("SHA-256", map)
+}
+
+/// Renders a layout audit for an object read over HTTP, stating what the audit downloaded.
+pub fn render_remote_inspect_terminal(remote: &RemoteMap, url: &str) -> String {
+    let map = &remote.map;
+    // Only the footer was read, so the digest identifies the footer rather than the file.
+    let mut out = render_inspect("Fingerprint", map);
+    out.push_str(&format!(
+        "\nSource: {url}\nRead {} of {} in {} HTTP request(s); no column data was downloaded.\n",
+        format_bytes(remote.fetched_bytes),
+        format_bytes(map.file_size),
+        remote.request_count
+    ));
+    out
+}
+
+/// Renders layout problems visible without running a query, plus a runnable next command.
+///
+/// `target` is the path or URL to repeat in the suggested command.
+pub fn render_inspect_findings(map: &ParquetFileMap, target: &str) -> String {
+    let mut out = String::new();
+    // With zero requests only the rules about the file itself can fire.
+    let findings = analyze_trace(std::slice::from_ref(map), &[]).diagnostics;
+    if findings.is_empty() {
+        out.push_str("\nLayout findings: none\n");
+    } else {
+        out.push_str("\nLayout findings:\n");
+        push_diagnostics(&mut out, &findings);
+    }
+    out.push_str(&format!(
+        "\nNext: see what a query downloads from this file\n  parqscope run {} --query \"{}\"\n",
+        shell_quote(target),
+        suggest_query(map)
+    ));
+    out
+}
+
+/// Builds a query that is valid for this schema and exercises row-group pruning when possible.
+fn suggest_query(map: &ParquetFileMap) -> String {
+    // Engines disagree on the case of unquoted identifiers, so only suggest lowercase names.
+    let portable = |name: &str| {
+        name.starts_with(|c: char| c.is_ascii_lowercase())
+            && name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    };
+    let columns = || map.columns.iter().filter(|c| portable(&c.name));
+    let filter = columns().find_map(|col| {
+        let plain_integer = matches!(col.physical_type.as_str(), "INT32" | "INT64")
+            && col
+                .logical_type
+                .as_deref()
+                .is_none_or(|t| t.starts_with("Integer"));
+        let value = map
+            .chunks
+            .iter()
+            .find(|ch| ch.column_index == col.index)?
+            .min_value
+            .as_deref()?;
+        plain_integer.then(|| format!("SELECT COUNT(*) FROM data WHERE {} = {value}", col.name))
+    });
+    filter
+        .or_else(|| {
+            columns()
+                .next()
+                .map(|c| format!("SELECT MAX({}) FROM data", c.name))
+        })
+        .unwrap_or_else(|| "SELECT COUNT(*) FROM data".into())
+}
+
+fn shell_quote(arg: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-:=@%+~".contains(c);
+    if !arg.is_empty() && arg.chars().all(plain) {
+        arg.to_string()
+    } else {
+        format!("'{}'", arg.replace('\'', r"'\''"))
+    }
+}
+
+fn render_inspect(digest_label: &str, map: &ParquetFileMap) -> String {
     let mut out = String::new();
     out.push_str(&format!("Parquet Layout Inspection: {}\n", map.file_name));
     out.push_str("========================================================================\n");
@@ -407,7 +493,7 @@ pub fn render_inspect_terminal(map: &ParquetFileMap) -> String {
         format_bytes(map.file_size),
         map.file_size
     ));
-    out.push_str(&format!("  SHA-256       : {}\n", map.sha256));
+    out.push_str(&format!("  {digest_label:<14}: {}\n", map.sha256));
     out.push_str(&format!(
         "  Rows / Groups : {} rows across {} row groups ({} leaf columns)\n",
         map.num_rows, map.num_row_groups, map.num_columns
