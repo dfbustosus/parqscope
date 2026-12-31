@@ -1,5 +1,7 @@
 # parqscope (Python SDK & `uvx` CLI)
 
+<!-- mcp-name: io.github.dfbustosus/parqscope -->
+
 Visualize, compare, optimize, and CI-gate every byte **DuckDB, Polars, Apache DataFusion, PyArrow, ClickHouse, Spark, and Trino** actually download from Parquet files over HTTP.
 
 ![parqscope 1M-row sorted vs shuffled Parquet HTTP comparison](https://raw.githubusercontent.com/dfbustosus/parqscope/main/docs/assets/sample-card-dark.svg)
@@ -93,7 +95,7 @@ for run in demo_report["runs"]:
 
 ## Model Context Protocol (`uvx parqscope --mcp`)
 
-Expose all 6 `parqscope` MCP tools (`parqscope_doctor`, `parqscope_inspect`, `parqscope_trace`, `parqscope_compare`, `parqscope_demo`, `parqscope_optimize`) to Cursor, VS Code, or Claude Code without a separate binary install:
+Expose all 7 `parqscope` MCP tools (`parqscope_doctor`, `parqscope_inspect`, `parqscope_trace`, `parqscope_compare`, `parqscope_demo`, `parqscope_optimize`, `parqscope_optimize_workload`) to Cursor, VS Code, or Claude Code without a separate binary install:
 
 ```json
 {
