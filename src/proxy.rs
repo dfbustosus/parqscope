@@ -9,7 +9,7 @@
 //! object, max 64 objects) of intercepted Parquet responses so `parqscope proxy`
 //! decodes full `[0, file_size)` [`ParquetFileMap`]s (Thrift footer + optional
 //! Page Indexes) with **zero extra upstream egress** and produces complete
-//! [`TraceReport`] heatmaps, causal RTT waves, and 21 diagnostics.
+//! [`TraceReport`] heatmaps, causal RTT waves, and 22 diagnostics.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
