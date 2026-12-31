@@ -398,6 +398,47 @@ def optimize(
         return json.loads(out_json.read_text(encoding="utf-8"))
 
 
+def optimize_workload(
+    path: Union[str, Path],
+    workload: Union[str, Path],
+    *,
+    engine: str = "auto",
+    sort_by: Optional[Union[str, Sequence[str]]] = None,
+    codecs: Optional[Union[str, Sequence[str]]] = None,
+    row_group_rows: Optional[int] = None,
+    bloom: bool = False,
+    queries_per_day: int = 10000,
+    out: Optional[Union[str, Path]] = None,
+    binary: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
+    """Finds one layout for every query in `workload`, a file of `;`-separated SQL.
+
+    Comments may set `-- name: daily` and `-- weight: 10` for the query that follows.
+    `recommended_index` in the returned report is `None` when no layout beats the input.
+    """
+    exe = _resolve_binary(binary)
+    with tempfile.TemporaryDirectory(prefix="parqscope-workload-") as tmpdir:
+        out_json = Path(tmpdir) / "workload.json"
+        cli_cmd = [exe, "optimize", str(path), "--workload", str(workload), "--engine", engine]
+        cli_cmd.extend(["--queries-per-day", str(int(queries_per_day)), "--json", str(out_json)])
+        for flag, value in (("--sort-by", sort_by), ("--codecs", codecs)):
+            formatted = _format_csv_arg(value) if value else ""
+            if formatted:
+                cli_cmd.extend([flag, formatted])
+        if row_group_rows is not None:
+            cli_cmd.extend(["--row-group-rows", str(int(row_group_rows))])
+        if bloom:
+            cli_cmd.append("--bloom")
+        if out is not None:
+            cli_cmd.extend(["--out", str(out)])
+        proc = subprocess.run(cli_cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise ParqscopeError(
+                proc.stderr.strip() or f"parqscope optimize exited {proc.returncode}"
+            )
+        return json.loads(out_json.read_text(encoding="utf-8"))
+
+
 def demo(
     *,
     rows: int = 65536,
