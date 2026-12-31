@@ -34,7 +34,7 @@ esac
 if [ "$VERSION" = "latest" ]; then
   VERSION=$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)
   if [ -z "$VERSION" ]; then
-    echo "Failed to resolve latest release tag from GitHub API. Set PARQSCOPE_VERSION=v0.2.4 and retry." >&2
+    echo "Failed to resolve latest release tag from GitHub API. Set PARQSCOPE_VERSION=v0.2.5 and retry." >&2
     exit 1
   fi
 else

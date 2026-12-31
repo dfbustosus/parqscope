@@ -19,15 +19,21 @@ This roadmap tracks the evolution of `parqscope` chronologically across released
 - **Lakehouse & Multi-File Attribution (14 Diagnostics):** Multi-file dataset switching in TUI (`[`/`]`), Web Studio, and SVG cards; Apache Iceberg (`metadata.json`, manifest lists, manifests, Merge-on-Read delete files) and Delta Lake (`_delta_log`, checkpoints) HTTP I/O attribution; plus 14 diagnostic rules (including `WIDE_COALESCING_GAP`, `UNCOMPRESSED_LARGE_COLUMN`, `TINY_ROW_GROUPS`, `EXCESSIVE_FOOTER_RATIO`, `EXCESSIVE_METADATA_IO`, and `ICEBERG_DELETE_AMPLIFICATION`).
 - **Config Profiles, Expanded Gates & Full SDK Parity:** `parqscope.toml` profiles, `max_serial_waves` and `max_coalescing_gap_pct` SLO keys, `--repeat` dispersion statistics, `.pre-commit-hooks.yaml`, `pytest` & `cargo test` gate helpers, and parallelized macOS release builds.
 
+## v0.2.5 — 21-rule linter, directory datasets, nested/Hive suites & TUI HTML export (Delivered)
+
+- **Diagnostics:** Added `SELECT_STAR_WIDE_SCAN`, `DICTIONARY_FALLBACK_BLOAT`, `DELTA_UNIFORM_MIXED_METADATA`, and `LIQUID_CLUSTERING_WHERE_MISMATCH`.
+- **Directory datasets:** Spark S3A Hive/proxy reads, plus directory tracing for DuckDB, Polars, DataFusion, PyArrow, ClickHouse, and the built-in probe.
+- **Leaderboard / synth / TUI:** `nested` and `hive` layouts, verified `nested-struct` and `multi-file-partition` suites, and TUI `H` HTML export.
+
 ## v0.2.4 — Leaderboard suites, ClickHouse read-method presets & PyArrow parity (Delivered)
 
-- **Leaderboard:** Seeded `point-lookup-bloom`, `wide-projection`, and `limit-early-stop` with verified 1M-row traces. Unreleased: `nested-struct` and `multi-file-partition`.
+- **Leaderboard:** Seeded `point-lookup-bloom`, `wide-projection`, and `limit-early-stop` with verified 1M-row traces.
 - **ClickHouse / PyArrow:** `read` vs `threadpool` comparison presets, and PyArrow `--verify-results` now captures projection and `LIMIT` rows.
 
 ## v0.2.3 — First-run UX, CSV/JSONL export, ZSTD, TUI cards & Iceberg v3 attribution (Delivered)
 
 - **Guided CLI:** Start-here screen, error hints, and `--format csv` / `--format jsonl` summaries.
-- **TUI / optimizer / lakehouse:** `s`/`S` SVG export, ZSTD codec support, and Iceberg Puffin plus v3 deletion-vector attribution. Unreleased: TUI `H` HTML export.
+- **TUI / optimizer / lakehouse:** `s`/`S` SVG export, ZSTD codec support, and Iceberg Puffin plus v3 deletion-vector attribution.
 
 ## v0.2.2 — Spark/Trino adapters, 17-rule linter & community onboarding (Delivered)
 

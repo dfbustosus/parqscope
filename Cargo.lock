@@ -1740,7 +1740,7 @@ dependencies = [
 
 [[package]]
 name = "parqscope"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "arrow-array",
  "arrow-schema",
