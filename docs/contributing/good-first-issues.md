@@ -16,7 +16,7 @@ Welcome! These scoped, self-contained tasks are great ways to make your first co
 
 > Iceberg Puffin / v3 deletion-vector attribution, ZSTD codec support, and Delta UniForm / Liquid Clustering diagnostics are implemented.
 
-- **Z-order / Hilbert optimize candidates:** Teach `parqscope optimize` to try Z-order and Hilbert layouts alongside the current sort-key grid.
+- **Hilbert curve candidates:** Add a Hilbert row order next to Z-order in `src/workload.rs` (`sort_record_batch_zorder` in `src/optimize.rs` is the model to follow).
 
 ## 4. Benchmark Suites (`benchmarks/submissions/`)
 
