@@ -12,6 +12,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **`run_workload`** rejects duplicate query names, non-positive weights, empty SQL, and more than 50 queries, as `parse_workload` already did.
 
 ### Fixed
+- **`uvx parqscope` and `pip install parqscope`:** The command started itself without end instead of running the native binary, in every PyPI release since 0.2.0. It now ignores its own launcher, uses a `PATH` install only when the version matches, and otherwise downloads the verified binary.
 - **MCP Registry:** `server.json`, the PyPI README, and the Docker image now meet the registry's publishing requirements.
 
 ## [0.3.0] - 2026-12-31
