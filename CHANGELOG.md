@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-31
+
 ### Added
 - **Remote files:** `parqscope inspect` and `parqscope run` accept the URL of a Parquet file (`https://`, including presigned URLs, plus public `s3://`, `gs://`, and `hf://datasets/...`). Inspecting reads only the footer and Page Index. Query strings never reach engines, reports, or share links.
 - **`parqscope <file-or-url>`** is shorthand for `parqscope inspect <file-or-url>`.
