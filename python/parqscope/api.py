@@ -161,29 +161,80 @@ def _download_verified_binary() -> str:
                 else:
                     tf.extract(bin_name, tmp)
 
-        extracted = tmp / bin_name
-        shutil.copy2(extracted, dest_bin)
+        # Rename into place so an interrupted or concurrent first run never leaves a partial binary.
+        staged = dest_dir / f".{bin_name}.{os.getpid()}"
+        shutil.copy2(tmp / bin_name, staged)
         if ext != "zip":
-            dest_bin.chmod(dest_bin.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            staged.chmod(staged.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        try:
+            os.replace(staged, dest_bin)
+        except OSError:
+            # Windows refuses to replace a binary another process is already running.
+            staged.unlink()
+            if not dest_bin.is_file():
+                raise
 
     return str(dest_bin)
 
 
+def _is_python_launcher(path: str) -> bool:
+    """Whether `path` is this package's own console script (or another script), not the CLI.
+
+    `uvx` and virtual environments put that script first on PATH. Running it from here would
+    start it again, forever.
+    """
+    try:
+        content = Path(path).read_bytes()
+    except OSError:
+        return True
+    # Windows launchers are executables that embed the script text.
+    return content.startswith(b"#!") or b"parqscope.cli" in content
+
+
+def _native_binary_on_path() -> Optional[str]:
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        found = shutil.which("parqscope", path=directory) if directory else None
+        if found and not _is_python_launcher(found):
+            return found
+    return None
+
+
+def _binary_version(binary: str) -> Optional[str]:
+    try:
+        proc = subprocess.run(
+            [binary, "--version"], capture_output=True, text=True, check=False, timeout=30
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    words = proc.stdout.split()
+    return words[-1] if proc.returncode == 0 and words else None
+
+
 def find_binary() -> str:
-    """Locates the bundled, PATH-installed, or auto-downloaded `parqscope` binary."""
+    """Locates the native `parqscope` binary.
+
+    Tries `PARQSCOPE_BIN`, the bundled binary, a PATH install of this same version, then a
+    verified download. Another version on PATH is used only when the download fails.
+    """
     env_bin = os.environ.get("PARQSCOPE_BIN")
     if env_bin and Path(env_bin).is_file():
+        if _is_python_launcher(env_bin):
+            raise ParqscopeError(
+                f"PARQSCOPE_BIN must be the native parqscope binary, not a script: {env_bin}"
+            )
         return env_bin
     bundled_name = "parqscope.exe" if os.name == "nt" else "parqscope"
     bundled = Path(__file__).resolve().parent / "bin" / bundled_name
     if bundled.is_file():
         return str(bundled)
-    on_path = shutil.which("parqscope")
-    if on_path:
+    on_path = _native_binary_on_path()
+    if on_path and _binary_version(on_path) == __version__:
         return on_path
     try:
         return _download_verified_binary()
     except Exception as exc:
+        if on_path:
+            return on_path
         raise ParqscopeError(
             f"parqscope binary not found and automatic download failed ({exc}). "
             "Install via `brew install dfbustosus/tap/parqscope`, "
