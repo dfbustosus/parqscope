@@ -1,8 +1,11 @@
 name: Publish PyPI
 
+# Called by release.yml once the GitHub Release exists: the package downloads its binary from there.
 on:
-  push:
-    tags: ["v*"]
+  workflow_call:
+    secrets:
+      PYPI_API_TOKEN:
+        required: false
   workflow_dispatch:
 
 permissions:
