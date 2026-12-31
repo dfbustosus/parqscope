@@ -245,8 +245,17 @@ impl Drop for StreamTailCapture {
     }
 }
 
+/// Single remote object exposed at one loopback path by [`ReverseProxy::bind_object`].
+struct ProxyObject {
+    local_path: String,
+    url: String,
+    size: u64,
+}
+
 struct ProxyState {
     upstream_base: String,
+    /// When set, only this object is reachable and `upstream_base` is unused.
+    object: Option<ProxyObject>,
     client: reqwest::Client,
     recorder: TraceRecorder,
     tail_store: Arc<TailCaptureStore>,
@@ -270,7 +279,28 @@ impl ReverseProxy {
                 "upstream URL must start with http:// or https:// (got `{upstream_base}`)"
             )));
         }
+        Self::bind_inner(trimmed, None, port).await
+    }
 
+    /// Binds an ephemeral loopback proxy exposing only the object at `url`, served at
+    /// `local_path` (e.g. `/data/sales.parquet`).
+    ///
+    /// The query string of `url` stays inside the proxy, so presigned credentials never
+    /// reach engines or recorded events. Client auth headers are not forwarded.
+    pub async fn bind_object(url: &str, local_path: &str, size: u64) -> Result<Self> {
+        let object = ProxyObject {
+            local_path: local_path.to_string(),
+            url: url.to_string(),
+            size,
+        };
+        Self::bind_inner(String::new(), Some(object), 0).await
+    }
+
+    async fn bind_inner(
+        upstream_base: String,
+        object: Option<ProxyObject>,
+        port: u16,
+    ) -> Result<Self> {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .pool_idle_timeout(Duration::from_secs(60))
@@ -282,7 +312,8 @@ impl ReverseProxy {
         let addr = listener.local_addr()?;
 
         let state = Arc::new(ProxyState {
-            upstream_base: trimmed,
+            upstream_base,
+            object,
             client,
             recorder: TraceRecorder::new(),
             tail_store: Arc::new(TailCaptureStore::default()),
@@ -495,7 +526,11 @@ async fn forward_request(
         .unwrap_or("/");
     let (logical_key, recorded_path) = build_proxy_paths(req.uri());
     let is_listing_req = req.uri().query().is_some_and(is_s3_listing_query);
-    let target_url = format!("{}{}", state.upstream_base, path_and_query);
+    let target_url = match &state.object {
+        Some(object) if req.uri().path() == object.local_path => object.url.clone(),
+        Some(_) => return Ok(simple_err(StatusCode::NOT_FOUND, "object not found")),
+        None => format!("{}{}", state.upstream_base, path_and_query),
+    };
 
     let range_header = req
         .headers()
@@ -521,15 +556,16 @@ async fn forward_request(
         if matches!(
             lower.as_str(),
             "range"
-                | "authorization"
                 | "if-none-match"
                 | "if-match"
                 | "if-modified-since"
                 | "if-unmodified-since"
                 | "user-agent"
                 | "accept"
-        ) || lower.starts_with("x-amz-")
-            || lower.starts_with("x-goog-")
+        ) || (state.object.is_none()
+            && (lower == "authorization"
+                || lower.starts_with("x-amz-")
+                || lower.starts_with("x-goog-")))
         {
             up_builder = up_builder.header(name.as_str(), val.as_bytes());
         }
@@ -540,7 +576,7 @@ async fn forward_request(
         Err(e) => {
             return Ok(simple_err(
                 StatusCode::BAD_GATEWAY,
-                &format!("upstream error: {e}"),
+                &format!("upstream error: {}", e.without_url()),
             ));
         }
     };
@@ -596,6 +632,18 @@ async fn forward_request(
                 resp_builder = resp_builder.header(hk, hv);
             }
         }
+    }
+
+    // Presigned GET URLs reject HEAD and some servers omit its length, but the size is known.
+    let mut status = status;
+    let head_unusable =
+        method == Method::HEAD && (status != 200 || header_content_length.is_none());
+    if let (Some(object), true) = (&state.object, head_unusable) {
+        status = 200;
+        resp_builder = Response::builder()
+            .status(status)
+            .header(header::CONTENT_LENGTH, object.size)
+            .header(header::ACCEPT_RANGES, "bytes");
     }
 
     if method == Method::HEAD {

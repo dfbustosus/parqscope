@@ -32,6 +32,35 @@ parqscope manpage > parqscope.1
 
 ---
 
+## Try It on Any Parquet File
+
+```bash
+parqscope data.parquet                                   # audit a local file
+parqscope https://example.com/data.parquet               # audit a remote file
+parqscope run data.parquet --query "SELECT ..."          # trace what a query downloads
+```
+
+`parqscope <file-or-url>` is shorthand for `parqscope inspect <file-or-url>`. It prints the layout, lists layout problems, and ends with a query you can run next.
+
+### Remote files
+
+`inspect` and `run` accept the URL of a single Parquet file:
+
+| Form | Reads |
+| :--- | :--- |
+| `https://host/path/file.parquet` | Any server that supports HTTP Range requests, including presigned URLs |
+| `s3://bucket/key` | Public S3 objects (for private ones, pass a presigned `https://` URL) |
+| `gs://bucket/key` | Public Google Cloud Storage objects |
+| `hf://datasets/<owner>/<name>/<path>` | Public Hugging Face datasets; add `@<revision>` or `@~parquet` after the name for another branch |
+
+- `inspect` downloads only the footer and Page Index. The digest it prints is a footer fingerprint, not the file's SHA-256.
+- `run` sends the engine through a loopback proxy limited to that one object. Reading the layout first costs a few extra requests, which are not counted in the trace.
+- The query string of a URL is never written to reports, trace JSON, or share links, and never passed to the engine.
+- Wall time reflects your real network, so `--net-profile`, `--latency-ms`, and `--bandwidth-mbps` do not apply.
+- Directories, globs, and `optimize` need local files.
+
+---
+
 ## 2. Check Installed Engines (`parqscope doctor`)
 
 `parqscope` automatically discovers query engines available on your machine (and always includes its zero-dependency built-in HTTP Range `probe` engine):

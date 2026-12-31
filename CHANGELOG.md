@@ -5,6 +5,21 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Added
+- **Remote files:** `parqscope inspect` and `parqscope run` accept the URL of a Parquet file (`https://`, including presigned URLs, plus public `s3://`, `gs://`, and `hf://datasets/...`). Inspecting reads only the footer and Page Index. Query strings never reach engines, reports, or share links.
+- **`parqscope <file-or-url>`** is shorthand for `parqscope inspect <file-or-url>`.
+- **Layout findings:** `inspect` now lists layout problems and suggests a query to run next.
+- **`MISSING_STATISTICS` diagnostic (22 rules total):** Flags files, or `WHERE` columns, without min/max statistics to prune row groups with.
+- **Library:** `parqscope::remote` (`RemoteParquet`, `fetch_remote_map`, `trace_remote_query`) and `ReverseProxy::bind_object`.
+
+### Changed
+- **Multi-engine runs keep going:** When one engine fails, `run` still reports the others, then exits with code `1`.
+- **`POOR_ROW_GROUP_PRUNING`** names the query's own filter columns when the file is not sorted by them.
+
+### Fixed
+- **Sort order in `inspect`:** Shuffled files with one page per column chunk were reported as `ASC`. Order now also compares min/max ranges across row groups, and works for files without a Page Index.
+- **False positives:** `DICTIONARY_FALLBACK_BLOAT` and `UNCOMPRESSED_LARGE_COLUMN` no longer blame columns that only a speculative footer read touched, and the former ignores columns the query does not name.
+
 ## [0.2.5] - 2026-12-31
 
 ### Added

@@ -116,6 +116,49 @@ mod tests {
             .any(|r| r.kind == RegionKind::FooterLengthAndMagic));
     }
 
+    fn single_page_groups(
+        values: Vec<i64>,
+        per_group: usize,
+        statistics: EnabledStatistics,
+    ) -> ParquetFileMap {
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(per_group))
+            .set_statistics_enabled(statistics)
+            .build();
+        let mut buf = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buf, Arc::clone(&schema), Some(props)).unwrap();
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(values))]).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        decode_parquet_bytes("k.parquet", &buf).unwrap()
+    }
+
+    #[test]
+    fn boundary_order_reflects_order_across_row_groups() {
+        let order = |values: Vec<i64>, statistics| {
+            single_page_groups(values, 100, statistics).columns[0]
+                .boundary_order
+                .clone()
+        };
+        let shuffled: Vec<i64> = (0..400).map(|i| (i * 37) % 100).collect();
+        let sorted: Vec<i64> = (0..400).collect();
+        // A value may straddle two row groups of a sorted file.
+        let straddling: Vec<i64> = (0..400).map(|i| i / 150).collect();
+        // Every chunk is one page, so page-level order alone would report ASCENDING.
+        for statistics in [EnabledStatistics::Page, EnabledStatistics::Chunk] {
+            let order = |values: &Vec<i64>| order(values.clone(), statistics);
+            assert_eq!(order(&shuffled).as_deref(), Some("UNORDERED"));
+            assert_eq!(order(&sorted).as_deref(), Some("ASCENDING"));
+            assert_eq!(order(&straddling).as_deref(), Some("ASCENDING"));
+        }
+        assert_eq!(order(sorted, EnabledStatistics::None), None);
+        assert_eq!(
+            order(vec![7; 400], EnabledStatistics::Page).as_deref(),
+            Some("ASCENDING")
+        );
+    }
+
     #[test]
     fn decodes_without_page_index_or_bloom() {
         let bytes = build_sample_parquet(false, false);

@@ -137,7 +137,10 @@ pub struct ColumnInfo {
     pub has_bloom_filter: bool,
     /// Whether any row group has a ColumnIndex/OffsetIndex for this column.
     pub has_page_index: bool,
-    /// Observed physical ordering across ColumnIndex pages (`ASCENDING`, `DESCENDING`, `UNORDERED`).
+    /// Physical ordering of the column across the whole file (`ASCENDING`, `DESCENDING`, `UNORDERED`).
+    ///
+    /// Combines ColumnIndex page order inside each chunk with the min/max ranges across
+    /// row groups; files without a ColumnIndex are classified by row-group ranges alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boundary_order: Option<String>,
 }

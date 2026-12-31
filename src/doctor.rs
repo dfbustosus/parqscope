@@ -30,9 +30,13 @@ pub fn format_first_run(report: &DoctorReport) -> String {
         env!("CARGO_PKG_VERSION")
     ));
     out.push_str("Start here:\n");
-    out.push_str("  parqscope demo --ui          reproduce the sorted-vs-shuffled experiment\n");
-    out.push_str("  parqscope doctor             list installed query engines and install hints\n");
-    out.push_str("  parqscope run data.parquet --query query.sql --engine auto --ui\n\n");
+    out.push_str(
+        "  parqscope demo --ui          see the sorted-vs-shuffled experiment, no files needed\n",
+    );
+    out.push_str("  parqscope data.parquet       audit a file's layout (also https://, s3://, gs://, hf:// URLs)\n");
+    out.push_str(
+        "  parqscope run data.parquet --query \"SELECT ...\"   trace what a query downloads\n\n",
+    );
     out.push_str(&format_doctor_report(report));
     out.push_str("\nFull command list: parqscope --help\n");
     out

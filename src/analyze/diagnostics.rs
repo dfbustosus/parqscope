@@ -1,19 +1,19 @@
 //! Automated rule-based I/O diagnostic linter with actionable remediation advice.
 //!
-//! Evaluates 21 rules (17 Parquet file rules + 4 Lakehouse table rules) covering
+//! Evaluates 22 rules (18 Parquet file rules + 4 Lakehouse table rules) covering
 //! full scans, request amplification, overlap/duplication, row-group pruning,
 //! PageIndex presence, speculative tail reads, keep-alive pooling, stream aborts,
 //! coalescing gap waste, uncompressed columns, tiny row groups, footer bloat,
 //! skewed row-group sizes, unused Bloom filters, cold metadata amplification,
-//! wide `SELECT *` scans, dictionary fallback bloat, excessive lakehouse metadata
+//! wide `SELECT *` scans, dictionary fallback bloat, missing min/max statistics, excessive lakehouse metadata
 //! I/O, Iceberg Merge-on-Read delete amplification, Delta UniForm mixed metadata,
 //! and Liquid Clustering `WHERE` mismatch.
 
 use serde::{Deserialize, Serialize};
 
 use crate::analyze::lakehouse::LakehouseSummary;
-use crate::analyze::metrics::FileTraceAnalysis;
-use crate::parquet_map::{ParquetFileMap, RegionKind};
+use crate::analyze::metrics::{ColumnAccessSummary, FileTraceAnalysis};
+use crate::parquet_map::{ColumnInfo, ParquetFileMap, RegionKind};
 
 /// Severity level for an automated Parquet I/O diagnostic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -129,19 +129,42 @@ pub fn evaluate_diagnostics_with_query(
             && fa.row_groups_touched * 10 >= fa.total_row_groups * 8
             && fa.total_bytes_downloaded >= 256 * 1024
         {
-            let unordered_cols: Vec<&str> = map
+            let where_cols = query.map(extract_where_columns).unwrap_or_default();
+            let is_filter = |c: &ColumnInfo| {
+                where_cols
+                    .iter()
+                    .any(|w| w.eq_ignore_ascii_case(leaf_name(&c.name)))
+            };
+            let unordered: Vec<&ColumnInfo> = map
                 .columns
                 .iter()
                 .filter(|c| c.boundary_order.as_deref() == Some("UNORDERED"))
-                .take(3)
+                .collect();
+            // Name the filter columns when the query is known: they are the ones worth sorting by.
+            let unsorted_filters: Vec<&str> = unordered
+                .iter()
+                .filter(|c| is_filter(c))
                 .map(|c| c.name.as_str())
                 .collect();
-            let order_note = if unordered_cols.is_empty() {
-                String::new()
+            let (order_note, remediation) = if !unsorted_filters.is_empty() {
+                let cols = unsorted_filters.join(", ");
+                (
+                    format!(" Filter column(s) not sorted in this file: {cols}."),
+                    format!("Sort the Parquet file by {cols} and tune row-group size (`parqscope optimize` measures the gain for this query)."),
+                )
             } else {
-                format!(
-                    " Unordered ColumnIndex detected on: {}.",
-                    unordered_cols.join(", ")
+                let cols: Vec<&str> = unordered.iter().take(3).map(|c| c.name.as_str()).collect();
+                let note = if cols.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " Columns not sorted across row groups: {}.",
+                        cols.join(", ")
+                    )
+                };
+                (
+                    note,
+                    "Sort or Z-order the Parquet file by the primary filter column (e.g. event_date or tenant_id) and tune row-group size.".to_string(),
                 )
             };
             out.push(Diagnostic {
@@ -152,7 +175,7 @@ pub fn evaluate_diagnostics_with_query(
                     "Engine read {}/{} row groups ({:.1}% pruned) — min/max statistics could not eliminate most row groups.{}",
                     fa.row_groups_touched, fa.total_row_groups, fa.row_group_pruning_pct, order_note
                 ),
-                remediation: "Sort or Z-order the Parquet file by the primary filter column (e.g. event_date or tenant_id) and tune row-group size.".into(),
+                remediation,
                 file_name: fname.clone(),
             });
         }
@@ -170,6 +193,47 @@ pub fn evaluate_diagnostics_with_query(
                 remediation: "Write files with page-level statistics enabled (Parquet PageIndex v2) so engines can prune individual data pages.".into(),
                 file_name: fname.clone(),
             });
+        }
+
+        // 22. MISSING_STATISTICS
+        if fa.total_row_groups >= 2 && !map.chunks.is_empty() {
+            let has_stats = |col: usize| {
+                map.chunks.iter().any(|ch| {
+                    ch.column_index == col && (ch.min_value.is_some() || ch.max_value.is_some())
+                })
+            };
+            let where_cols = query.map(extract_where_columns).unwrap_or_default();
+            let bare_filters: Vec<&str> = map
+                .columns
+                .iter()
+                .filter(|c| {
+                    !has_stats(c.index)
+                        && where_cols
+                            .iter()
+                            .any(|w| w.eq_ignore_ascii_case(leaf_name(&c.name)))
+                })
+                .map(|c| c.name.as_str())
+                .collect();
+            let scope = if !map.columns.iter().any(|c| has_stats(c.index)) {
+                Some("any column".to_string())
+            } else if !bare_filters.is_empty() {
+                Some(format!("filter column(s) {}", bare_filters.join(", ")))
+            } else {
+                None
+            };
+            if let Some(scope) = scope {
+                out.push(Diagnostic {
+                    code: "MISSING_STATISTICS".into(),
+                    severity: DiagnosticSeverity::Warning,
+                    title: "No min/max statistics to prune row groups with".into(),
+                    detail: format!(
+                        "{} stores no min/max statistics for {scope}, so a WHERE clause cannot use them to skip any of its {} row groups.",
+                        fa.file_name, fa.total_row_groups
+                    ),
+                    remediation: "Rewrite the file with column statistics enabled (the default in current DuckDB, PyArrow, Polars, and Spark writers).".into(),
+                    file_name: fname.clone(),
+                });
+            }
         }
 
         // 6. TAIL_OVERREAD
@@ -256,7 +320,10 @@ pub fn evaluate_diagnostics_with_query(
         // 10. UNCOMPRESSED_LARGE_COLUMN
         let mut uncompressed_downloaded_cols: Vec<String> = Vec::new();
         for col_acc in &fa.columns {
-            if col_acc.bytes_downloaded < 256 * 1024 {
+            if col_acc.bytes_downloaded < 256 * 1024
+                || (only_grazed_by_tail(col_acc, fa)
+                    && query_reads(query, &col_acc.column_name) != Some(true))
+            {
                 continue;
             }
             let is_uncompressed = map.chunks.iter().any(|ch| {
@@ -438,7 +505,9 @@ pub fn evaluate_diagnostics_with_query(
         // 19. DICTIONARY_FALLBACK_BLOAT
         let mut bloated_cols: Vec<String> = Vec::new();
         for col_acc in &fa.columns {
-            if col_acc.bytes_downloaded == 0 {
+            let projected = query_reads(query, &col_acc.column_name)
+                .unwrap_or_else(|| !only_grazed_by_tail(col_acc, fa));
+            if col_acc.bytes_downloaded == 0 || !projected {
                 continue;
             }
             let mut dict_bytes = 0u64;
@@ -492,7 +561,7 @@ pub fn evaluate_diagnostics_with_query(
 }
 
 /// Evaluates the 4 table-level Apache Iceberg / Delta Lake HTTP I/O diagnostic rules
-/// (completing the 21 rules: 17 Parquet file rules + 4 Lakehouse table rules).
+/// (completing the 22 rules: 18 Parquet file rules + 4 Lakehouse table rules).
 pub fn evaluate_lakehouse_diagnostics(summary: &LakehouseSummary) -> Vec<Diagnostic> {
     evaluate_lakehouse_diagnostics_with_query(summary, None)
 }
@@ -607,6 +676,32 @@ pub fn evaluate_lakehouse_diagnostics_with_query(
     }
 
     out
+}
+
+/// Last segment of a dotted Parquet leaf path (`user.address.zip` -> `zip`).
+fn leaf_name(path: &str) -> &str {
+    path.rsplit('.').next().unwrap_or(path)
+}
+
+/// Whether a speculative footer tail read alone explains the bytes fetched for this column.
+fn only_grazed_by_tail(col: &ColumnAccessSummary, fa: &FileTraceAnalysis) -> bool {
+    col.row_groups_touched <= 1
+        && col.row_group_coverage.last().is_some_and(|&pct| pct > 0)
+        && col.bytes_downloaded <= fa.tail_overread_bytes
+}
+
+/// Whether the SQL reads this column, or `None` when the text cannot settle it
+/// (no SQL, or a `*` / `COLUMNS(...)` projection somewhere in the query).
+fn query_reads(query: Option<&str>, column: &str) -> Option<bool> {
+    let sql = query?.to_ascii_lowercase();
+    find_sql_keyword(&sql, "select")?;
+    let compact: String = sql.split_whitespace().collect();
+    let mentioned = find_sql_keyword(&sql, &leaf_name(column).to_ascii_lowercase()).is_some();
+    if !mentioned && (compact.replace("count(*)", "").contains('*') || compact.contains("columns("))
+    {
+        return None;
+    }
+    Some(mentioned)
 }
 
 fn extract_where_columns(sql: &str) -> Vec<String> {
@@ -1033,14 +1128,100 @@ mod tests {
             coverage_pct: 100.0,
             row_group_coverage: vec![100, 0],
         }];
-        let dict_codes: Vec<String> = evaluate_diagnostics(&[dict_map], &[dict_fa])
-            .into_iter()
-            .map(|d| d.code)
-            .collect();
+        let dict_codes: Vec<String> = evaluate_diagnostics(
+            std::slice::from_ref(&dict_map),
+            std::slice::from_ref(&dict_fa),
+        )
+        .into_iter()
+        .map(|d| d.code)
+        .collect();
         assert!(
             dict_codes.iter().any(|c| c == "DICTIONARY_FALLBACK_BLOAT"),
             "got {dict_codes:?}"
         );
+
+        // Coalesced reads can sweep a column the SQL never names.
+        let swept = |sql: &str| {
+            evaluate_diagnostics_with_query(
+                std::slice::from_ref(&dict_map),
+                std::slice::from_ref(&dict_fa),
+                Some(sql),
+            )
+            .iter()
+            .any(|d| d.code == "DICTIONARY_FALLBACK_BLOAT")
+        };
+        assert!(!swept("SELECT COUNT(*) FROM data WHERE id = 1"));
+        assert!(swept("SELECT COUNT(*) FROM (SELECT * FROM data)"));
+        assert!(swept("live proxy (https://example.com)"));
+
+        // The same bytes, but only grazed by a speculative footer read of the last row group.
+        dict_fa.tail_overread_bytes = 16 * 1024;
+        dict_fa.columns[0].row_group_coverage = vec![0, 100];
+        let flagged = |sql: Option<&str>| {
+            evaluate_diagnostics_with_query(
+                std::slice::from_ref(&dict_map),
+                std::slice::from_ref(&dict_fa),
+                sql,
+            )
+            .iter()
+            .any(|d| d.code == "DICTIONARY_FALLBACK_BLOAT")
+        };
+        assert!(!flagged(Some("SELECT COUNT(*) FROM data WHERE id = 1")));
+        assert!(!flagged(None));
+        assert!(flagged(Some("SELECT MAX(payload) FROM data")));
+        assert!(!flagged(Some("SELECT * FROM data")));
+    }
+
+    #[test]
+    fn missing_statistics_flags_bare_files_and_bare_filter_columns() {
+        let mut map = dummy_map(4, 100 * 1024, 1024, "SNAPPY");
+        let mut key = map.columns[0].clone();
+        (key.index, key.name) = (1, "event_date".into());
+        map.columns.push(key);
+        let mut key_chunk = map.chunks[0].clone();
+        (key_chunk.column_index, key_chunk.column_name) = (1, "event_date".into());
+        map.chunks.push(key_chunk);
+        let find = |map: &ParquetFileMap, sql: &str| {
+            let fa = dummy_analysis(map, 1024, 1);
+            evaluate_diagnostics_with_query(std::slice::from_ref(map), &[fa], Some(sql))
+                .into_iter()
+                .find(|d| d.code == "MISSING_STATISTICS")
+        };
+        let by_date = "SELECT COUNT(*) FROM data WHERE event_date = 1";
+        assert!(find(&map, by_date).unwrap().detail.contains("any column"));
+
+        map.chunks[0].min_value = Some("a".into());
+        let partial = find(&map, by_date).unwrap();
+        assert!(partial.detail.contains("filter column(s) event_date"));
+        assert!(find(&map, "SELECT COUNT(*) FROM data").is_none());
+
+        map.chunks[1].min_value = Some("1".into());
+        assert!(find(&map, by_date).is_none());
+    }
+
+    #[test]
+    fn poor_pruning_names_the_unsorted_filter_column() {
+        let mut map = dummy_map(8, 100 * 1024, 1024, "SNAPPY");
+        let mut key = map.columns[0].clone();
+        key.name = "event_date".into();
+        map.columns.push(key);
+        let mut fa = dummy_analysis(&map, 512 * 1024, 8);
+        fa.row_groups_touched = 8;
+        let diags = evaluate_diagnostics_with_query(
+            &[map],
+            &[fa],
+            Some("SELECT COUNT(*) FROM data WHERE event_date = 20250115"),
+        );
+        let found = diags
+            .iter()
+            .find(|d| d.code == "POOR_ROW_GROUP_PRUNING")
+            .unwrap();
+        assert!(found
+            .detail
+            .contains("not sorted in this file: event_date."));
+        assert!(found
+            .remediation
+            .contains("Sort the Parquet file by event_date"));
     }
 
     fn lakehouse_summary(

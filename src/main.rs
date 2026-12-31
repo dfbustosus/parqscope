@@ -7,8 +7,6 @@
 
 use std::process::ExitCode;
 
-use clap::Parser;
-
 fn main() -> ExitCode {
     // Windows defaults to a 1 MiB main-thread stack; clap parsing of the full
     // command tree can exceed that in debug builds. Run the CLI on a larger stack.
@@ -37,7 +35,7 @@ fn run_cli_on_runtime() -> ExitCode {
         }
     };
     runtime.block_on(async {
-        let cli = parqscope::cli::Cli::parse();
+        let cli = parqscope::cli::Cli::parse_args();
         match Box::pin(parqscope::cli::run_cli(cli)).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
