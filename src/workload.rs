@@ -1,0 +1,1008 @@
+//! Layout optimization for a whole set of queries (`parqscope optimize --workload`).
+//!
+//! Sorting a file for one query can make another one slower. This module traces every
+//! query of a workload against each candidate layout, ranks layouts by weighted bytes
+//! downloaded, and reports which queries a layout makes worse. Besides plain sort keys it
+//! tries Z-order, which interleaves columns so that filters on any of them can prune.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use arrow_array::RecordBatch;
+use serde::{Deserialize, Serialize};
+
+use crate::engines::EngineKind;
+use crate::error::{Error, Result};
+use crate::optimize::{
+    auto_tune_row_group_rows, create_temp_work_dir, find_phrase, finer_row_group_rows,
+    infer_sort_columns_from_sql, load_parquet_as_single_batch, round_cents, sort_record_batch,
+    sort_record_batch_zorder, truncate_str, write_parquet_candidate, CloudCostProjection,
+    CloudPricingProfile, CodecChoice, LayoutCandidateSpec, DAYS_PER_MONTH,
+};
+use crate::parquet_map::{decode_parquet_file, ParquetFileMap};
+use crate::report::format_bytes;
+use crate::runner::{trace_query, TraceRunOptions};
+use crate::trace::{NetworkProfile, TraceReport};
+
+/// Most queries accepted in one workload; every candidate layout traces all of them.
+pub const MAX_WORKLOAD_QUERIES: usize = 50;
+/// Most row orders compared before tuning codecs and row groups on the best one.
+const MAX_ROW_ORDERS: usize = 8;
+/// A query counts as worse when it downloads more than this much extra.
+const REGRESSION_PCT: f64 = 5.0;
+
+/// One query of a workload.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkloadQuery {
+    /// Name shown in reports (`-- name: ...`, or `q1`, `q2`, ...).
+    pub name: String,
+    /// SQL text without comments.
+    pub sql: String,
+    /// Relative frequency (`-- weight: ...`, default `1`).
+    pub weight: f64,
+}
+
+/// Physical row order of a candidate layout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind", content = "columns")]
+pub enum RowOrder {
+    /// Rows stay in the input file's order; only encoding changes.
+    Original,
+    /// Rows sorted by these columns, most significant first.
+    Sorted(Vec<String>),
+    /// Rows ordered along a Z-order curve over these columns.
+    ZOrder(Vec<String>),
+}
+
+impl RowOrder {
+    fn label(&self) -> String {
+        match self {
+            Self::Original => "original order".into(),
+            Self::Sorted(cols) => format!("sorted({})", cols.join(",")),
+            Self::ZOrder(cols) => format!("zorder({})", cols.join(",")),
+        }
+    }
+
+    fn columns(&self) -> &[String] {
+        match self {
+            Self::Original => &[],
+            Self::Sorted(cols) | Self::ZOrder(cols) => cols,
+        }
+    }
+
+    fn apply(&self, batch: &RecordBatch) -> Result<RecordBatch> {
+        match self {
+            Self::Original => Ok(batch.clone()),
+            Self::Sorted(cols) => sort_record_batch(batch, cols),
+            Self::ZOrder(cols) => sort_record_batch_zorder(batch, cols),
+        }
+    }
+}
+
+/// Physical settings of one candidate layout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkloadLayout {
+    /// Row order.
+    pub order: RowOrder,
+    /// Compression codec.
+    pub compression: CodecChoice,
+    /// Maximum rows per row group.
+    pub row_group_rows: usize,
+    /// Whether Bloom filters are written on the ordering columns.
+    pub bloom_filter: bool,
+}
+
+impl WorkloadLayout {
+    /// Short display name such as `zorder(a,b)+gzip+rg32768`.
+    pub fn name(&self) -> String {
+        format!(
+            "{}+{}+rg{}{}",
+            self.order.label(),
+            self.compression.as_str(),
+            self.row_group_rows,
+            if self.bloom_filter { "+bloom" } else { "" }
+        )
+    }
+}
+
+/// Cost of one query on one layout.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QueryMeasurement {
+    /// Bytes downloaded.
+    pub bytes_downloaded: u64,
+    /// HTTP requests issued.
+    pub http_requests: usize,
+    /// Sequential HTTP round trips.
+    pub serial_waves: usize,
+    /// Row groups skipped, in percent.
+    pub row_group_pruning_pct: f64,
+    /// Whether results match the input file's (`None` when not comparable).
+    pub parity_verified: Option<bool>,
+}
+
+/// One evaluated layout. `queries` is parallel to [`WorkloadReport::queries`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkloadCandidate {
+    /// Physical settings.
+    pub layout: WorkloadLayout,
+    /// Rewritten file size.
+    pub file_size_bytes: u64,
+    /// Per-query cost.
+    pub queries: Vec<QueryMeasurement>,
+    /// Average bytes per query, weighted by query frequency.
+    pub weighted_bytes: f64,
+    /// Reduction of `weighted_bytes` versus the input file, in percent.
+    pub bytes_reduction_pct: f64,
+    /// Names of queries that download noticeably more than on the input file.
+    pub regressed_queries: Vec<String>,
+}
+
+impl WorkloadCandidate {
+    fn results_match(&self) -> bool {
+        self.queries
+            .iter()
+            .all(|q| q.parity_verified != Some(false))
+    }
+}
+
+/// Configuration for [`run_workload`].
+#[derive(Debug, Clone)]
+pub struct WorkloadOptions {
+    /// Local Parquet file.
+    pub input_path: PathBuf,
+    /// Queries to optimize for.
+    pub queries: Vec<WorkloadQuery>,
+    /// Engine used for every trace.
+    pub engine: EngineKind,
+    /// Command template when `engine` is [`EngineKind::Custom`].
+    pub custom_cmd: Option<String>,
+    /// Restrict row orders to these columns; inferred from the queries when empty.
+    pub sort_by: Vec<String>,
+    /// Codecs to try. The first is used while comparing row orders. When empty, tries the
+    /// input file's own codec, then ZSTD and Gzip.
+    pub codecs: Vec<CodecChoice>,
+    /// Fixed row-group size; tuned automatically when `None`.
+    pub row_group_rows: Option<usize>,
+    /// Also try Bloom filters on the winning order's columns.
+    pub test_bloom: bool,
+    /// Total queries per day across the workload, for cost projections.
+    pub queries_per_day: u64,
+    /// Simulated network.
+    pub network_profile: NetworkProfile,
+    /// Where to write the recommended file.
+    pub out_parquet: Option<PathBuf>,
+}
+
+/// Result of [`run_workload`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkloadReport {
+    /// Input path.
+    pub input_file: String,
+    /// Input size.
+    pub input_file_size_bytes: u64,
+    /// Engine used.
+    pub engine: String,
+    /// Workload queries.
+    pub queries: Vec<WorkloadQuery>,
+    /// Per-query cost on the input file, parallel to `queries`.
+    pub baseline: Vec<QueryMeasurement>,
+    /// Weighted average bytes per query on the input file.
+    pub baseline_weighted_bytes: f64,
+    /// Layouts, best first; layouts whose results differ come last.
+    pub candidates: Vec<WorkloadCandidate>,
+    /// Best layout, or `None` when nothing beats the input file.
+    pub recommended_index: Option<usize>,
+    /// Best improving layout that makes no query worse, when the recommended one does.
+    pub no_regression_index: Option<usize>,
+    /// Where the recommended file was written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub written_output_path: Option<String>,
+    /// Queries per day assumed by `cost_projections`.
+    pub queries_per_day: u64,
+    /// Cloud cost of the input file versus the recommended layout.
+    pub cost_projections: Vec<CloudCostProjection>,
+}
+
+impl WorkloadReport {
+    /// Recommended layout, if any beats the input file.
+    pub fn winner(&self) -> Option<&WorkloadCandidate> {
+        self.recommended_index.and_then(|i| self.candidates.get(i))
+    }
+}
+
+/// Parses `;`-separated SQL. Comments before a query may set `-- name: x` and `-- weight: 10`.
+pub fn parse_workload(text: &str) -> Result<Vec<WorkloadQuery>> {
+    let mut queries: Vec<WorkloadQuery> = Vec::new();
+    let mut sql = String::new();
+    let mut name: Option<String> = None;
+    let mut weight = 1.0_f64;
+    let mut rest = text;
+
+    loop {
+        let next = rest.chars().next();
+        if matches!(next, None | Some(';')) {
+            let statement = sql.trim();
+            if !statement.is_empty() {
+                let name = name
+                    .take()
+                    .unwrap_or_else(|| format!("q{}", queries.len() + 1));
+                if queries.iter().any(|q| q.name == name) {
+                    return Err(Error::Config(format!("duplicate query name `{name}`")));
+                }
+                queries.push(WorkloadQuery {
+                    name,
+                    sql: statement.to_string(),
+                    weight,
+                });
+                weight = 1.0;
+            }
+            sql.clear();
+            if next.is_none() {
+                break;
+            }
+            rest = &rest[1..];
+        } else if let Some(comment) = rest.strip_prefix("--") {
+            let end = comment.find('\n').unwrap_or(comment.len());
+            if let Some((key, value)) = comment[..end].split_once(':') {
+                let value = value.trim();
+                match key.trim().to_ascii_lowercase().as_str() {
+                    "name" if !value.is_empty() => name = Some(value.to_string()),
+                    "weight" => {
+                        weight = value
+                            .parse()
+                            .ok()
+                            .filter(|w: &f64| w.is_finite() && *w > 0.0)
+                            .ok_or_else(|| {
+                                Error::Config(format!(
+                                    "query weight must be a positive number (got `{value}`)"
+                                ))
+                            })?;
+                    }
+                    _ => {}
+                }
+            }
+            sql.push(' ');
+            rest = &comment[end..];
+        } else if let Some(comment) = rest.strip_prefix("/*") {
+            let end = comment.find("*/").map_or(comment.len(), |i| i + 2);
+            sql.push(' ');
+            rest = &comment[end..];
+        } else if let Some(quote @ ('\'' | '"')) = next {
+            // A doubled quote re-enters this branch, so escapes need no special case.
+            let end = rest[1..].find(quote).map_or(rest.len(), |i| i + 2);
+            sql.push_str(&rest[..end]);
+            rest = &rest[end..];
+        } else if let Some(c) = next {
+            sql.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+
+    if queries.is_empty() {
+        return Err(Error::Config("the workload contains no SQL queries".into()));
+    }
+    if queries.len() > MAX_WORKLOAD_QUERIES {
+        return Err(Error::Config(format!(
+            "the workload has {} queries (maximum {MAX_WORKLOAD_QUERIES}); keep the most frequent ones",
+            queries.len()
+        )));
+    }
+    Ok(queries)
+}
+
+/// Builds the row orders worth comparing, most promising first.
+fn candidate_orders(
+    queries: &[WorkloadQuery],
+    sort_by: &[String],
+    columns: &[String],
+) -> Result<Vec<RowOrder>> {
+    let mut orders = vec![RowOrder::Original];
+    let mut push = |order: RowOrder| {
+        if !order.columns().is_empty() && !orders.contains(&order) && orders.len() < MAX_ROW_ORDERS
+        {
+            orders.push(order);
+        }
+    };
+
+    if !sort_by.is_empty() {
+        let resolved = sort_by
+            .iter()
+            .map(|want| {
+                columns
+                    .iter()
+                    .find(|c| c.eq_ignore_ascii_case(want.trim()))
+                    .cloned()
+                    .ok_or_else(|| {
+                        Error::Config(format!(
+                            "sort column `{want}` not found (available: {})",
+                            columns.join(", ")
+                        ))
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        push(RowOrder::Sorted(resolved.clone()));
+        if resolved.len() > 1 {
+            push(RowOrder::ZOrder(resolved));
+        }
+        return Ok(orders);
+    }
+
+    let mut column_weight: BTreeMap<String, f64> = BTreeMap::new();
+    let mut keys: Vec<(Vec<String>, f64)> = Vec::new();
+    for query in queries {
+        let key = infer_sort_columns_from_sql(&query.sql, columns);
+        for col in &key {
+            *column_weight.entry(col.clone()).or_default() += query.weight;
+        }
+        match keys.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, w)) => *w += query.weight,
+            None => keys.push((key, query.weight)),
+        }
+    }
+    let mut ranked: Vec<(String, f64)> = column_weight.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let top = |n: usize| -> Vec<String> { ranked.iter().take(n).map(|(c, _)| c.clone()).collect() };
+    if ranked.len() > 1 {
+        push(RowOrder::ZOrder(top(2)));
+        push(RowOrder::Sorted(top(2)));
+        push(RowOrder::Sorted(top(2).into_iter().rev().collect()));
+    }
+    if ranked.len() > 2 {
+        push(RowOrder::ZOrder(top(3)));
+    }
+    keys.sort_by(|a, b| b.1.total_cmp(&a.1));
+    for (key, _) in keys {
+        push(RowOrder::Sorted(key));
+    }
+    Ok(orders)
+}
+
+/// Starts from the input's codec so row orders are compared like for like.
+fn default_codecs(input: &ParquetFileMap) -> Vec<CodecChoice> {
+    let current = input
+        .chunks
+        .iter()
+        .max_by_key(|c| c.compressed_bytes)
+        .and_then(|c| CodecChoice::parse(c.compression.split('(').next()?).ok())
+        .filter(|c| *c != CodecChoice::Uncompressed);
+    let mut codecs: Vec<CodecChoice> = current.into_iter().collect();
+    for codec in [CodecChoice::Zstd, CodecChoice::Gzip] {
+        if !codecs.contains(&codec) {
+            codecs.push(codec);
+        }
+    }
+    codecs
+}
+
+/// Without `ORDER BY`, a `LIMIT` query may return any rows, so results cannot be compared.
+fn has_comparable_results(sql: &str) -> bool {
+    let lower = sql.to_ascii_lowercase();
+    find_phrase(&lower, &["limit"]).is_none() || find_phrase(&lower, &["order", "by"]).is_some()
+}
+
+fn weighted_mean(
+    queries: &[WorkloadQuery],
+    measured: &[QueryMeasurement],
+    value: impl Fn(&QueryMeasurement) -> f64,
+) -> f64 {
+    let total: f64 = queries.iter().map(|q| q.weight).sum();
+    queries
+        .iter()
+        .zip(measured)
+        .map(|(q, m)| q.weight * value(m))
+        .sum::<f64>()
+        / total
+}
+
+fn reduction_pct(before: f64, after: f64) -> f64 {
+    if before > 0.0 {
+        (before - after) / before * 100.0
+    } else {
+        0.0
+    }
+}
+
+async fn trace_all(opts: &WorkloadOptions, path: &std::path::Path) -> Result<Vec<TraceReport>> {
+    let mut reports = Vec::with_capacity(opts.queries.len());
+    for query in &opts.queries {
+        let report = trace_query(&TraceRunOptions {
+            path: path.to_path_buf(),
+            query: query.sql.clone(),
+            engine: opts.engine,
+            custom_cmd: opts.custom_cmd.clone(),
+            label: Some(query.name.clone()),
+            net_profile: opts.network_profile.clone(),
+            verify_results: true,
+            clickhouse_read_method: None,
+        })
+        .await
+        .map_err(|e| match e {
+            Error::Engine { engine, message } => Error::Engine {
+                engine,
+                message: format!("query `{}`: {message}", query.name),
+            },
+            other => other,
+        })?;
+        reports.push(report);
+    }
+    Ok(reports)
+}
+
+fn measure(report: &TraceReport, parity_verified: Option<bool>) -> QueryMeasurement {
+    QueryMeasurement {
+        bytes_downloaded: report.analysis.total_bytes_downloaded,
+        http_requests: report.analysis.http_request_count,
+        serial_waves: report.analysis.serial_waves,
+        row_group_pruning_pct: report.analysis.row_group_pruning_pct,
+        parity_verified,
+    }
+}
+
+/// Traces every query against every candidate layout and recommends the cheapest overall.
+///
+/// First compares row orders with one codec, then tunes codec, row-group size, and Bloom
+/// filters on the best order. `progress` receives one line per layout traced.
+pub async fn run_workload(
+    opts: &WorkloadOptions,
+    progress: &(dyn Fn(&str) + Send + Sync),
+) -> Result<WorkloadReport> {
+    if !opts.input_path.is_file() {
+        return Err(Error::InvalidPath(opts.input_path.clone()));
+    }
+    if opts.queries.is_empty() {
+        return Err(Error::Config("the workload contains no SQL queries".into()));
+    }
+    let input_map = decode_parquet_file(&opts.input_path)?;
+    let batch = load_parquet_as_single_batch(&opts.input_path)?;
+    let columns: Vec<String> = batch
+        .schema()
+        .fields()
+        .iter()
+        .filter(|f| !f.data_type().is_nested())
+        .map(|f| f.name().clone())
+        .collect();
+    let orders = candidate_orders(&opts.queries, &opts.sort_by, &columns)?;
+    let codecs = if opts.codecs.is_empty() {
+        default_codecs(&input_map)
+    } else {
+        opts.codecs.clone()
+    };
+    let row_group_rows = opts
+        .row_group_rows
+        .unwrap_or_else(|| auto_tune_row_group_rows(input_map.num_rows))
+        .max(1);
+
+    progress(&format!("original file, {} queries", opts.queries.len()));
+    let baseline_reports = trace_all(opts, &opts.input_path).await?;
+    let baseline: Vec<QueryMeasurement> =
+        baseline_reports.iter().map(|r| measure(r, None)).collect();
+    let bytes_of = |m: &QueryMeasurement| m.bytes_downloaded as f64;
+    let baseline_weighted_bytes = weighted_mean(&opts.queries, &baseline, bytes_of);
+
+    let work_dir = create_temp_work_dir()?;
+    let best_path = work_dir.path().join("best.parquet");
+    let trial_path = work_dir.path().join("trial.parquet");
+    let mut candidates: Vec<WorkloadCandidate> = Vec::new();
+    let mut best: Option<(usize, RecordBatch)> = None;
+
+    let mut queue: Vec<WorkloadLayout> = orders
+        .into_iter()
+        .map(|order| WorkloadLayout {
+            order,
+            compression: codecs[0],
+            row_group_rows,
+            bloom_filter: false,
+        })
+        .collect();
+    let mut tuned = false;
+    loop {
+        for layout in std::mem::take(&mut queue) {
+            progress(&layout.name());
+            let ordered = match &best {
+                Some((i, batch)) if candidates[*i].layout.order == layout.order => batch.clone(),
+                _ => layout.order.apply(&batch)?,
+            };
+            write_parquet_candidate(
+                &ordered,
+                &trial_path,
+                &LayoutCandidateSpec {
+                    name: layout.name(),
+                    sort_columns: layout.order.columns().to_vec(),
+                    compression: layout.compression,
+                    row_group_rows: layout.row_group_rows,
+                    page_index: true,
+                    bloom_filter_on_sort_keys: layout.bloom_filter,
+                },
+            )?;
+            let queries: Vec<QueryMeasurement> = trace_all(opts, &trial_path)
+                .await?
+                .iter()
+                .zip(&baseline_reports)
+                .zip(&opts.queries)
+                .map(|((after, before), query)| {
+                    let hashes = before
+                        .engine
+                        .result_sha256
+                        .as_ref()
+                        .zip(after.engine.result_sha256.as_ref())
+                        .filter(|_| has_comparable_results(&query.sql));
+                    measure(after, hashes.map(|(a, b)| a == b))
+                })
+                .collect();
+            let weighted_bytes = weighted_mean(&opts.queries, &queries, bytes_of);
+            let regressed_queries = opts
+                .queries
+                .iter()
+                .zip(baseline.iter().zip(&queries))
+                .filter(|(_, (b, a))| reduction_pct(bytes_of(b), bytes_of(a)) < -REGRESSION_PCT)
+                .map(|(q, _)| q.name.clone())
+                .collect();
+            candidates.push(WorkloadCandidate {
+                file_size_bytes: std::fs::metadata(&trial_path)?.len(),
+                layout,
+                queries,
+                weighted_bytes,
+                bytes_reduction_pct: reduction_pct(baseline_weighted_bytes, weighted_bytes),
+                regressed_queries,
+            });
+            let index = candidates.len() - 1;
+            let improves = candidates[index].results_match()
+                && best
+                    .as_ref()
+                    .is_none_or(|(i, _)| weighted_bytes < candidates[*i].weighted_bytes);
+            if improves {
+                std::fs::rename(&trial_path, &best_path)?;
+                best = Some((index, ordered));
+            }
+        }
+        let Some((i, _)) = best.as_ref().filter(|_| !tuned) else {
+            break;
+        };
+        tuned = true;
+        let winner = candidates[*i].layout.clone();
+        for &compression in &codecs[1..] {
+            queue.push(WorkloadLayout {
+                compression,
+                ..winner.clone()
+            });
+        }
+        if opts.row_group_rows.is_none() && input_map.num_rows >= 16_384 {
+            if let Some(finer) = finer_row_group_rows(row_group_rows) {
+                queue.push(WorkloadLayout {
+                    row_group_rows: finer,
+                    ..winner.clone()
+                });
+            }
+        }
+        if opts.test_bloom && !winner.order.columns().is_empty() {
+            queue.push(WorkloadLayout {
+                bloom_filter: true,
+                ..winner
+            });
+        }
+    }
+
+    // Stable sort: `best` keeps the first of equally cheap layouts, and so does this ranking.
+    candidates.sort_by(|a, b| {
+        b.results_match()
+            .cmp(&a.results_match())
+            .then_with(|| a.weighted_bytes.total_cmp(&b.weighted_bytes))
+    });
+    let improving =
+        |c: &WorkloadCandidate| c.results_match() && c.weighted_bytes < baseline_weighted_bytes;
+    let recommended_index = candidates.first().filter(|c| improving(c)).map(|_| 0);
+    let no_regression_index = recommended_index
+        .filter(|&i| !candidates[i].regressed_queries.is_empty())
+        .and_then(|_| {
+            candidates
+                .iter()
+                .position(|c| improving(c) && c.regressed_queries.is_empty())
+        });
+
+    let mut written_output_path = None;
+    if let (Some(dest), Some(_)) = (&opts.out_parquet, recommended_index) {
+        if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(&best_path, dest)?;
+        written_output_path = Some(dest.display().to_string());
+    }
+
+    let cost_projections = recommended_index.map_or_else(Vec::new, |i| {
+        project_costs(
+            &opts.queries,
+            &baseline,
+            &candidates[i].queries,
+            opts.queries_per_day,
+        )
+    });
+    Ok(WorkloadReport {
+        input_file: opts.input_path.display().to_string(),
+        input_file_size_bytes: input_map.file_size,
+        engine: baseline_reports[0].engine.name.clone(),
+        queries: opts.queries.clone(),
+        baseline,
+        baseline_weighted_bytes,
+        candidates,
+        recommended_index,
+        no_regression_index,
+        written_output_path,
+        queries_per_day: opts.queries_per_day,
+        cost_projections,
+    })
+}
+
+fn project_costs(
+    queries: &[WorkloadQuery],
+    before: &[QueryMeasurement],
+    after: &[QueryMeasurement],
+    queries_per_day: u64,
+) -> Vec<CloudCostProjection> {
+    CloudPricingProfile::standard_profiles()
+        .into_iter()
+        .map(|profile| {
+            let per_query = |measured: &[QueryMeasurement]| {
+                weighted_mean(queries, measured, |m| {
+                    profile.cost_usd(m.bytes_downloaded, m.http_requests, 1.0)
+                })
+            };
+            let monthly_queries = queries_per_day as f64 * DAYS_PER_MONTH;
+            let (base, opt) = (per_query(before), per_query(after));
+            let saved = (base - opt) * monthly_queries;
+            CloudCostProjection {
+                profile_id: profile.id.clone(),
+                label: profile.label.clone(),
+                baseline_usd_per_1m_queries: round_cents(base * 1e6),
+                optimized_usd_per_1m_queries: round_cents(opt * 1e6),
+                baseline_monthly_usd: round_cents(base * monthly_queries),
+                optimized_monthly_usd: round_cents(opt * monthly_queries),
+                monthly_savings_usd: round_cents(saved),
+                annual_savings_usd: round_cents(saved * 12.0),
+            }
+        })
+        .collect()
+}
+
+fn usd(amount: f64) -> String {
+    let sign = if amount < 0.0 { "-" } else { "" };
+    format!("{sign}${:.2}", amount.abs())
+}
+
+fn delta_label(reduction_pct: f64) -> String {
+    if reduction_pct.abs() < 0.05 {
+        "0.0%".into()
+    } else {
+        format!("{:+.1}%", -reduction_pct)
+    }
+}
+
+/// Renders the layout ranking, the per-query effect of the recommendation, and its cost.
+pub fn render_workload_terminal(report: &WorkloadReport) -> String {
+    let width = report
+        .candidates
+        .iter()
+        .map(|c| c.layout.name().chars().count() + 2)
+        .max()
+        .unwrap_or(0)
+        .clamp(24, 90);
+    let mut lines: Vec<String> = vec![
+        "parqscope optimize: best layout for a workload".into(),
+        format!(
+            "Input: {} ({}) | Engine: {} | Queries: {}",
+            report.input_file,
+            format_bytes(report.input_file_size_bytes),
+            report.engine,
+            report.queries.len()
+        ),
+        String::new(),
+        format!(
+            "  {:<width$} {:>12} {:>8} {:>7} {:>11} {:>7}",
+            "LAYOUT", "AVG / QUERY", "DELTA", "WORSE", "FILE SIZE", "RESULTS"
+        ),
+        format!("  {}", "-".repeat(width + 50)),
+        format!(
+            "  {:<width$} {:>12} {:>8} {:>7} {:>11} {:>7}",
+            "  original file",
+            format_bytes(report.baseline_weighted_bytes as u64),
+            "",
+            "",
+            format_bytes(report.input_file_size_bytes),
+            ""
+        ),
+    ];
+    for (i, c) in report.candidates.iter().enumerate() {
+        let marker = if report.recommended_index == Some(i) {
+            "★"
+        } else {
+            " "
+        };
+        let results = if !c.results_match() {
+            "DIFF!"
+        } else if c.queries.iter().all(|q| q.parity_verified.is_some()) {
+            "OK"
+        } else if c.queries.iter().any(|q| q.parity_verified.is_some()) {
+            "partial"
+        } else {
+            "n/a"
+        };
+        lines.push(format!(
+            "  {:<width$} {:>12} {:>8} {:>7} {:>11} {:>7}",
+            truncate_str(&format!("{marker} {}", c.layout.name()), width),
+            format_bytes(c.weighted_bytes as u64),
+            delta_label(c.bytes_reduction_pct),
+            format!("{}/{}", c.regressed_queries.len(), report.queries.len()),
+            format_bytes(c.file_size_bytes),
+            results
+        ));
+    }
+
+    lines.push(String::new());
+    let Some(best) = report.winner() else {
+        lines.push("No tested layout beats the original file for this workload. Keep it.".into());
+        return lines.join("\n") + "\n";
+    };
+    lines.push(format!(
+        "Recommended: {} downloads {:.1}% less on average.",
+        best.layout.name(),
+        best.bytes_reduction_pct
+    ));
+    lines.push(String::new());
+    lines.push(format!(
+        "  {:<30} {:>6} {:>12} {:>12} {:>8}",
+        "QUERY", "SHARE", "BEFORE", "AFTER", "DELTA"
+    ));
+    lines.push(format!("  {}", "-".repeat(72)));
+    let total_weight: f64 = report.queries.iter().map(|q| q.weight).sum();
+    for ((query, before), after) in report
+        .queries
+        .iter()
+        .zip(&report.baseline)
+        .zip(&best.queries)
+    {
+        let reduction = reduction_pct(
+            before.bytes_downloaded as f64,
+            after.bytes_downloaded as f64,
+        );
+        lines.push(format!(
+            "  {:<30} {:>5.1}% {:>12} {:>12} {:>8}{}",
+            truncate_str(&query.name, 30),
+            query.weight / total_weight * 100.0,
+            format_bytes(before.bytes_downloaded),
+            format_bytes(after.bytes_downloaded),
+            delta_label(reduction),
+            if best.regressed_queries.contains(&query.name) {
+                "  WORSE"
+            } else {
+                ""
+            }
+        ));
+    }
+    if !best.regressed_queries.is_empty() {
+        lines.push(String::new());
+        lines.push(
+            match report.no_regression_index.map(|i| &report.candidates[i]) {
+                Some(safe) => format!(
+                    "To make no query worse, use {} instead ({} on average).",
+                    safe.layout.name(),
+                    delta_label(safe.bytes_reduction_pct)
+                ),
+                None => "Every layout that helps overall makes some query worse.".into(),
+            },
+        );
+    }
+    if let Some(path) = &report.written_output_path {
+        lines.push(String::new());
+        lines.push(format!("Wrote the recommended file to {path}"));
+    }
+
+    lines.push(String::new());
+    lines.push(format!(
+        "Projected cost at {} queries/day:",
+        report.queries_per_day
+    ));
+    lines.push(format!(
+        "  {:<38} {:>12} {:>12} {:>13}",
+        "CLOUD PROFILE", "NOW / MO", "THEN / MO", "SAVED / YR"
+    ));
+    lines.push(format!("  {}", "-".repeat(78)));
+    for p in &report.cost_projections {
+        lines.push(format!(
+            "  {:<38} {:>12} {:>12} {:>13}",
+            p.label,
+            usd(p.baseline_monthly_usd),
+            usd(p.optimized_monthly_usd),
+            usd(p.annual_savings_usd)
+        ));
+    }
+    let costlier: Vec<&str> = report
+        .cost_projections
+        .iter()
+        .filter(|p| p.annual_savings_usd < 0.0)
+        .map(|p| p.label.as_str())
+        .collect();
+    if !costlier.is_empty() {
+        lines.push(format!(
+            "\nNote: this layout needs more HTTP requests, so it costs more where only requests are billed ({}).",
+            costlier.join(", ")
+        ));
+    }
+    let growth = best.file_size_bytes as f64 / report.input_file_size_bytes.max(1) as f64 - 1.0;
+    if growth > 0.1 {
+        lines.push(format!(
+            "\nNote: the rewritten file is {:.0}% larger ({} instead of {}).",
+            growth * 100.0,
+            format_bytes(best.file_size_bytes),
+            format_bytes(report.input_file_size_bytes)
+        ));
+    }
+    lines.join("\n") + "\n"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::synth::{generate_parquet, SynthConfig, SynthLayout};
+
+    #[test]
+    fn parses_names_weights_comments_and_quoted_semicolons() {
+        let parsed = parse_workload(
+            "-- name: by day\n-- weight: 20\nSELECT 1 -- trailing; note\nFROM data;\n\
+             /* skip; me */ SELECT ';--' AS \"a;b\", 'it''s' FROM data;\n;\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            (parsed[0].name.as_str(), parsed[0].weight),
+            ("by day", 20.0)
+        );
+        assert!(!parsed[0].sql.contains("trailing"));
+        assert_eq!((parsed[1].name.as_str(), parsed[1].weight), ("q2", 1.0));
+        assert_eq!(parsed[1].sql, "SELECT ';--' AS \"a;b\", 'it''s' FROM data");
+    }
+
+    #[test]
+    fn rejects_empty_duplicate_and_badly_weighted_workloads() {
+        for text in [
+            "",
+            "-- only a comment",
+            "-- weight: 0\nSELECT 1",
+            "-- weight: lots\nSELECT 1",
+            "-- name: a\nSELECT 1;\n-- name: a\nSELECT 2",
+            "SELECT 'unterminated; é",
+        ] {
+            let parsed = parse_workload(text);
+            assert_eq!(parsed.is_err(), !text.contains("unterminated"), "{text}");
+        }
+        let many = "SELECT 1;".repeat(MAX_WORKLOAD_QUERIES + 1);
+        assert!(parse_workload(&many).is_err());
+    }
+
+    #[test]
+    fn default_codecs_start_from_the_input_files_own() {
+        let dir = tempfile::tempdir().unwrap();
+        for (codec, expected) in [
+            ("zstd", vec![CodecChoice::Zstd, CodecChoice::Gzip]),
+            (
+                "lz4",
+                vec![CodecChoice::Lz4, CodecChoice::Zstd, CodecChoice::Gzip],
+            ),
+            ("uncompressed", vec![CodecChoice::Zstd, CodecChoice::Gzip]),
+        ] {
+            let path = dir.path().join(format!("{codec}.parquet"));
+            generate_parquet(
+                &path,
+                &SynthConfig {
+                    rows: 500,
+                    row_group_rows: 500,
+                    compression: codec.into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                default_codecs(&decode_parquet_file(&path).unwrap()),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn money_puts_the_sign_before_the_currency() {
+        assert_eq!((usd(-54.0), usd(2.5)), ("-$54.00".into(), "$2.50".into()));
+    }
+
+    #[test]
+    fn limit_without_order_by_is_not_comparable() {
+        assert!(has_comparable_results("SELECT a FROM data"));
+        assert!(has_comparable_results(
+            "SELECT a FROM data ORDER BY a LIMIT 5"
+        ));
+        assert!(!has_comparable_results("SELECT a FROM data LIMIT 5"));
+    }
+
+    fn conflicting_workload() -> Vec<WorkloadQuery> {
+        parse_workload(
+            "-- name: day\nSELECT COUNT(*), SUM(amount) FROM data WHERE event_date = 20250115;\n\
+             -- name: order\nSELECT COUNT(*), SUM(amount) FROM data WHERE order_id = 1500;",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn orders_cover_each_query_and_their_combination_without_repeats() {
+        let columns = ["order_id".to_string(), "event_date".to_string()];
+        let orders = candidate_orders(&conflicting_workload(), &[], &columns).unwrap();
+        for cols in [vec!["event_date"], vec!["order_id"]] {
+            let cols = cols.into_iter().map(String::from).collect();
+            assert!(orders.contains(&RowOrder::Sorted(cols)));
+        }
+        assert!(orders
+            .iter()
+            .any(|o| matches!(o, RowOrder::ZOrder(c) if c.len() == 2)));
+        for (i, order) in orders.iter().enumerate() {
+            assert!(!orders[..i].contains(order), "{order:?} repeated");
+        }
+        assert!(candidate_orders(&conflicting_workload(), &["nope".into()], &columns).is_err());
+    }
+
+    #[tokio::test]
+    async fn recommendation_beats_the_input_and_reports_every_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.parquet");
+        let out = dir.path().join("out.parquet");
+        generate_parquet(
+            &input,
+            &SynthConfig {
+                rows: 16_000,
+                row_group_rows: 1_000,
+                layout: SynthLayout::Shuffled,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let options = WorkloadOptions {
+            input_path: input.clone(),
+            queries: conflicting_workload(),
+            engine: EngineKind::BuiltinProbe,
+            custom_cmd: None,
+            sort_by: Vec::new(),
+            codecs: vec![CodecChoice::Snappy, CodecChoice::Gzip],
+            row_group_rows: Some(1_000),
+            test_bloom: false,
+            queries_per_day: 1_000,
+            network_profile: NetworkProfile::local(),
+            out_parquet: Some(out.clone()),
+        };
+        let report = run_workload(&options, &|_| {}).await.unwrap();
+        let best = report.winner().unwrap();
+        assert!(best.weighted_bytes < report.baseline_weighted_bytes);
+        assert!(report
+            .candidates
+            .windows(2)
+            .all(|w| w[0].weighted_bytes <= w[1].weighted_bytes));
+        assert_eq!(best.queries.len(), 2);
+
+        // The file written is the one that was measured, with every row still present.
+        let written = decode_parquet_file(&out).unwrap();
+        assert_eq!(written.file_size, best.file_size_bytes);
+        assert_eq!(written.num_rows, 16_000);
+
+        let text = render_workload_terminal(&report);
+        for expected in ["day", "order", "Recommended:", &best.layout.name()] {
+            assert!(text.contains(expected), "missing {expected}:\n{text}");
+        }
+
+        // Optimizing the already optimized file for the same order must not claim a win.
+        let again = WorkloadOptions {
+            input_path: out.clone(),
+            sort_by: best.layout.order.columns().to_vec(),
+            codecs: vec![CodecChoice::Uncompressed],
+            out_parquet: Some(dir.path().join("again.parquet")),
+            ..options
+        };
+        let report = run_workload(&again, &|_| {}).await.unwrap();
+        assert!(report.winner().is_none(), "{:?}", report.winner());
+        assert!(!dir.path().join("again.parquet").exists());
+        assert!(render_workload_terminal(&report).contains("Keep it"));
+    }
+}
