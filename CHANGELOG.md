@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-31
+
 ### Added
 - **MCP:** `parqscope_inspect` and `parqscope_trace` accept URLs, and `parqscope_inspect` returns layout problems. The new `parqscope_optimize_workload` tool finds one layout for many weighted queries.
 
