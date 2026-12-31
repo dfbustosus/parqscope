@@ -16,6 +16,7 @@
 //!   DataFusion, PyArrow, ClickHouse, Spark, Trino, custom `--cmd`, and a built-in HTTP Range probe.
 //! - [`config`]: Zero-dependency `parqscope.toml` defaults and named profile loader.
 //! - [`gates`]: Declarative multi-metric CI SLO & baseline regression gate evaluator.
+//! - [`remote`]: Inspects and traces public or presigned `https://` Parquet objects in place.
 //! - [`report`]: Terminal block-heatmap, dark/light SVG cards, Markdown, PR comments,
 //!   offline HTML, JUnit XML, and SARIF 2.1.0 exporters.
 //! - [`prelude`]: Ergonomic re-exports for Rust library embedders and integration tests.
@@ -30,6 +31,7 @@ pub mod mcp;
 pub mod optimize;
 pub mod parquet_map;
 pub mod proxy;
+pub mod remote;
 pub mod report;
 pub mod runner;
 pub mod server;
