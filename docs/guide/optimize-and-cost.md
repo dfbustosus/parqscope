@@ -146,5 +146,5 @@ Even on zero-egress tiers (`s3-same-region` and Cloudflare `r2`), eliminating 60
       out="optimized.parquet",
   )
   ```
-- **MCP Tool:** AI coding agents call `parqscope_optimize` directly over stdio JSON-RPC (see [MCP & SDKs](./mcp-and-sdks.md)).
+- **MCP Tool:** AI coding agents call `parqscope_optimize` (one query) or `parqscope_optimize_workload` (many) directly over stdio JSON-RPC (see [MCP & SDKs](./mcp-and-sdks.md)).
 - **`parqscope.toml` Profile:** Configure `codecs`, `row_group_rows`, `bloom`, and `queries_per_day` once under `[profiles.optimize]` and run `parqscope optimize file.parquet --query query.sql --profile optimize`.
