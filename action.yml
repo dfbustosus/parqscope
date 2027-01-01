@@ -36,7 +36,7 @@ inputs:
     description: "Post or update a sticky PR comment with the heatmap diff"
     default: "false"
   version:
-    description: "parqscope release version (e.g. v0.3.2 or 'latest')"
+    description: "parqscope release version (e.g. v0.4.0 or 'latest')"
     default: "latest"
 
 outputs:
