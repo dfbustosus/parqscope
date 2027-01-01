@@ -214,8 +214,17 @@ pub struct EvaluatedCandidate {
     pub file_size_bytes: u64,
     /// Rewritten Parquet file row-group count.
     pub num_row_groups: usize,
-    /// Bytes downloaded during the counterfactual trace.
+    /// Bytes downloaded during the counterfactual trace (the median run, when repeated).
     pub bytes_downloaded: u64,
+    /// Fewest bytes downloaded in any run.
+    #[serde(default)]
+    pub bytes_min: u64,
+    /// Most bytes downloaded in any run. Candidates are ranked by this.
+    #[serde(default)]
+    pub bytes_max: u64,
+    /// Times this layout was measured. Below [`OptimizeReport::repeat`] when it was ruled out.
+    #[serde(default)]
+    pub runs: usize,
     /// HTTP request count during the counterfactual trace.
     pub http_requests: usize,
     /// Causal sequential HTTP round-trip waves during the counterfactual trace.
@@ -237,7 +246,7 @@ pub struct EvaluatedCandidate {
     pub speedup_factor: f64,
     /// Whether result SHA-256 matched baseline (`None` if either run had no result hash).
     pub parity_verified: Option<bool>,
-    /// Full canonical `TraceReport` for this candidate.
+    /// Full canonical `TraceReport` of the median run.
     pub report: TraceReport,
 }
 
@@ -262,6 +271,8 @@ pub struct OptimizeOptions {
     pub test_bloom: bool,
     /// Queries per day used for monthly/annual cloud cost savings projections.
     pub queries_per_day: u64,
+    /// Times to measure the input file and every layout that could win (at least 1).
+    pub repeat: usize,
     /// Network profile used when tracing baseline and candidates.
     pub network_profile: NetworkProfile,
     /// Optional path to write the winning optimized Parquet file.
@@ -283,8 +294,17 @@ pub struct OptimizeReport {
     pub inferred_sort_columns: Vec<String>,
     /// Queries per day assumed for monthly/annual cost projections.
     pub queries_per_day: u64,
-    /// Baseline `TraceReport` on the unmodified input file.
+    /// Times the input file and every layout that could win were measured.
+    #[serde(default)]
+    pub repeat: usize,
+    /// Baseline `TraceReport` on the unmodified input file (the median run).
     pub baseline: TraceReport,
+    /// Fewest bytes downloaded from the input file in any run.
+    #[serde(default)]
+    pub baseline_bytes_min: u64,
+    /// Most bytes downloaded from the input file in any run.
+    #[serde(default)]
+    pub baseline_bytes_max: u64,
     /// Evaluated candidates sorted from best to worst.
     pub candidates: Vec<EvaluatedCandidate>,
     /// Index of the best candidate inside `candidates`, or `None` when every candidate's
@@ -559,6 +579,34 @@ pub(crate) fn finer_row_group_rows(target_rg: usize) -> Option<usize> {
     (fine < target_rg).then_some(fine)
 }
 
+/// Default number of runs for the input file and every layout that could win.
+pub const DEFAULT_REPEAT: usize = 3;
+
+/// Whether runs differ enough to matter: more than 5% between the lowest and the highest.
+pub(crate) fn bytes_vary(min: f64, max: f64) -> bool {
+    max > min * 1.05
+}
+
+/// Said when some layouts were ruled out before all runs, so their numbers are less certain.
+pub(crate) const FEWER_RUNS_NOTE: &str =
+    "Layouts that could not win were measured fewer times, so their numbers are approximate.";
+
+pub(crate) fn range_label(min: f64, max: f64) -> String {
+    format!(
+        "{} to {}",
+        format_bytes(min as u64),
+        format_bytes(max as u64)
+    )
+}
+
+/// The median run by bytes downloaded, with the lowest and highest bytes of all runs.
+fn median_run(mut runs: Vec<TraceReport>) -> (TraceReport, u64, u64) {
+    let bytes = |r: &TraceReport| r.analysis.total_bytes_downloaded;
+    runs.sort_by_key(bytes);
+    let (min, max) = (bytes(&runs[0]), bytes(&runs[runs.len() - 1]));
+    (runs.swap_remove(runs.len() / 2), min, max)
+}
+
 /// Runs counterfactual physical layout optimization:
 /// 1. Traces the unmodified input file (baseline).
 /// 2. Rewrites candidate Parquet layouts in a temporary directory.
@@ -603,7 +651,12 @@ pub async fn run_optimize(opts: &OptimizeOptions) -> Result<OptimizeReport> {
         verify_results: true,
         clickhouse_read_method: None,
     };
-    let baseline = trace_query(&baseline_opts).await?;
+    let repeat = opts.repeat.max(1);
+    let mut baseline_runs = Vec::with_capacity(repeat);
+    while baseline_runs.len() < repeat {
+        baseline_runs.push(trace_query(&baseline_opts).await?);
+    }
+    let (baseline, baseline_bytes_min, baseline_bytes_max) = median_run(baseline_runs);
 
     // 2. Load the input into one Arrow RecordBatch so every candidate rewrites cleanly.
     let merged_batch = input.load()?;
@@ -706,6 +759,7 @@ pub async fn run_optimize(opts: &OptimizeOptions) -> Result<OptimizeReport> {
 
     let mut evaluated: Vec<(EvaluatedCandidate, PathBuf)> =
         Vec::with_capacity(candidate_paths.len());
+    let mut best_worst_run: Option<u64> = None;
     for (spec, cand_path) in candidate_paths {
         let cand_map = decode_parquet_file(&cand_path)?;
         let trace_opts = TraceRunOptions {
@@ -718,7 +772,27 @@ pub async fn run_optimize(opts: &OptimizeOptions) -> Result<OptimizeReport> {
             verify_results: true,
             clickhouse_read_method: None,
         };
-        let report = trace_query(&trace_opts).await?;
+        // Repeat only while this layout could still win: more runs never lower its worst one.
+        let mut runs: Vec<TraceReport> = Vec::with_capacity(repeat);
+        let mut parity_verified = None;
+        loop {
+            let run = trace_query(&trace_opts).await?;
+            if let (Some(a), Some(b)) = (baseline_hash, run.engine.result_sha256.as_deref()) {
+                parity_verified = Some(a == b && parity_verified != Some(false));
+            }
+            let bytes = run.analysis.total_bytes_downloaded;
+            runs.push(run);
+            let could_win =
+                parity_verified != Some(false) && best_worst_run.is_none_or(|best| bytes <= best);
+            if runs.len() == repeat || !could_win {
+                break;
+            }
+        }
+        let run_count = runs.len();
+        let (report, bytes_min, bytes_max) = median_run(runs);
+        if parity_verified != Some(false) {
+            best_worst_run = Some(best_worst_run.map_or(bytes_max, |best| best.min(bytes_max)));
+        }
         let cand_bytes = report.analysis.total_bytes_downloaded;
         let cand_rtt_ms = report.analysis.projected_s3_rtt_ms;
         let rtt_delta_ms = cand_rtt_ms as i64 - baseline_rtt_ms as i64;
@@ -733,10 +807,6 @@ pub async fn run_optimize(opts: &OptimizeOptions) -> Result<OptimizeReport> {
         } else {
             baseline_bytes as f64 / cand_bytes as f64
         };
-        let parity_verified = match (baseline_hash, report.engine.result_sha256.as_deref()) {
-            (Some(a), Some(b)) => Some(a == b),
-            _ => None,
-        };
 
         evaluated.push((
             EvaluatedCandidate {
@@ -744,6 +814,9 @@ pub async fn run_optimize(opts: &OptimizeOptions) -> Result<OptimizeReport> {
                 file_size_bytes: cand_map.file_size,
                 num_row_groups: cand_map.num_row_groups,
                 bytes_downloaded: cand_bytes,
+                bytes_min,
+                bytes_max,
+                runs: run_count,
                 http_requests: report.analysis.http_request_count,
                 serial_waves: report.analysis.serial_waves,
                 projected_s3_rtt_ms: cand_rtt_ms,
@@ -760,13 +833,13 @@ pub async fn run_optimize(opts: &OptimizeOptions) -> Result<OptimizeReport> {
         ));
     }
 
-    // Rank best candidate first: parity must not fail, then lowest downloaded bytes,
+    // Rank best candidate first: parity must not fail, then lowest bytes in the worst run,
     // then fewest causal RTT waves, then smallest on-disk file size.
     evaluated.sort_by(|(a, _), (b, _)| {
         let a_ok = a.parity_verified != Some(false);
         let b_ok = b.parity_verified != Some(false);
         b_ok.cmp(&a_ok)
-            .then_with(|| a.bytes_downloaded.cmp(&b.bytes_downloaded))
+            .then_with(|| a.bytes_max.cmp(&b.bytes_max))
             .then_with(|| a.serial_waves.cmp(&b.serial_waves))
             .then_with(|| a.http_requests.cmp(&b.http_requests))
             .then_with(|| a.file_size_bytes.cmp(&b.file_size_bytes))
@@ -815,7 +888,10 @@ pub async fn run_optimize(opts: &OptimizeOptions) -> Result<OptimizeReport> {
         engine: baseline.engine.name.clone(),
         inferred_sort_columns: sort_columns,
         queries_per_day: opts.queries_per_day,
+        repeat,
         baseline,
+        baseline_bytes_min,
+        baseline_bytes_max,
         candidates,
         recommended_index,
         written_output_path,
@@ -1277,10 +1353,17 @@ pub fn render_optimize_terminal(report: &OptimizeReport) -> String {
     );
     let _ = writeln!(out, "  {}", "-".repeat(111));
 
+    let varies = |min: u64, max: u64| {
+        if bytes_vary(min as f64, max as f64) {
+            format!("  varies {}", range_label(min as f64, max as f64))
+        } else {
+            String::new()
+        }
+    };
     let base_a = &report.baseline.analysis;
     let _ = writeln!(
         out,
-        "  {:<36} {:>11} {:>5} {:>5} {:>8} {:>7.1}% {:>9} {:>15} {:>6}",
+        "  {:<36} {:>11} {:>5} {:>5} {:>8} {:>7.1}% {:>9} {:>15} {:>6}{}",
         "baseline (original)",
         format_bytes(base_a.total_bytes_downloaded),
         base_a.http_request_count,
@@ -1289,7 +1372,8 @@ pub fn render_optimize_terminal(report: &OptimizeReport) -> String {
         base_a.row_group_pruning_pct,
         format_bytes(report.input_file_size_bytes),
         "—",
-        "base"
+        "base",
+        varies(report.baseline_bytes_min, report.baseline_bytes_max)
     );
 
     for (idx, cand) in report.candidates.iter().enumerate() {
@@ -1316,7 +1400,7 @@ pub fn render_optimize_terminal(report: &OptimizeReport) -> String {
         };
         let _ = writeln!(
             out,
-            "  {:<36} {:>11} {:>5} {:>5} {:>8} {:>7.1}% {:>9} {:>15} {:>6}",
+            "  {:<36} {:>11} {:>5} {:>5} {:>8} {:>7.1}% {:>9} {:>15} {:>6}{}",
             truncate_str(&label, 36),
             format_bytes(cand.bytes_downloaded),
             cand.http_requests,
@@ -1325,13 +1409,38 @@ pub fn render_optimize_terminal(report: &OptimizeReport) -> String {
             cand.row_group_pruning_pct,
             format_bytes(cand.file_size_bytes),
             delta,
-            parity
+            parity,
+            varies(cand.bytes_min, cand.bytes_max)
         );
+    }
+
+    let any_varies = bytes_vary(
+        report.baseline_bytes_min as f64,
+        report.baseline_bytes_max as f64,
+    ) || report
+        .candidates
+        .iter()
+        .any(|c| bytes_vary(c.bytes_min as f64, c.bytes_max as f64));
+    if any_varies {
+        let _ = writeln!(
+            out,
+            "\n`varies`: the engine read different amounts in each run. The table shows the median run, and the ranking uses the worst."
+        );
+    }
+
+    if report.candidates.iter().any(|c| c.runs < report.repeat) {
+        let _ = writeln!(out, "\n{FEWER_RUNS_NOTE}");
     }
 
     if let Some(best) = report.winner() {
         let _ = writeln!(out);
-        if best.bytes_saved > 0 {
+        if best.bytes_saved > 0 && best.bytes_max >= base_a.total_bytes_downloaded {
+            let _ = writeln!(
+                out,
+                "No layout beats the original in every run (best candidate: {}).",
+                best.spec.name
+            );
+        } else if best.bytes_saved > 0 {
             let rtt_note = if best.rtt_delta_ms < 0 {
                 format!(", ~{}ms faster S3 RTT", -best.rtt_delta_ms)
             } else {
@@ -1403,6 +1512,21 @@ pub(crate) fn truncate_str(s: &str, max_chars: usize) -> String {
     format!("{truncated}…")
 }
 
+/// A custom engine whose `n`-th call downloads `sizes[n]` bytes and always returns one result.
+#[cfg(all(test, unix))]
+pub(crate) fn unsteady_command(dir: &Path, sizes: &[u32]) -> String {
+    let (calls, list) = (dir.join("calls"), dir.join("sizes"));
+    std::fs::write(&calls, "0").unwrap();
+    let last_bytes: Vec<String> = sizes.iter().map(|n| (n - 1).to_string()).collect();
+    std::fs::write(&list, last_bytes.join("\n") + "\n").unwrap();
+    format!(
+        "n=$(($(cat '{calls}') + 1)); echo $n > '{calls}'; \
+         curl -sf -o /dev/null -r 0-$(sed -n ${{n}}p '{list}') '{{{{url}}}}' && echo same",
+        calls = calls.display(),
+        list = list.display()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1472,6 +1596,7 @@ mod tests {
             row_group_rows: Some(1_000),
             test_bloom: true,
             queries_per_day: 10_000,
+            repeat: 2,
             network_profile: NetworkProfile::local(),
             out_parquet: Some(out_opt.clone()),
         })
@@ -1577,6 +1702,7 @@ mod tests {
             row_group_rows: None, // Auto-tuned multi-RG grid
             test_bloom: false,
             queries_per_day: 5_000,
+            repeat: 1,
             network_profile: NetworkProfile::local(),
             out_parquet: None,
         })
@@ -1671,5 +1797,57 @@ mod tests {
         assert!(path.is_dir());
         drop(guard);
         assert!(!path.exists(), "TempDirGuard must remove workspace on drop");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_lucky_run_does_not_win_and_losers_are_not_repeated() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.parquet");
+        generate_parquet(
+            &input,
+            &SynthConfig {
+                rows: 16_000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let sizes = [
+            5_000, 5_000, 5_000, // input
+            1_000, 9_000, 1_000, // snappy: cheapest at first sight, worst later
+            2_000, 2_000, 2_000, // gzip: steady
+            3_000, // zstd: cannot win after one run
+        ];
+        let report = run_optimize(&OptimizeOptions {
+            input_path: input,
+            query: DEFAULT_DEMO_QUERY.to_string(),
+            engine: EngineKind::Custom,
+            custom_cmd: Some(unsteady_command(dir.path(), &sizes)),
+            sort_by: Vec::new(),
+            codecs: vec![CodecChoice::Snappy, CodecChoice::Gzip, CodecChoice::Zstd],
+            row_group_rows: Some(1_000),
+            test_bloom: false,
+            queries_per_day: 1_000,
+            repeat: 3,
+            network_profile: NetworkProfile::local(),
+            out_parquet: None,
+        })
+        .await
+        .unwrap();
+        let ranked: Vec<_> = report
+            .candidates
+            .iter()
+            .map(|c| (c.spec.compression, c.bytes_downloaded, c.bytes_max, c.runs))
+            .collect();
+        assert_eq!(
+            ranked,
+            [
+                (CodecChoice::Gzip, 2_000, 2_000, 3),
+                (CodecChoice::Zstd, 3_000, 3_000, 1),
+                (CodecChoice::Snappy, 1_000, 9_000, 3),
+            ]
+        );
+        let text = render_optimize_terminal(&report);
+        assert!(text.contains("varies 1000 B to 8.79 KiB"), "{text}");
     }
 }
