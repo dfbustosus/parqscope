@@ -436,7 +436,7 @@ pub enum Commands {
         /// Network profile (`local`, `s3-same-region`, `s3-cross-region`, `wan`).
         #[arg(long)]
         net_profile: Option<String>,
-        /// Write the winning optimized Parquet file to this path.
+        /// Write the winning optimized Parquet file to this path, if any layout beats the input.
         #[arg(short, long)]
         out: Option<PathBuf>,
         /// Save structured OptimizeReport JSON.
@@ -1497,6 +1497,15 @@ async fn run_optimize_cmd(args: OptimizeCmdArgs) -> Result<()> {
         .collect::<Result<_>>()?;
     let profile = NetworkProfile::from_preset(&args.net_profile)?;
     let is_folder = args.path.is_dir();
+    let out = args.out.clone();
+    let warn_if_unwritten = |written: &Option<String>| {
+        if let (Some(out), None) = (&out, written) {
+            eprintln!(
+                "nothing written to {}: no layout is recommended",
+                out.display()
+            );
+        }
+    };
     let combine_note = "Every layout above combines the folder's files into one.";
 
     if let Some(workload) = args.workload {
@@ -1524,6 +1533,7 @@ async fn run_optimize_cmd(args: OptimizeCmdArgs) -> Result<()> {
         if is_folder {
             println!("\n{combine_note}");
         }
+        warn_if_unwritten(&report.written_output_path);
         if let Some(p) = args.json {
             std::fs::write(&p, serde_json::to_string_pretty(&report)?)?;
         }
@@ -1551,6 +1561,7 @@ async fn run_optimize_cmd(args: OptimizeCmdArgs) -> Result<()> {
         println!("{combine_note}");
     }
 
+    warn_if_unwritten(&opt_report.written_output_path);
     if let Some(p) = args.json {
         std::fs::write(&p, serde_json::to_string_pretty(&opt_report)?)?;
     }
