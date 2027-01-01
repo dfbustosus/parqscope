@@ -115,7 +115,7 @@ Embed `parqscope` without CLI or TUI dependencies (`clap`, `ratatui`, `crossterm
 
 ```toml
 [dependencies]
-parqscope = { version = "0.3", default-features = false }
+parqscope = { version = "0.4", default-features = false }
 ```
 
 Use `parqscope::prelude::*` inside integration tests or benchmarks (full runnable example in [`examples/cargo_test_gate.rs`](../../examples/cargo_test_gate.rs)):
