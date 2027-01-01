@@ -240,6 +240,7 @@ class TestCliInvocationBuilders(unittest.TestCase):
                 row_group_rows=32768,
                 bloom=True,
                 queries_per_day=25000,
+                repeat=5,
                 net_profile="s3-cross-region",
                 out="optimized.parquet",
                 binary="/fake/parqscope",
@@ -254,6 +255,7 @@ class TestCliInvocationBuilders(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--row-group-rows") + 1], "32768")
         self.assertIn("--bloom", cmd)
         self.assertEqual(cmd[cmd.index("--queries-per-day") + 1], "25000")
+        self.assertEqual(cmd[cmd.index("--repeat") + 1], "5")
         self.assertEqual(cmd[cmd.index("--net-profile") + 1], "s3-cross-region")
         self.assertEqual(cmd[cmd.index("--out") + 1], "optimized.parquet")
 
@@ -275,6 +277,7 @@ class TestCliInvocationBuilders(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--codecs") + 1], "zstd")
         self.assertEqual(cmd[cmd.index("--out") + 1], "b.parquet")
         self.assertNotIn("--sort-by", cmd)
+        self.assertNotIn("--repeat", cmd)
         self.assertNotIn("--query", cmd)
 
     def test_optimize_raises_parqscope_error_on_nonzero_exit(self) -> None:
