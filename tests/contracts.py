@@ -247,6 +247,7 @@ def main() -> int:
         wl_doc = json.loads(wl_json.read_text(encoding="utf-8"))
         assert [q["name"] for q in wl_doc["queries"]] == ["by day", "q2"]
         assert wl_doc["recommended_index"] == 0 and wl_out.is_file()
+        assert wl_doc["repeat"] == 3 and wl_doc["candidates"][0]["runs"] == 3
         assert wl_doc["candidates"][0]["weighted_bytes"] < wl_doc["baseline_weighted_bytes"]
         both = subprocess.run([*wl_cmd, "--query", query], capture_output=True, text=True, check=False)
         assert both.returncode == 2 and "cannot be used with" in both.stderr
@@ -294,6 +295,7 @@ def main() -> int:
         assert opt_data["inferred_sort_columns"] == ["event_date"]
         assert len(opt_data["candidates"]) == 2
         assert opt_data["candidates"][0]["bytes_saved"] > 0
+        assert opt_data["repeat"] == 3 and opt_data["candidates"][0]["runs"] == 3
         assert len(opt_data["cost_projections"]) == 5
         assert opt_out.is_file()
         assert "<svg" in opt_card.read_text(encoding="utf-8")
