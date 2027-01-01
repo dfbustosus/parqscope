@@ -19,6 +19,10 @@ This roadmap tracks the evolution of `parqscope` chronologically across released
 - **Lakehouse & Multi-File Attribution (14 Diagnostics):** Multi-file dataset switching in TUI (`[`/`]`), Web Studio, and SVG cards; Apache Iceberg (`metadata.json`, manifest lists, manifests, Merge-on-Read delete files) and Delta Lake (`_delta_log`, checkpoints) HTTP I/O attribution; plus 14 diagnostic rules (including `WIDE_COALESCING_GAP`, `UNCOMPRESSED_LARGE_COLUMN`, `TINY_ROW_GROUPS`, `EXCESSIVE_FOOTER_RATIO`, `EXCESSIVE_METADATA_IO`, and `ICEBERG_DELETE_AMPLIFICATION`).
 - **Config Profiles, Expanded Gates & Full SDK Parity:** `parqscope.toml` profiles, `max_serial_waves` and `max_coalescing_gap_pct` SLO keys, `--repeat` dispersion statistics, `.pre-commit-hooks.yaml`, `pytest` & `cargo test` gate helpers, and parallelized macOS release builds.
 
+## v0.4.0 — Repeatable optimizer results (Delivered)
+
+- **Repeated measurements:** `optimize` measures every layout that could win 3 times and ranks by the worst run.
+
 ## v0.3.0 — Remote files, workload optimization & layout findings (Delivered)
 
 - **Remote files:** `parqscope <url>` and `run <url>` for `https://`, public `s3://`, `gs://`, and `hf://` objects.
@@ -47,7 +51,7 @@ This roadmap tracks the evolution of `parqscope` chronologically across released
 - **Spark and Trino adapters:** First-class `--engine spark` / `--engine trino` support.
 - **Community onboarding:** Contributor Covenant, GitHub Discussions, landing-page demos, social preview image, and `parqscope doctor` first-run hints.
 
-## v0.4 — Deeper Lakehouse, Distributed Engines & Historical Trends (Planned)
+## Next — Deeper Lakehouse, Distributed Engines & Historical Trends (Planned)
 
 - **Expanded Engine Adapters:** First-class auto-detected adapters for Apache Spark (`pyspark` / `spark-sql`) and Trino CLI (delivered in Unreleased); remaining: Velox/Presto native adapters and Apache Arrow C++/Go readers.
 - **Iceberg v3 & Delta Deletion Vectors:** Fine-grained Puffin stats, Iceberg v3 Deletion Vector (DV) bitmap attribution (delivered in Unreleased), and Delta UniForm / Liquid Clustering layout diagnostics (delivered in Unreleased).
