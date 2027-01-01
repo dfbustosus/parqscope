@@ -396,11 +396,16 @@ def optimize(
     row_group_rows: Optional[Union[int, Sequence[int]]] = None,
     bloom: bool = False,
     queries_per_day: int = 10000,
+    repeat: Optional[int] = None,
     net_profile: str = "s3-same-region",
     out: Optional[Union[str, Path]] = None,
     binary: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
-    """Counterfactually optimizes Parquet physical layout and returns the JSON report."""
+    """Counterfactually optimizes Parquet physical layout and returns the JSON report.
+
+    `repeat` is how often the original and every layout that could win are measured (default 3).
+    Layouts are ranked by their worst run, because engines can read more or less each time.
+    """
     exe = _resolve_binary(binary)
     with tempfile.TemporaryDirectory(prefix="parqscope-opt-") as tmpdir:
         out_json = Path(tmpdir) / "optimize.json"
@@ -438,6 +443,8 @@ def optimize(
                     cli_cmd.extend(["--row-group-rows", formatted])
         if bloom:
             cli_cmd.append("--bloom")
+        if repeat is not None:
+            cli_cmd.extend(["--repeat", str(int(repeat))])
         if out is not None:
             cli_cmd.extend(["--out", str(out)])
 
@@ -459,6 +466,7 @@ def optimize_workload(
     row_group_rows: Optional[int] = None,
     bloom: bool = False,
     queries_per_day: int = 10000,
+    repeat: Optional[int] = None,
     out: Optional[Union[str, Path]] = None,
     binary: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
@@ -467,6 +475,7 @@ def optimize_workload(
     Comments may set `-- name: daily` and `-- weight: 10` for the query that follows.
     `recommended_index` in the returned report is `None` when no layout beats the input.
     `path` may be a folder of files with the same columns, which are combined into one.
+    `repeat` is how often the original and every layout that could win are measured (default 3).
     """
     exe = _resolve_binary(binary)
     with tempfile.TemporaryDirectory(prefix="parqscope-workload-") as tmpdir:
@@ -481,6 +490,8 @@ def optimize_workload(
             cli_cmd.extend(["--row-group-rows", str(int(row_group_rows))])
         if bloom:
             cli_cmd.append("--bloom")
+        if repeat is not None:
+            cli_cmd.extend(["--repeat", str(int(repeat))])
         if out is not None:
             cli_cmd.extend(["--out", str(out)])
         proc = subprocess.run(cli_cmd, capture_output=True, text=True, check=False)
