@@ -2,6 +2,7 @@
 
 use serde_json::{json, Value};
 
+use crate::optimize::DEFAULT_REPEAT;
 use crate::workload::MAX_WORKLOAD_QUERIES;
 
 /// Returns the MCP `tools/list` tool definitions exposed by `parqscope --mcp`.
@@ -75,6 +76,7 @@ pub fn tool_definitions() -> Value {
                     "row_group_rows": { "type": "integer", "description": "Optional target rows per row group (auto-tuned when omitted)." },
                     "bloom": { "type": "boolean", "default": false, "description": "Also benchmark split-block Bloom filters on sort-key columns." },
                     "queries_per_day": { "type": "integer", "default": 10000, "description": "Daily query volume used for monthly/annual S3/R2/GCS cost projections." },
+                    "repeat": { "type": "integer", "minimum": 1, "maximum": 100, "default": DEFAULT_REPEAT, "description": "Times to measure the input and every layout that could win. Engines can read more or less each run, so layouts are ranked by their worst run." },
                     "out": { "type": "string", "description": "Optional output file path to write the winning optimized Parquet file." }
                 }
             }
@@ -108,6 +110,7 @@ pub fn tool_definitions() -> Value {
                     "row_group_rows": { "type": "integer", "description": "Optional rows per row group (auto-tuned when omitted)." },
                     "bloom": { "type": "boolean", "default": false, "description": "Also try Bloom filters on the best order's columns." },
                     "queries_per_day": { "type": "integer", "default": 10000, "description": "Total daily queries across the workload, for cost projections." },
+                    "repeat": { "type": "integer", "minimum": 1, "maximum": 100, "default": DEFAULT_REPEAT, "description": "Times to measure the input and every layout that could win. Engines can read more or less each run, so layouts are ranked by their worst run." },
                     "out": { "type": "string", "description": "Optional path to write the recommended file to. Nothing is written when no layout beats the input." }
                 }
             }
