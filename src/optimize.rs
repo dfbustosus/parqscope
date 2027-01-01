@@ -307,8 +307,8 @@ pub struct OptimizeReport {
     pub baseline_bytes_max: u64,
     /// Evaluated candidates sorted from best to worst.
     pub candidates: Vec<EvaluatedCandidate>,
-    /// Index of the best candidate inside `candidates`, or `None` when every candidate's
-    /// results differ from the input file's.
+    /// Index of the best candidate inside `candidates`, or `None` when no layout returns the
+    /// same results and downloads less than the input file in every run.
     pub recommended_index: Option<usize>,
     /// Path where the winning optimized Parquet file was saved, if `--out` was supplied.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -845,10 +845,10 @@ pub async fn run_optimize(opts: &OptimizeOptions) -> Result<OptimizeReport> {
             .then_with(|| a.file_size_bytes.cmp(&b.file_size_bytes))
     });
 
-    // A layout whose results differ from the input's is never recommended or written.
+    // Never recommend or write a layout that changes results or downloads as much as the input.
     let recommended_index = evaluated
         .first()
-        .filter(|(best, _)| best.parity_verified != Some(false))
+        .filter(|(best, _)| best.parity_verified != Some(false) && best.bytes_max < baseline_bytes)
         .map(|_| 0);
 
     let mut written_output_path = None;
@@ -1433,45 +1433,34 @@ pub fn render_optimize_terminal(report: &OptimizeReport) -> String {
     }
 
     if let Some(best) = report.winner() {
-        let _ = writeln!(out);
-        if best.bytes_saved > 0 && best.bytes_max >= base_a.total_bytes_downloaded {
-            let _ = writeln!(
-                out,
-                "No layout beats the original in every run (best candidate: {}).",
-                best.spec.name
-            );
-        } else if best.bytes_saved > 0 {
-            let rtt_note = if best.rtt_delta_ms < 0 {
-                format!(", ~{}ms faster S3 RTT", -best.rtt_delta_ms)
-            } else {
-                String::new()
-            };
-            let _ = writeln!(
-                out,
-                "Recommended Layout: {} — saves {} / query ({:.1}% smaller, {:.1}x less egress, {} -> {} causal waves{rtt_note}).",
-                best.spec.name,
-                format_bytes(best.bytes_saved as u64),
-                best.bytes_reduction_pct,
-                best.speedup_factor,
-                base_a.serial_waves,
-                best.serial_waves,
-            );
+        let rtt_note = if best.rtt_delta_ms < 0 {
+            format!(", ~{}ms faster S3 RTT", -best.rtt_delta_ms)
         } else {
-            let _ = writeln!(
-                out,
-                "Original layout is already optimal for this query (best candidate: {}).",
-                best.spec.name
-            );
-        }
+            String::new()
+        };
+        let _ = writeln!(
+            out,
+            "\nRecommended Layout: {} — saves {} / query ({:.1}% smaller, {:.1}x less egress, {} -> {} causal waves{rtt_note}).",
+            best.spec.name,
+            format_bytes(best.bytes_saved.max(0) as u64),
+            best.bytes_reduction_pct,
+            best.speedup_factor,
+            base_a.serial_waves,
+            best.serial_waves,
+        );
         if let Some(ref saved) = report.written_output_path {
             let _ = writeln!(out, "Wrote optimized Parquet file to: {saved}");
         }
-    } else if !report.candidates.is_empty() {
-        let _ = writeln!(
-            out,
-            "\nNo layout recommended: query results changed when rows were reordered. \
+    } else if let Some(best) = report.candidates.first() {
+        let reason = if best.parity_verified == Some(false) {
+            "No layout recommended: query results changed when rows were reordered. \
              If the query uses LIMIT, add an ORDER BY so its result is well defined."
-        );
+        } else if best.bytes_saved > 0 {
+            "No tested layout beats the original in every run. Keep it."
+        } else {
+            "No tested layout beats the original for this query. Keep it."
+        };
+        let _ = writeln!(out, "\n{reason}");
     }
 
     if !report.cost_projections.is_empty() {
@@ -1849,5 +1838,43 @@ mod tests {
         );
         let text = render_optimize_terminal(&report);
         assert!(text.contains("varies 1000 B to 8.79 KiB"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_layout_that_downloads_more_is_not_recommended_or_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("sorted.parquet");
+        let out = dir.path().join("out.parquet");
+        generate_parquet(
+            &input,
+            &SynthConfig {
+                rows: 16_000,
+                row_group_rows: 1_000,
+                layout: SynthLayout::Sorted,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let report = run_optimize(&OptimizeOptions {
+            input_path: input,
+            query: DEFAULT_DEMO_QUERY.to_string(),
+            engine: EngineKind::BuiltinProbe,
+            custom_cmd: None,
+            sort_by: vec!["order_id".into()],
+            codecs: vec![CodecChoice::Uncompressed],
+            row_group_rows: Some(16_000),
+            test_bloom: false,
+            queries_per_day: 1_000,
+            repeat: 1,
+            network_profile: NetworkProfile::local(),
+            out_parquet: Some(out.clone()),
+        })
+        .await
+        .unwrap();
+        assert!(report.candidates[0].bytes_saved < 0);
+        assert!(report.winner().is_none() && report.cost_projections.is_empty());
+        assert!(!out.exists());
+        let text = render_optimize_terminal(&report);
+        assert!(text.contains("Keep it") && !text.contains('★'), "{text}");
     }
 }
