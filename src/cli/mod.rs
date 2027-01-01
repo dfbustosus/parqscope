@@ -12,7 +12,9 @@ use crate::engines::{detect_engines, ClickHouseReadMethod, EngineKind};
 use crate::error::{Error, Result};
 use crate::gates::{evaluate_gate, SloPolicy};
 use crate::mcp::run_mcp_stdio;
-use crate::optimize::{render_optimize_terminal, run_optimize, CodecChoice, OptimizeOptions};
+use crate::optimize::{
+    render_optimize_terminal, run_optimize, CodecChoice, OptimizeOptions, DEFAULT_REPEAT,
+};
 use crate::parquet_map::decode_parquet_file;
 use crate::proxy::{build_proxy_trace_report, ReverseProxy};
 use crate::remote::{fetch_remote_map, trace_remote_query, RemoteParquet};
@@ -427,6 +429,10 @@ pub enum Commands {
         /// Daily query volume used for monthly/annual S3/R2/GCS cost projections.
         #[arg(long)]
         queries_per_day: Option<u64>,
+        /// Times to measure the original and every layout that could win [default: 3].
+        /// Layouts are ranked by their worst run, because engines can read more or less each time.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=100))]
+        repeat: Option<u32>,
         /// Network profile (`local`, `s3-same-region`, `s3-cross-region`, `wan`).
         #[arg(long)]
         net_profile: Option<String>,
@@ -1257,6 +1263,7 @@ async fn dispatch_command(
             row_group_rows,
             bloom,
             queries_per_day,
+            repeat,
             net_profile,
             out,
             json,
@@ -1296,6 +1303,8 @@ async fn dispatch_command(
                 row_group_rows: effective_rg,
                 bloom: effective_bloom,
                 queries_per_day: effective_qpd,
+                // Not read from the config: its `repeat = 1` is meant for `run`, and would let lucky runs win.
+                repeat: repeat.map_or(DEFAULT_REPEAT, |n| n as usize),
                 net_profile: effective_net,
                 out,
                 json,
@@ -1458,6 +1467,7 @@ struct OptimizeCmdArgs {
     row_group_rows: Option<usize>,
     bloom: bool,
     queries_per_day: u64,
+    repeat: usize,
     net_profile: String,
     out: Option<PathBuf>,
     json: Option<PathBuf>,
@@ -1503,6 +1513,7 @@ async fn run_optimize_cmd(args: OptimizeCmdArgs) -> Result<()> {
                 row_group_rows: args.row_group_rows,
                 test_bloom: args.bloom,
                 queries_per_day: args.queries_per_day,
+                repeat: args.repeat,
                 network_profile: profile,
                 out_parquet: args.out,
             },
@@ -1529,6 +1540,7 @@ async fn run_optimize_cmd(args: OptimizeCmdArgs) -> Result<()> {
         row_group_rows: args.row_group_rows,
         test_bloom: args.bloom,
         queries_per_day: args.queries_per_day,
+        repeat: args.repeat,
         network_profile: profile,
         out_parquet: args.out,
     })
