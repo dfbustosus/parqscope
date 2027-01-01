@@ -75,6 +75,8 @@ Engines can adapt to timing. DuckDB, for example, can read much more or less fro
 - A layout is dropped as soon as it cannot win. More runs can only raise its worst, so this saves time without changing the recommendation. Numbers of dropped layouts are approximate.
 - In JSON, `runs` says how often each layout was measured.
 
+If no layout beats the original in every run, nothing is recommended and `--out` writes no file.
+
 ---
 
 ## Optimizing for Many Queries (`--workload`)
@@ -100,7 +102,6 @@ parqscope optimize sales.parquet --workload queries.sql --engine duckdb --out op
 
 - `WORSE` counts queries that download over 5% more than on the input file, comparing worst runs. If the recommended layout has any, the report also names the best layout that has none.
 - `RESULTS` is `partial` when some queries cannot be compared. `LIMIT` without `ORDER BY` may return any rows, so it is never compared.
-- If nothing beats the input, nothing is recommended and `--out` writes no file.
 - Ranking uses bytes, not requests. A layout that needs more requests can cost more where only requests are billed, and the report says so.
 - Z-order accepts up to 4 columns. Nested columns cannot be ordering keys.
 - `--workload` cannot be combined with `--query`, `--card`, `--html`, or `--ui`.
