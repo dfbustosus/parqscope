@@ -77,7 +77,7 @@ pub fn tool_definitions() -> Value {
                     "bloom": { "type": "boolean", "default": false, "description": "Also benchmark split-block Bloom filters on sort-key columns." },
                     "queries_per_day": { "type": "integer", "default": 10000, "description": "Daily query volume used for monthly/annual S3/R2/GCS cost projections." },
                     "repeat": { "type": "integer", "minimum": 1, "maximum": 100, "default": DEFAULT_REPEAT, "description": "Times to measure the input and every layout that could win. Engines can read more or less each run, so layouts are ranked by their worst run." },
-                    "out": { "type": "string", "description": "Optional output file path to write the winning optimized Parquet file." }
+                    "out": { "type": "string", "description": "Optional path to write the winning file to. Nothing is written when no layout beats the input." }
                 }
             }
         },
