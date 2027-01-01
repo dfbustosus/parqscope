@@ -497,7 +497,7 @@ Full `cargo test` gate example in [`examples/cargo_test_gate.rs`](examples/cargo
 
 ```toml
 [dependencies]
-parqscope = { version = "0.3", default-features = false }
+parqscope = { version = "0.4", default-features = false }
 ```
 
 ```rust
