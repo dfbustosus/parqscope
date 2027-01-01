@@ -12,6 +12,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 ### Changed
 - **Library API:** `OptimizeOptions` and `WorkloadOptions` have a new required field, `repeat`. Reports have new fields for the number of runs and the lowest and highest bytes.
 
+### Fixed
+- **`optimize --query` when nothing helps:** A layout that downloads as much as the input file, or more, is no longer recommended or written to `--out`. `recommended_index` is then `null`, as with `--workload`.
+
 ## [0.3.2] - 2026-12-31
 
 ### Added
