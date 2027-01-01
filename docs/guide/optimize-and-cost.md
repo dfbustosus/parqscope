@@ -61,10 +61,19 @@ To test a custom ordering (for example, multi-tenant `(tenant_id, event_date)`),
 Every candidate is re-traced with `verify_results = true`. Candidates are ranked strictly by:
 
 1. **Result parity first:** Any candidate whose `result_sha256` disagrees with the baseline (`Some(false)`) is demoted behind parity-verified candidates, and is never recommended or written to `--out`.
-2. **Lowest `bytes_downloaded`** (primary cloud egress objective).
+2. **Lowest `bytes_max`**, the bytes downloaded in the worst run (primary cloud egress objective).
 3. **Fewest `serial_waves`** (critical-path S3 RTT latency).
 4. **Fewest `http_requests`** (GET API cost).
 5. **Smallest on-disk `file_size_bytes`** (storage cost tiebreaker).
+
+### Repeated Measurements (`--repeat`)
+
+Engines can adapt to timing. DuckDB, for example, can read much more or less from run to run when matching rows are scattered over a file, so one lucky run could make a poor layout look best. `optimize` therefore measures more than once, with `--query` and `--workload`:
+
+- The original file and every layout that could still win are measured 3 times. Change this with `--repeat 5`; `--repeat 1` is fastest. `repeat` in `parqscope.toml` applies only to `parqscope run`.
+- Layouts are ranked by their **worst** run. The table shows the median run, and adds `varies 16.9 MiB to 37.2 MiB` when runs differ by more than 5%.
+- A layout is dropped as soon as it cannot win. More runs can only raise its worst, so this saves time without changing the recommendation. Numbers of dropped layouts are approximate.
+- In JSON, `runs` says how often each layout was measured.
 
 ---
 
@@ -87,12 +96,11 @@ parqscope optimize sales.parquet --workload queries.sql --engine duckdb --out op
 
 1. **Compare row orders.** Every query is traced against up to 8 orders: the original, each query's own sort key, combined keys, and Z-order over the 2 or 3 heaviest filter columns. `--sort-by a,b` limits this to those columns.
 2. **Tune the best order** with the remaining codecs, a finer row-group size, and Bloom filters (`--bloom`). Without `--codecs`, it tries the input file's own codec, ZSTD, and Gzip.
-3. **Rank by weighted average bytes per query.** A layout is recommended only if it beats the input file and returns the same results.
+3. **Rank by weighted average bytes per query**, using each query's [worst run](#repeated-measurements---repeat). A layout is recommended only if even that beats the input file's median, and it returns the same results.
 
-- `WORSE` counts queries that download over 5% more than on the input file. If the recommended layout has any, the report also names the best layout that has none.
+- `WORSE` counts queries that download over 5% more than on the input file, comparing worst runs. If the recommended layout has any, the report also names the best layout that has none.
 - `RESULTS` is `partial` when some queries cannot be compared. `LIMIT` without `ORDER BY` may return any rows, so it is never compared.
 - If nothing beats the input, nothing is recommended and `--out` writes no file.
-- Engines may adapt to timing. DuckDB can read much more or less from run to run when matching rows are scattered over a file, so treat the numbers of layouts far from the best as approximate. Repeat with `parqscope run --repeat 5` before relying on a close result.
 - Ranking uses bytes, not requests. A layout that needs more requests can cost more where only requests are billed, and the report says so.
 - Z-order accepts up to 4 columns. Nested columns cannot be ordering keys.
 - `--workload` cannot be combined with `--query`, `--card`, `--html`, or `--ui`.
