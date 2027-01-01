@@ -54,8 +54,8 @@ claude mcp add parqscope -- uvx parqscope --mcp
 | `parqscope_trace` | `path`, `query` | `engine`, `net_profile`, `slo`, `include_raw_regions` | Trace HTTP Range bytes, overlap %, causal S3 RTT waves, pruning %, 22 diagnostics, and optional SLO verdict. |
 | `parqscope_compare` | `baseline`, `candidate` | `slo` | Diff two saved `TraceReport` JSON files and evaluate declarative SLO / regression thresholds. |
 | `parqscope_demo` | *(none)* | `rows`, `row_group_rows`, `engine` | Run the built-in sorted-vs-shuffled experiment with zero local Parquet files required. |
-| `parqscope_optimize` | `path`, `query` | `engine`, `sort_by`, `codecs`, `row_group_rows`, `bloom`, `queries_per_day`, `out` | Counterfactually test Parquet physical layouts, verify SHA-256 parity, and return S3/R2/GCS USD savings. |
-| `parqscope_optimize_workload` | `path`, `queries` | `engine`, `sort_by`, `codecs`, `row_group_rows`, `bloom`, `queries_per_day`, `out` | Find one layout for many queries. `queries` is an array of `{ "sql", "name", "weight" }`; only `sql` is required. |
+| `parqscope_optimize` | `path`, `query` | `engine`, `sort_by`, `codecs`, `row_group_rows`, `bloom`, `queries_per_day`, `repeat`, `out` | Counterfactually test Parquet physical layouts, verify SHA-256 parity, and return S3/R2/GCS USD savings. |
+| `parqscope_optimize_workload` | `path`, `queries` | `engine`, `sort_by`, `codecs`, `row_group_rows`, `bloom`, `queries_per_day`, `repeat`, `out` | Find one layout for many queries. `queries` is an array of `{ "sql", "name", "weight" }`; only `sql` is required. |
 
 `path` in `parqscope_inspect` and `parqscope_trace` may be a URL (`https://`, including presigned, plus public `s3://`, `gs://`, and `hf://datasets/...`). Omit `net_profile` for a URL: it is traced over the real network. The two `optimize` tools need a local file or folder.
 
@@ -77,8 +77,8 @@ The Python package (`python/parqscope`) includes full PEP 561 type markers (`py.
 - `inspect(path, *, binary=None) -> dict` (`path` may be a URL string for `inspect` and `trace`; do not wrap URLs in `pathlib.Path`)
 - `trace(path, query, *, engine="auto", net_profile="local", label=None, slo=None, fail_on_overlap=False, repeat=1, verify_results=True, binary=None) -> TraceResult`
 - `compare(baseline, candidate, *, slo=None, max_bytes_regression=None, max_requests_regression=None, fail_on_overlap=False, binary=None) -> dict`
-- `optimize(path, query, *, engine="auto", cmd=None, sort_by=None, codecs=None, row_group_rows=None, bloom=False, queries_per_day=10000, net_profile="s3-same-region", out=None, binary=None) -> dict`
-- `optimize_workload(path, workload, *, engine="auto", sort_by=None, codecs=None, row_group_rows=None, bloom=False, queries_per_day=10000, out=None, binary=None) -> dict` (`workload` is a `.sql` file; see [Optimizing for Many Queries](./optimize-and-cost.md#optimizing-for-many-queries---workload))
+- `optimize(path, query, *, engine="auto", cmd=None, sort_by=None, codecs=None, row_group_rows=None, bloom=False, queries_per_day=10000, repeat=None, net_profile="s3-same-region", out=None, binary=None) -> dict`
+- `optimize_workload(path, workload, *, engine="auto", sort_by=None, codecs=None, row_group_rows=None, bloom=False, queries_per_day=10000, repeat=None, out=None, binary=None) -> dict` (`workload` is a `.sql` file; see [Optimizing for Many Queries](./optimize-and-cost.md#optimizing-for-many-queries---workload))
 - `demo(*, rows=65536, row_group_rows=4096, engine="auto", binary=None) -> dict`
 - `assert_gate_passes(verdict) -> None` — raises `AssertionError` with a crisp bulleted list of failed checks when `verdict["passed"]` is `False`.
 

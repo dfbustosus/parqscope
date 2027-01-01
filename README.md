@@ -250,7 +250,7 @@ $ parqscope optimize yellow_tripdata_2024-01.parquet --workload queries.sql --en
     sorted(PULocationID)+zstd+rg92644                         9.758 MiB    -5.5%     1/2
 ```
 
-The recommended layout measured the same in every run. DuckDB adapts its reads to timing, so layouts that scatter matching rows can vary.
+DuckDB adapts its reads to timing, so one lucky run can make a poor layout look good. `optimize` measures every layout that could win 3 times (`--repeat`) and ranks by the worst run. This winner measured the same each time; layouts that could not win are approximate.
 
 ### 5. Passive live S3, Cloudflare R2, GCS & Lakehouse X-Ray (`parqscope proxy`)
 

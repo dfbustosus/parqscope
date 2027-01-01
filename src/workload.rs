@@ -14,10 +14,11 @@ use serde::{Deserialize, Serialize};
 use crate::engines::EngineKind;
 use crate::error::{Error, Result};
 use crate::optimize::{
-    auto_tune_row_group_rows, create_temp_work_dir, find_phrase, finer_row_group_rows,
-    infer_sort_columns_from_sql, round_cents, sort_record_batch, sort_record_batch_zorder,
-    truncate_str, write_parquet_candidate, CloudCostProjection, CloudPricingProfile, CodecChoice,
-    LayoutCandidateSpec, OptimizeInput, DAYS_PER_MONTH,
+    auto_tune_row_group_rows, bytes_vary, create_temp_work_dir, find_phrase, finer_row_group_rows,
+    infer_sort_columns_from_sql, range_label, round_cents, sort_record_batch,
+    sort_record_batch_zorder, truncate_str, write_parquet_candidate, CloudCostProjection,
+    CloudPricingProfile, CodecChoice, LayoutCandidateSpec, OptimizeInput, DAYS_PER_MONTH,
+    FEWER_RUNS_NOTE,
 };
 use crate::parquet_map::ParquetFileMap;
 use crate::report::format_bytes;
@@ -105,11 +106,17 @@ impl WorkloadLayout {
     }
 }
 
-/// Cost of one query on one layout.
+/// Cost of one query on one layout. With several runs, this is the run with median bytes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QueryMeasurement {
     /// Bytes downloaded.
     pub bytes_downloaded: u64,
+    /// Fewest bytes downloaded in any run.
+    #[serde(default)]
+    pub bytes_min: u64,
+    /// Most bytes downloaded in any run.
+    #[serde(default)]
+    pub bytes_max: u64,
     /// HTTP requests issued.
     pub http_requests: usize,
     /// Sequential HTTP round trips.
@@ -131,6 +138,15 @@ pub struct WorkloadCandidate {
     pub queries: Vec<QueryMeasurement>,
     /// Average bytes per query, weighted by query frequency.
     pub weighted_bytes: f64,
+    /// `weighted_bytes` if every query had its best run.
+    #[serde(default)]
+    pub weighted_bytes_min: f64,
+    /// `weighted_bytes` if every query had its worst run. Layouts are ranked by this.
+    #[serde(default)]
+    pub weighted_bytes_max: f64,
+    /// Times this layout was measured. Below [`WorkloadReport::repeat`] when it was ruled out.
+    #[serde(default)]
+    pub runs: usize,
     /// Reduction of `weighted_bytes` versus the input file, in percent.
     pub bytes_reduction_pct: f64,
     /// Names of queries that download noticeably more than on the input file.
@@ -142,6 +158,10 @@ impl WorkloadCandidate {
         self.queries
             .iter()
             .all(|q| q.parity_verified != Some(false))
+    }
+
+    fn varies(&self) -> bool {
+        bytes_vary(self.weighted_bytes_min, self.weighted_bytes_max)
     }
 }
 
@@ -167,6 +187,8 @@ pub struct WorkloadOptions {
     pub test_bloom: bool,
     /// Total queries per day across the workload, for cost projections.
     pub queries_per_day: u64,
+    /// Times to measure the input file and every layout that could win (at least 1).
+    pub repeat: usize,
     /// Simulated network.
     pub network_profile: NetworkProfile,
     /// Where to write the recommended file.
@@ -188,7 +210,10 @@ pub struct WorkloadReport {
     pub baseline: Vec<QueryMeasurement>,
     /// Weighted average bytes per query on the input file.
     pub baseline_weighted_bytes: f64,
-    /// Layouts, best first; layouts whose results differ come last.
+    /// Times the input file and every layout that could win were measured.
+    #[serde(default)]
+    pub repeat: usize,
+    /// Layouts, best first by `weighted_bytes_max`; layouts whose results differ come last.
     pub candidates: Vec<WorkloadCandidate>,
     /// Best layout, or `None` when nothing beats the input file.
     pub recommended_index: Option<usize>,
@@ -447,8 +472,11 @@ async fn trace_all(opts: &WorkloadOptions, path: &std::path::Path) -> Result<Vec
 }
 
 fn measure(report: &TraceReport, parity_verified: Option<bool>) -> QueryMeasurement {
+    let bytes = report.analysis.total_bytes_downloaded;
     QueryMeasurement {
-        bytes_downloaded: report.analysis.total_bytes_downloaded,
+        bytes_downloaded: bytes,
+        bytes_min: bytes,
+        bytes_max: bytes,
         http_requests: report.analysis.http_request_count,
         serial_waves: report.analysis.serial_waves,
         row_group_pruning_pct: report.analysis.row_group_pruning_pct,
@@ -456,10 +484,93 @@ fn measure(report: &TraceReport, parity_verified: Option<bool>) -> QueryMeasurem
     }
 }
 
+/// Combines the runs of one query: the median run, the range of bytes, and the worst parity.
+fn summarize(runs: &[QueryMeasurement]) -> QueryMeasurement {
+    let mut sorted: Vec<&QueryMeasurement> = runs.iter().collect();
+    sorted.sort_by_key(|run| run.bytes_downloaded);
+    let differs = runs.iter().any(|run| run.parity_verified == Some(false));
+    QueryMeasurement {
+        bytes_min: sorted[0].bytes_downloaded,
+        bytes_max: sorted[sorted.len() - 1].bytes_downloaded,
+        parity_verified: if differs {
+            Some(false)
+        } else {
+            runs[0].parity_verified
+        },
+        ..sorted[sorted.len() / 2].clone()
+    }
+}
+
+/// What every layout is compared with: the input file's measurements.
+struct Baseline<'a> {
+    queries: &'a [WorkloadQuery],
+    measured: Vec<QueryMeasurement>,
+    weighted_bytes: f64,
+}
+
+impl Baseline<'_> {
+    /// Builds the candidate from `runs[run][query]`.
+    fn evaluate(
+        &self,
+        layout: WorkloadLayout,
+        file_size_bytes: u64,
+        runs: &[Vec<QueryMeasurement>],
+    ) -> WorkloadCandidate {
+        let queries = summarize_runs(runs);
+        let weighted = |value: fn(&QueryMeasurement) -> u64| {
+            weighted_mean(self.queries, &queries, |m| value(m) as f64)
+        };
+        let weighted_bytes = weighted(|m| m.bytes_downloaded);
+        WorkloadCandidate {
+            layout,
+            file_size_bytes,
+            weighted_bytes,
+            weighted_bytes_min: weighted(|m| m.bytes_min),
+            weighted_bytes_max: weighted(|m| m.bytes_max),
+            runs: runs.len(),
+            bytes_reduction_pct: reduction_pct(self.weighted_bytes, weighted_bytes),
+            // Worst run against worst run, so an unsteady input file is not held against a layout.
+            regressed_queries: self
+                .queries
+                .iter()
+                .zip(self.measured.iter().zip(&queries))
+                .filter(|(_, (before, after))| {
+                    reduction_pct(before.bytes_max as f64, after.bytes_max as f64) < -REGRESSION_PCT
+                })
+                .map(|(query, _)| query.name.clone())
+                .collect(),
+            queries,
+        }
+    }
+
+    /// Whether even the layout's worst run beats the input file's typical one.
+    fn improved_by(&self, candidate: &WorkloadCandidate) -> bool {
+        candidate.results_match() && candidate.weighted_bytes_max < self.weighted_bytes
+    }
+
+    fn safely_improved_by(&self, candidate: &WorkloadCandidate) -> bool {
+        self.improved_by(candidate) && candidate.regressed_queries.is_empty()
+    }
+}
+
+fn summarize_runs(runs: &[Vec<QueryMeasurement>]) -> Vec<QueryMeasurement> {
+    (0..runs[0].len())
+        .map(|query| {
+            let of_query: Vec<QueryMeasurement> =
+                runs.iter().map(|run| run[query].clone()).collect();
+            summarize(&of_query)
+        })
+        .collect()
+}
+
 /// Traces every query against every candidate layout and recommends the cheapest overall.
 ///
 /// First compares row orders with one codec, then tunes codec, row-group size, and Bloom
 /// filters on the best order. `progress` receives one line per layout traced.
+///
+/// Engines can read different amounts from run to run, so layouts are ranked by their worst
+/// run. A layout is repeated only while it could still win: more runs never lower its worst,
+/// so stopping early cannot change the recommendation.
 pub async fn run_workload(
     opts: &WorkloadOptions,
     progress: &(dyn Fn(&str) + Send + Sync),
@@ -493,17 +604,27 @@ pub async fn run_workload(
         },
         opts.queries.len()
     ));
+    let repeat = opts.repeat.max(1);
     let baseline_reports = trace_all(opts, &opts.input_path).await?;
-    let baseline: Vec<QueryMeasurement> =
-        baseline_reports.iter().map(|r| measure(r, None)).collect();
-    let bytes_of = |m: &QueryMeasurement| m.bytes_downloaded as f64;
-    let baseline_weighted_bytes = weighted_mean(&opts.queries, &baseline, bytes_of);
+    let unverified =
+        |reports: &[TraceReport]| reports.iter().map(|r| measure(r, None)).collect::<Vec<_>>();
+    let mut baseline_runs = vec![unverified(&baseline_reports)];
+    while baseline_runs.len() < repeat {
+        baseline_runs.push(unverified(&trace_all(opts, &opts.input_path).await?));
+    }
+    let measured = summarize_runs(&baseline_runs);
+    let baseline = Baseline {
+        queries: &opts.queries,
+        weighted_bytes: weighted_mean(&opts.queries, &measured, |m| m.bytes_downloaded as f64),
+        measured,
+    };
 
     let work_dir = create_temp_work_dir()?;
     let best_path = work_dir.path().join("best.parquet");
     let trial_path = work_dir.path().join("trial.parquet");
     let mut candidates: Vec<WorkloadCandidate> = Vec::new();
     let mut best: Option<(usize, RecordBatch)> = None;
+    let mut best_safe: Option<usize> = None;
 
     let mut queue: Vec<WorkloadLayout> = orders
         .into_iter()
@@ -534,42 +655,41 @@ pub async fn run_workload(
                     bloom_filter_on_sort_keys: layout.bloom_filter,
                 },
             )?;
-            let queries: Vec<QueryMeasurement> = trace_all(opts, &trial_path)
-                .await?
-                .iter()
-                .zip(&baseline_reports)
-                .zip(&opts.queries)
-                .map(|((after, before), query)| {
-                    let hashes = before
-                        .engine
-                        .result_sha256
-                        .as_ref()
-                        .zip(after.engine.result_sha256.as_ref())
-                        .filter(|_| has_comparable_results(&query.sql));
-                    measure(after, hashes.map(|(a, b)| a == b))
-                })
-                .collect();
-            let weighted_bytes = weighted_mean(&opts.queries, &queries, bytes_of);
-            let regressed_queries = opts
-                .queries
-                .iter()
-                .zip(baseline.iter().zip(&queries))
-                .filter(|(_, (b, a))| reduction_pct(bytes_of(b), bytes_of(a)) < -REGRESSION_PCT)
-                .map(|(q, _)| q.name.clone())
-                .collect();
-            candidates.push(WorkloadCandidate {
-                file_size_bytes: std::fs::metadata(&trial_path)?.len(),
-                layout,
-                queries,
-                weighted_bytes,
-                bytes_reduction_pct: reduction_pct(baseline_weighted_bytes, weighted_bytes),
-                regressed_queries,
-            });
+            let file_size_bytes = std::fs::metadata(&trial_path)?.len();
+            let mut runs: Vec<Vec<QueryMeasurement>> = Vec::with_capacity(repeat);
+            let (candidate, improves, improves_safely) = loop {
+                let run = trace_all(opts, &trial_path)
+                    .await?
+                    .iter()
+                    .zip(&baseline_reports)
+                    .zip(&opts.queries)
+                    .map(|((after, before), query)| {
+                        let hashes = before
+                            .engine
+                            .result_sha256
+                            .as_ref()
+                            .zip(after.engine.result_sha256.as_ref())
+                            .filter(|_| has_comparable_results(&query.sql));
+                        measure(after, hashes.map(|(a, b)| a == b))
+                    })
+                    .collect();
+                runs.push(run);
+                let candidate = baseline.evaluate(layout.clone(), file_size_bytes, &runs);
+                let beats =
+                    |i: usize| candidate.weighted_bytes_max < candidates[i].weighted_bytes_max;
+                let improves =
+                    candidate.results_match() && best.as_ref().is_none_or(|(i, _)| beats(*i));
+                let improves_safely =
+                    baseline.safely_improved_by(&candidate) && best_safe.is_none_or(beats);
+                if runs.len() == repeat || !(improves || improves_safely) {
+                    break (candidate, improves, improves_safely);
+                }
+            };
+            candidates.push(candidate);
             let index = candidates.len() - 1;
-            let improves = candidates[index].results_match()
-                && best
-                    .as_ref()
-                    .is_none_or(|(i, _)| weighted_bytes < candidates[*i].weighted_bytes);
+            if improves_safely {
+                best_safe = Some(index);
+            }
             if improves {
                 std::fs::rename(&trial_path, &best_path)?;
                 best = Some((index, ordered));
@@ -606,17 +726,18 @@ pub async fn run_workload(
     candidates.sort_by(|a, b| {
         b.results_match()
             .cmp(&a.results_match())
-            .then_with(|| a.weighted_bytes.total_cmp(&b.weighted_bytes))
+            .then_with(|| a.weighted_bytes_max.total_cmp(&b.weighted_bytes_max))
     });
-    let improving =
-        |c: &WorkloadCandidate| c.results_match() && c.weighted_bytes < baseline_weighted_bytes;
-    let recommended_index = candidates.first().filter(|c| improving(c)).map(|_| 0);
+    let recommended_index = candidates
+        .first()
+        .filter(|c| baseline.improved_by(c))
+        .map(|_| 0);
     let no_regression_index = recommended_index
         .filter(|&i| !candidates[i].regressed_queries.is_empty())
         .and_then(|_| {
             candidates
                 .iter()
-                .position(|c| improving(c) && c.regressed_queries.is_empty())
+                .position(|c| c.runs == repeat && baseline.safely_improved_by(c))
         });
 
     let mut written_output_path = None;
@@ -631,7 +752,7 @@ pub async fn run_workload(
     let cost_projections = recommended_index.map_or_else(Vec::new, |i| {
         project_costs(
             &opts.queries,
-            &baseline,
+            &baseline.measured,
             &candidates[i].queries,
             opts.queries_per_day,
         )
@@ -641,8 +762,9 @@ pub async fn run_workload(
         input_file_size_bytes: input.file_size(),
         engine: baseline_reports[0].engine.name.clone(),
         queries: opts.queries.clone(),
-        baseline,
-        baseline_weighted_bytes,
+        baseline_weighted_bytes: baseline.weighted_bytes,
+        baseline: baseline.measured,
+        repeat,
         candidates,
         recommended_index,
         no_regression_index,
@@ -705,6 +827,20 @@ pub fn render_workload_terminal(report: &WorkloadReport) -> String {
         .max()
         .unwrap_or(0)
         .clamp(24, 90);
+    let varies = |min: f64, max: f64| {
+        if bytes_vary(min, max) {
+            format!("  varies {}", range_label(min, max))
+        } else {
+            String::new()
+        }
+    };
+    let baseline_range = |value: fn(&QueryMeasurement) -> u64| {
+        weighted_mean(&report.queries, &report.baseline, |m| value(m) as f64)
+    };
+    let (baseline_min, baseline_max) = (
+        baseline_range(|m| m.bytes_min),
+        baseline_range(|m| m.bytes_max),
+    );
     let mut lines: Vec<String> = vec![
         "parqscope optimize: best layout for a workload".into(),
         format!(
@@ -721,13 +857,14 @@ pub fn render_workload_terminal(report: &WorkloadReport) -> String {
         ),
         format!("  {}", "-".repeat(width + 50)),
         format!(
-            "  {:<width$} {:>12} {:>8} {:>7} {:>11} {:>7}",
+            "  {:<width$} {:>12} {:>8} {:>7} {:>11} {:>7}{}",
             "  original",
             format_bytes(report.baseline_weighted_bytes as u64),
             "",
             "",
             format_bytes(report.input_file_size_bytes),
-            ""
+            "",
+            varies(baseline_min, baseline_max)
         ),
     ];
     for (i, c) in report.candidates.iter().enumerate() {
@@ -746,25 +883,58 @@ pub fn render_workload_terminal(report: &WorkloadReport) -> String {
             "n/a"
         };
         lines.push(format!(
-            "  {:<width$} {:>12} {:>8} {:>7} {:>11} {:>7}",
+            "  {:<width$} {:>12} {:>8} {:>7} {:>11} {:>7}{}",
             truncate_str(&format!("{marker} {}", c.layout.name()), width),
             format_bytes(c.weighted_bytes as u64),
             delta_label(c.bytes_reduction_pct),
             format!("{}/{}", c.regressed_queries.len(), report.queries.len()),
             format_bytes(c.file_size_bytes),
-            results
+            results,
+            varies(c.weighted_bytes_min, c.weighted_bytes_max)
         ));
     }
 
     lines.push(String::new());
+    if bytes_vary(baseline_min, baseline_max)
+        || report.candidates.iter().any(WorkloadCandidate::varies)
+    {
+        lines.push(
+            "`varies`: the engine read different amounts in each run. Averages use the median run, and the ranking uses the worst."
+                .into(),
+        );
+        lines.push(String::new());
+    }
+    if report.candidates.iter().any(|c| c.runs < report.repeat) {
+        lines.push(FEWER_RUNS_NOTE.into());
+        lines.push(String::new());
+    }
     let Some(best) = report.winner() else {
-        lines.push("No tested layout beats the original for this workload. Keep it.".into());
+        let sometimes = report
+            .candidates
+            .iter()
+            .any(|c| c.results_match() && c.weighted_bytes < report.baseline_weighted_bytes);
+        lines.push(if sometimes {
+            "No tested layout beats the original in every run. Keep it.".into()
+        } else {
+            "No tested layout beats the original for this workload. Keep it.".into()
+        });
         return lines.join("\n") + "\n";
     };
     lines.push(format!(
-        "Recommended: {} downloads {:.1}% less on average.",
+        "Recommended: {} downloads {:.1}% less on average{}.",
         best.layout.name(),
-        best.bytes_reduction_pct
+        best.bytes_reduction_pct,
+        if best.varies() {
+            format!(
+                ", and {:.1}% less in the worst of {} runs",
+                reduction_pct(report.baseline_weighted_bytes, best.weighted_bytes_max),
+                best.runs
+            )
+        } else if best.runs > 1 {
+            format!(", steady over {} runs", best.runs)
+        } else {
+            String::new()
+        }
     ));
     lines.push(String::new());
     lines.push(format!(
@@ -784,7 +954,7 @@ pub fn render_workload_terminal(report: &WorkloadReport) -> String {
             after.bytes_downloaded as f64,
         );
         lines.push(format!(
-            "  {:<30} {:>5.1}% {:>12} {:>12} {:>8}{}",
+            "  {:<30} {:>5.1}% {:>12} {:>12} {:>8}{}{}",
             truncate_str(&query.name, 30),
             query.weight / total_weight * 100.0,
             format_bytes(before.bytes_downloaded),
@@ -794,7 +964,8 @@ pub fn render_workload_terminal(report: &WorkloadReport) -> String {
                 "  WORSE"
             } else {
                 ""
-            }
+            },
+            varies(after.bytes_min as f64, after.bytes_max as f64)
         ));
     }
     if !best.regressed_queries.is_empty() {
@@ -991,6 +1162,7 @@ mod tests {
             row_group_rows: Some(1_000),
             test_bloom: false,
             queries_per_day: 1_000,
+            repeat: 2,
             network_profile: NetworkProfile::local(),
             out_parquet: Some(out.clone()),
         };
@@ -1057,6 +1229,7 @@ mod tests {
             row_group_rows: Some(1_000),
             test_bloom: false,
             queries_per_day: 1_000,
+            repeat: 2,
             network_profile: NetworkProfile::local(),
             out_parquet: Some(out),
         }
@@ -1123,5 +1296,75 @@ mod tests {
         writer.close().unwrap();
         let message = error(folder, elsewhere).await;
         assert!(message.contains("different columns or types"), "{message}");
+    }
+
+    #[cfg(unix)]
+    async fn run_unsteady(sizes: &[u32]) -> WorkloadReport {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.parquet");
+        generate_parquet(
+            &input,
+            &SynthConfig {
+                rows: 16_000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let options = WorkloadOptions {
+            queries: parse_workload("SELECT COUNT(*) FROM data").unwrap(),
+            engine: EngineKind::Custom,
+            custom_cmd: Some(crate::optimize::unsteady_command(dir.path(), sizes)),
+            sort_by: vec!["event_date".into(), "order_id".into()],
+            codecs: vec![CodecChoice::Snappy],
+            repeat: 3,
+            out_parquet: None,
+            ..folder_options(input, PathBuf::new())
+        };
+        run_workload(&options, &|_| {}).await.unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_lucky_run_does_not_win_and_losers_are_not_repeated() {
+        let report = run_unsteady(&[
+            5_000, 5_000, 5_000, // input
+            1_000, 9_000, 1_000, // original order: cheapest at first sight, worst later
+            2_000, 2_000, 2_000, // sorted: steady
+            3_000, // Z-order: cannot win after one run
+        ])
+        .await;
+        let ranked: Vec<_> = report
+            .candidates
+            .iter()
+            .map(|c| (c.layout.order.label(), c.weighted_bytes_max, c.runs))
+            .collect();
+        assert_eq!(
+            ranked,
+            [
+                ("sorted(event_date,order_id)".to_string(), 2_000.0, 3),
+                ("zorder(event_date,order_id)".to_string(), 3_000.0, 1),
+                ("original order".to_string(), 9_000.0, 3),
+            ]
+        );
+        assert_eq!(report.candidates[2].regressed_queries, ["q1"]);
+        let text = render_workload_terminal(&report);
+        for expected in ["steady over 3 runs", "varies 1000 B to 8.79 KiB"] {
+            assert!(text.contains(expected), "missing {expected}:\n{text}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recommends_nothing_when_no_layout_wins_every_run() {
+        let report = run_unsteady(&[
+            5_000, 5_000, 5_000, // input
+            1_000, 9_000, 1_000, // original order
+            2_000, 6_000, 2_000, // sorted
+            7_000, // Z-order
+        ])
+        .await;
+        assert_eq!(report.recommended_index, None);
+        let text = render_workload_terminal(&report);
+        assert!(text.contains("in every run. Keep it"), "{text}");
     }
 }

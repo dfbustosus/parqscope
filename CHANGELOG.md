@@ -6,7 +6,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 ## [Unreleased]
 
 ### Added
+- **Repeated measurements in `parqscope optimize`:** The input file and every layout that could win are measured 3 times, and layouts are ranked by their worst run, so a lucky run can no longer win. Layouts whose downloads vary are marked `varies`. Change the count with `--repeat`, or `repeat` in the Python SDK and MCP.
 - **MCP Registry:** Each release is now listed in the MCP Registry automatically.
+
+### Changed
+- **Library API:** `OptimizeOptions` and `WorkloadOptions` have a new required field, `repeat`. Reports have new fields for the number of runs and the lowest and highest bytes.
 
 ## [0.3.2] - 2026-12-31
 

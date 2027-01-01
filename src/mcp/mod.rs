@@ -15,7 +15,7 @@ use crate::engines::{detect_engines, ClickHouseReadMethod, EngineKind};
 use crate::error::Result;
 use crate::gates::{evaluate_gate, SloPolicy};
 use crate::mcp::schema::tool_definitions;
-use crate::optimize::{run_optimize, CodecChoice, OptimizeOptions};
+use crate::optimize::{run_optimize, CodecChoice, OptimizeOptions, DEFAULT_REPEAT};
 use crate::parquet_map::{decode_parquet_file, ParquetFileMap};
 use crate::remote::{fetch_remote_map, trace_remote_query, RemoteParquet};
 use crate::runner::{run_demo, trace_query, TraceRunOptions};
@@ -391,6 +391,7 @@ async fn dispatch_tool(name: &str, args: &Value) -> Value {
                 row_group_rows: layout.row_group_rows,
                 test_bloom: layout.test_bloom,
                 queries_per_day: layout.queries_per_day,
+                repeat: layout.repeat,
                 network_profile: NetworkProfile::local(),
                 out_parquet: layout.out_parquet,
             })
@@ -406,6 +407,9 @@ async fn dispatch_tool(name: &str, args: &Value) -> Value {
                                 "file_size_bytes": c.file_size_bytes,
                                 "num_row_groups": c.num_row_groups,
                                 "bytes_downloaded": c.bytes_downloaded,
+                                "bytes_min": c.bytes_min,
+                                "bytes_max": c.bytes_max,
+                                "runs": c.runs,
                                 "http_requests": c.http_requests,
                                 "serial_waves": c.serial_waves,
                                 "projected_s3_rtt_ms": c.projected_s3_rtt_ms,
@@ -425,6 +429,8 @@ async fn dispatch_tool(name: &str, args: &Value) -> Value {
                         "inferred_sort_columns": report.inferred_sort_columns,
                         "baseline": {
                             "bytes_downloaded": report.baseline.analysis.total_bytes_downloaded,
+                            "bytes_min": report.baseline_bytes_min,
+                            "bytes_max": report.baseline_bytes_max,
                             "http_requests": report.baseline.analysis.http_request_count,
                             "serial_waves": report.baseline.analysis.serial_waves,
                             "row_group_pruning_pct": report.baseline.analysis.row_group_pruning_pct,
@@ -461,6 +467,7 @@ async fn dispatch_tool(name: &str, args: &Value) -> Value {
                 row_group_rows: layout.row_group_rows,
                 test_bloom: layout.test_bloom,
                 queries_per_day: layout.queries_per_day,
+                repeat: layout.repeat,
                 network_profile: NetworkProfile::local(),
                 out_parquet: layout.out_parquet,
             };
@@ -481,6 +488,7 @@ struct LayoutArgs {
     row_group_rows: Option<usize>,
     test_bloom: bool,
     queries_per_day: u64,
+    repeat: usize,
     out_parquet: Option<PathBuf>,
 }
 
@@ -522,6 +530,14 @@ impl LayoutArgs {
                 .get("queries_per_day")
                 .and_then(Value::as_u64)
                 .unwrap_or(10_000),
+            repeat: match args.get("repeat") {
+                None | Some(Value::Null) => DEFAULT_REPEAT,
+                Some(n) => n
+                    .as_u64()
+                    .filter(|n| (1..=100).contains(n))
+                    .ok_or("`repeat` must be a whole number from 1 to 100")?
+                    as usize,
+            },
             out_parquet: args.get("out").and_then(Value::as_str).map(PathBuf::from),
         })
     }
@@ -563,6 +579,8 @@ fn compact_workload_report(report: &WorkloadReport) -> Value {
         let cost = |m: &QueryMeasurement| {
             json!({
                 "bytes_downloaded": m.bytes_downloaded,
+                "bytes_min": m.bytes_min,
+                "bytes_max": m.bytes_max,
                 "http_requests": m.http_requests,
                 "row_group_pruning_pct": m.row_group_pruning_pct
             })
@@ -597,6 +615,8 @@ fn compact_workload_report(report: &WorkloadReport) -> Value {
                 "name": c.layout.name(),
                 "file_size_bytes": c.file_size_bytes,
                 "weighted_bytes": c.weighted_bytes,
+                "weighted_bytes_max": c.weighted_bytes_max,
+                "runs": c.runs,
                 "bytes_reduction_pct": c.bytes_reduction_pct,
                 "regressed_queries": c.regressed_queries,
                 "results_match": c.queries.iter().all(|q| q.parity_verified != Some(false))
@@ -831,6 +851,10 @@ mod tests {
                 .unwrap()
                 > 0.0
         );
+
+        let args = json!({ "path": path, "queries": [{ "sql": "SELECT 1" }], "repeat": 0 });
+        let (is_error, message) = call("parqscope_optimize_workload", args).await;
+        assert!(is_error && message.as_str().unwrap().contains("from 1 to 100"));
 
         for (queries, expected) in [
             (json!(null), "missing required argument `queries`"),
